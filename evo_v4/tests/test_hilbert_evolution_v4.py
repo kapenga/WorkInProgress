@@ -137,6 +137,16 @@ class EvolutionV4Tests(unittest.TestCase):
                 leak = float((net.forward_logits(x)[:, :6] - net.forward_logits(other)[:, :6]).abs().max())
             self.assertEqual(leak, 0.0, f"Causality leak on Founder {idx}")
 
+        # Worst-case largest legal GenomeV4 must ALWAYS stay strictly below MAX_PARAMS_SAFETY!
+        max_g = eg.GenomeV4(
+            n_vectors=4, vec_dim=256, mix_mode="dense", vector_coupling="all_to_all_gate",
+            stash_mode="gated_frac", d_read=160, layers=4, units=640, interaction="psimul",
+            writer_in="hidden", n_queries=2, q1_slot=1, q2_slot=3, surprise_input="signed",
+            write_slot=2, write_commit="immediate", writer_mode="dual_parallel", write_gain="tile",
+        )
+        max_net = eg.build_model_v4(max_g, 999, "cpu")
+        self.assertLessEqual(sum(p.numel() for p in max_net.parameters()), eg.MAX_PARAMS_SAFETY)
+
     def test_arena_v4_shortcuts_and_shared_stream_cache(self):
         # Balanced opcode first-slot marginals across TRAIN / DEV / TEST
         for pairs in (arena.TRAIN_OP_PAIRS, arena.DEV_OP_PAIRS, arena.TEST_OP_PAIRS):

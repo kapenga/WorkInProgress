@@ -50,7 +50,7 @@ from evo_v4_arena import BITS, BOS_ID, VOCAB_SIZE
 # Safety caps (lifted to 1024 main / 1536 total so 512+0 and 1024+0 equivalence controls fit cleanly!)
 MAX_TOTAL_MAIN_FLOATS = 1024
 MAX_TOTAL_STATE_FLOATS = 1536
-MAX_PARAMS_SAFETY = 3_000_000
+MAX_PARAMS_SAFETY = 4_000_000
 
 # Gene domains
 N_VECTORS_CHOICES = (1, 2, 4)
@@ -602,18 +602,20 @@ class HilbertDeltaV40_EvoArch(nn.Module):
         else:
             self.in_stash = self.stash_gate = self.lag_alpha = None
 
-        # Astra Section 4.4 — Unexpected Evidence Discrepancy Gate (expected input from Psi_{t-1} vs actual e_t)
+        # Astra Section 4.4 — Unexpected Evidence Discrepancy Gate (low-rank factored D -> r -> D, O(D*r) not O(D^2)!)
         if self.surprise_input != "none":
-            self.exp_in_proj = nn.Linear(D, D, bias=False)
-            nn.init.normal_(self.exp_in_proj.weight, std=0.25 / math.sqrt(float(D)))
+            r_exp = min(64, d_read)
+            self.exp_in_down = nn.Linear(D, r_exp, bias=False)
+            self.exp_in_up = nn.Linear(r_exp, D, bias=False)
+            nn.init.normal_(self.exp_in_down.weight, std=0.5 / math.sqrt(float(D)))
+            nn.init.normal_(self.exp_in_up.weight, std=0.5 / math.sqrt(float(r_exp)))
             self.in_surprise = nn.Linear(D, d_read, bias=False)
             nn.init.normal_(self.in_surprise.weight, std=0.20 / math.sqrt(float(D)))
-            # Learned gate scalar modulating write strength from surprise!
             self.surp_write_gate = nn.Linear(d_read, 1, bias=True)
             nn.init.zeros_(self.surp_write_gate.weight)
             nn.init.zeros_(self.surp_write_gate.bias)
         else:
-            self.exp_in_proj = self.in_surprise = self.surp_write_gate = None
+            self.exp_in_down = self.exp_in_up = self.in_surprise = self.surp_write_gate = None
 
         if sp["interaction"] in ("psimul", "signed_bilin"):
             self.psi_mul_a = nn.Linear(D, 32, bias=False)
@@ -708,8 +710,12 @@ class HilbertDeltaV40_EvoArch(nn.Module):
             self.write_extra = None
 
         if self.writer_mode == "dual_reflex":
-            self.reflex_out = nn.Linear(D, 2 * D, bias=True)
-            self._init_write_head(self.reflex_out, D, scale=0.75, gentle=False)
+            # Low-rank factored System-1 Reflex writer (D -> r -> 2*D, O(D*r) instead of O(D^2)!)
+            r_ref = min(64, d_read)
+            self.reflex_down = nn.Linear(D, r_ref, bias=False)
+            nn.init.normal_(self.reflex_down.weight, std=1.0 / math.sqrt(float(D)))
+            self.reflex_out = nn.Linear(r_ref, 2 * D, bias=True)
+            self._init_write_head(self.reflex_out, r_ref, scale=0.75, gentle=False)
             self.in_delta1 = nn.Linear(D, d_read, bias=False)
             nn.init.normal_(self.in_delta1.weight, std=0.35 / math.sqrt(float(D)))
             self.write2_out = self.parallel_mix = None
@@ -719,9 +725,9 @@ class HilbertDeltaV40_EvoArch(nn.Module):
             self.parallel_mix = nn.Linear(d_read, D, bias=True)
             nn.init.zeros_(self.parallel_mix.weight)
             nn.init.constant_(self.parallel_mix.bias, -1.0)
-            self.reflex_out = self.in_delta1 = None
+            self.reflex_down = self.reflex_out = self.in_delta1 = None
         else:
-            self.reflex_out = self.in_delta1 = self.write2_out = self.parallel_mix = None
+            self.reflex_down = self.reflex_out = self.in_delta1 = self.write2_out = self.parallel_mix = None
 
         active_rules = set(self.write_rules)
         self.conflict_scale = nn.Parameter(torch.zeros(1, D)) if "surprise_gate" in active_rules else None
@@ -1090,7 +1096,7 @@ class HilbertDeltaV40_EvoArch(nn.Module):
 
         # Optional System-1 Reflex Write #1 BEFORE Think
         if self.reflex_out is not None:
-            g1_r, v1_r = self.reflex_out(e_bf).chunk(2, dim=-1)
+            g1_r, v1_r = self.reflex_out(self.reflex_down(e_bf)).chunk(2, dim=-1)
             p_mid, ex_ref = self._apply_write_rule(self.write_rules[0], p_prev, g1_r, v1_r, e_f, feedback)
             delta1 = p_mid - p_prev
             p_read = p_mid
@@ -1116,10 +1122,9 @@ class HilbertDeltaV40_EvoArch(nn.Module):
             h_in = h_in + self.in_delta1(delta1.to(dt))
 
         # Astra Section 4.4 — Unexpected evidence discrepancy (strictly causal from Psi_{t-1} vs e_t!)
-        if self.exp_in_proj is not None:
-            e_exp = self.exp_in_proj(p_bf)
+        if self.exp_in_down is not None:
+            e_exp = self.exp_in_up(self.exp_in_down(p_bf))
             if self.surprise_input == "shuffled" and e_exp.shape[0] > 1:
-                # Causal shuffled-residual control: roll expected input across batch elements!
                 e_exp = torch.roll(e_exp, shifts=1, dims=0)
             diff_e = e_bf - e_exp
             s_feat = diff_e.abs() if self.surprise_input == "mag" else diff_e
