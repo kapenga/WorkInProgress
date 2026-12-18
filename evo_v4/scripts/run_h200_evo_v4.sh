@@ -22,10 +22,16 @@ PY_BIN="${PY_BIN:-python3}"
 
 OUT_DIR="${1:-runs/h200_evo4}"
 MODE="${2:-evolution}"
-WORKERS_PER_GPU="${3:-3}"
-ARENA_MIX="${4:-v4_extended}"
+WORKERS_PER_GPU="${3:-1}"
+STREAMS_PER_WORKER="${4:-12}"
+ARENA_MIX="${5:-v4_extended}"
 
-echo "[EVO-V4] PY=$PY_BIN | GPUs=$CUDA_VISIBLE_DEVICES | out=$OUT_DIR | mode=$MODE | mix=$ARENA_MIX | workers=4x${WORKERS_PER_GPU}"
+EXTRA_ARGS=()
+if [ "${ALLOW_UPGRADE:-0}" = "1" ]; then
+  EXTRA_ARGS+=(--allow-worker-upgrade)
+fi
+
+echo "[EVO-V4] PY=$PY_BIN | GPUs=$CUDA_VISIBLE_DEVICES | out=$OUT_DIR | mode=$MODE | mix=$ARENA_MIX | workers=4x${WORKERS_PER_GPU} | streams=${STREAMS_PER_WORKER}/gpu"
 "$PY_BIN" -m unittest tests/test_hilbert_evolution_v4.py -v
 
 "$PY_BIN" -u scripts/evolve_hilbert_v4.py \
@@ -34,6 +40,8 @@ echo "[EVO-V4] PY=$PY_BIN | GPUs=$CUDA_VISIBLE_DEVICES | out=$OUT_DIR | mode=$MO
   --arena-mix "$ARENA_MIX" \
   --gpus 4 \
   --workers-per-gpu "$WORKERS_PER_GPU" \
+  --streams "$STREAMS_PER_WORKER" \
+  "${EXTRA_ARGS[@]}" \
   --population 16 \
   --elite 7 \
   --generations 10 \

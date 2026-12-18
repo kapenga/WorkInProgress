@@ -96,6 +96,7 @@ def dispatch_workers(
     jobs: list[dict],
     n_gpus: int,
     workers_per_gpu: int = 1,
+    streams_per_worker: int = 1,
     cpu: bool = False,
 ) -> None:
     if not jobs:
@@ -110,6 +111,7 @@ def dispatch_workers(
 
     worker_slots = [s for _ in range(max(1, workers_per_gpu)) for s in gpu_slots]
     n_workers = min(len(worker_slots), len(jobs))
+    eff_streams = 1 if cpu else max(1, int(streams_per_worker))
 
     procs = []
     try:
@@ -122,6 +124,8 @@ def dispatch_workers(
             cmd = [sys.executable, "-u", str(WORKER), str(jfile)]
             if cpu:
                 cmd.append("--cpu")
+            elif eff_streams > 1:
+                cmd.extend(["--streams", str(eff_streams)])
             with jfile.with_suffix(".log").open("a", encoding="utf-8") as log:
                 p = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
             procs.append((p, jfile))
@@ -318,6 +322,7 @@ def evaluate_population_v4(
     subdir: str = "selection",
     final: bool = False,
     workers_per_gpu: int = 1,
+    streams_per_worker: int = 1,
     cpu: bool = False,
 ) -> tuple[list[dict], dict]:
     folder = root / subdir
@@ -353,8 +358,15 @@ def evaluate_population_v4(
         for g in uniq_pop
     ]
     missing = [j for j in jobs if not Path(j["path"]).exists()]
-    print(f"[{tag}] total_runs={len(jobs)} pending={len(missing)} (steps={steps}, mix={arena_mix}, workers={n_gpus}x{workers_per_gpu})", flush=True)
-    dispatch_workers(root, tag, missing, n_gpus=n_gpus, workers_per_gpu=workers_per_gpu, cpu=cpu)
+    print(
+        f"[{tag}] total_runs={len(jobs)} pending={len(missing)} "
+        f"(steps={steps}, mix={arena_mix}, workers={n_gpus}x{workers_per_gpu}, streams={streams_per_worker})",
+        flush=True,
+    )
+    dispatch_workers(
+        root, tag, missing, n_gpus=n_gpus, workers_per_gpu=workers_per_gpu,
+        streams_per_worker=streams_per_worker, cpu=cpu,
+    )
 
     grouped: dict[str, list[dict]] = {g.canonical_key: [] for g in uniq_pop}
     genome_by_ck = {g.canonical_key: g for g in uniq_pop}
@@ -517,6 +529,8 @@ def main() -> None:
     ap.add_argument("--arena-mix", choices=["v4_extended", "legacy"], default="v4_extended")
     ap.add_argument("--gpus", type=int, default=1)
     ap.add_argument("--workers-per-gpu", type=int, default=1)
+    ap.add_argument("--streams", type=int, default=1, help="Concurrent CUDA-Graph streams per GPU worker (e.g. 8-12 on H200)")
+    ap.add_argument("--allow-worker-upgrade", action="store_true", help="Allow resuming an existing --out dir after worker/orchestrator runtime upgrades (genome & arena hashes must still match exactly)")
     ap.add_argument("--population", type=int, default=12)
     ap.add_argument("--elite", type=int, default=7)
     ap.add_argument("--generations", type=int, default=3)
@@ -542,15 +556,31 @@ def main() -> None:
     root = args.out.resolve()
     root.mkdir(parents=True, exist_ok=True)
 
-    config = {k: v for k, v in vars(args).items() if k not in ("out", "gpus", "workers_per_gpu", "confirm", "no_retime", "cpu")}
+    config = {
+        k: v for k, v in vars(args).items()
+        if k not in ("out", "gpus", "workers_per_gpu", "streams", "allow_worker_upgrade", "confirm", "no_retime", "cpu")
+    }
     config["arena_version"] = ARENA_VERSION
     config["source"] = {
         p: hashlib.sha256((HERE / p).read_bytes()).hexdigest()
         for p in ("evolve_hilbert_v4.py", "evo_v4_genome.py", "evo_v4_arena.py", "evo_v4_extra_domains.py", "evo_v4_worker.py")
     }
     manifest = root / "config.json"
-    if manifest.exists() and read_json(manifest) != config:
-        ap.error("Configuration or source changed. Choose a new --out directory.")
+    if manifest.exists():
+        prev = read_json(manifest)
+        if prev != config:
+            if args.allow_worker_upgrade:
+                # Strictly require identical experiment hyperparameters AND identical genome/arena math!
+                prev_core = {k: v for k, v in prev.items() if k not in ("source", "worker_upgraded")}
+                curr_core = {k: v for k, v in config.items() if k not in ("source", "worker_upgraded")}
+                math_files = ("evo_v4_genome.py", "evo_v4_arena.py", "evo_v4_extra_domains.py")
+                prev_math = {f: prev.get("source", {}).get(f) for f in math_files}
+                curr_math = {f: config["source"].get(f) for f in math_files}
+                if prev_core != curr_core or prev_math != curr_math:
+                    ap.error("Experiment config or genome/arena math changed! Cannot use --allow-worker-upgrade.")
+                config["worker_upgraded"] = True
+            else:
+                ap.error("Configuration or source changed. Choose a new --out directory (or pass --allow-worker-upgrade if only worker/runtime changed).")
     write_json(manifest, config)
 
     rng = random.Random(args.rng)
@@ -593,7 +623,7 @@ def main() -> None:
             metabolic_ref=metabolic_ref,
             w_param=args.w_param, w_state=args.w_state, w_speed=args.w_speed,
             arena_mix=args.arena_mix, batch_size=args.batch_size, eval_n=args.eval_n,
-            subdir="selection", final=False, workers_per_gpu=args.workers_per_gpu, cpu=args.cpu,
+            subdir="selection", final=False, workers_per_gpu=args.workers_per_gpu, streams_per_worker=args.streams, cpu=args.cpu,
         )
         for r in ranks:
             all_completed[r["id"]] = r
@@ -638,7 +668,7 @@ def main() -> None:
             metabolic_ref=None,
             w_param=args.w_param, w_state=args.w_state, w_speed=args.w_speed,
             arena_mix=args.arena_mix, batch_size=args.batch_size, eval_n=args.eval_n,
-            subdir="deep_selection", final=False, workers_per_gpu=args.workers_per_gpu, cpu=args.cpu,
+            subdir="deep_selection", final=False, workers_per_gpu=args.workers_per_gpu, streams_per_worker=args.streams, cpu=args.cpu,
         )
         species_archive = update_species_archive_v4({r["id"]: r for r in deep_ranks})
         write_json(root / "deep_promoted.json", deep_ranks)
@@ -668,7 +698,7 @@ def main() -> None:
             metabolic_ref=None,
             w_param=args.w_param, w_state=args.w_state, w_speed=args.w_speed,
             arena_mix=args.arena_mix, batch_size=args.batch_size, eval_n=args.eval_n,
-            subdir="confirmation", final=True, workers_per_gpu=args.workers_per_gpu, cpu=args.cpu,
+            subdir="confirmation", final=True, workers_per_gpu=args.workers_per_gpu, streams_per_worker=args.streams, cpu=args.cpu,
         )
         write_json(root / "confirmed.json", confirmed)
         if not args.no_retime:

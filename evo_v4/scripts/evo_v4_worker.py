@@ -14,6 +14,7 @@ Implements Astra's Section 2, 3, and 5 evaluation & profiling upgrades:
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import json
 import math
 import os
@@ -536,10 +537,382 @@ def run_candidate_v4(
     }
 
 
+def make_lr_schedule_v4(steps: int, base_lr: float, device: torch.device) -> torch.Tensor:
+    vals = []
+    for step_idx in range(1, steps + 1):
+        warm_f = min(1.0, step_idx / max(1, min(40, steps // 5)))
+        tail_f = 0.12 + max(0.0, (steps - step_idx) / max(1.0, 0.25 * steps))
+        vals.append(base_lr * min(warm_f, tail_f))
+    return torch.tensor(vals, device=device, dtype=torch.float32)
+
+
+@dataclass
+class MultiStreamSlotV4:
+    job: dict
+    genome: GenomeV4
+    seed: int
+    steps: int
+    final: bool
+    arena_mix: str
+    stream_hash: str
+    batches: torch.Tensor
+    eval_suite: dict
+    stream: torch.cuda.Stream
+    net: torch.nn.Module
+    params: list[torch.nn.Parameter]
+    param_count: int
+    prefix_leak: float
+    grad_err: float
+    init_loss: float
+    tokens: torch.Tensor
+    lr_buf: torch.Tensor
+    loss_buf: torch.Tensor
+    opt: torch.optim.Optimizer
+    graph: torch.cuda.CUDAGraph
+    solo_tps: float
+    nan_abort: bool = False
+    steps_done: int = 0
+
+
+def _reset_slot_state(net: torch.nn.Module, opt: torch.optim.Optimizer, init_weights: list[torch.Tensor]) -> None:
+    with torch.no_grad():
+        for p, w0 in zip(net.parameters(), init_weights):
+            p.copy_(w0)
+        for st in opt.state.values():
+            for v in st.values():
+                if torch.is_tensor(v):
+                    v.zero_()
+
+
+def build_multistream_slot_v4(
+    job: dict,
+    batches: torch.Tensor,
+    eval_suite: dict,
+    stream_hash: str,
+    lr_sched: torch.Tensor,
+    device: torch.device,
+    solo_timing_steps: int = 40,
+) -> MultiStreamSlotV4:
+    """Capture an entire training step (zero_grad + fwd + bwd + clip + fused AdamW) on a private stream/pool,
+    verify causality + grad parity, and measure an uncontaminated solo tok/s burst before concurrent execution."""
+    g = GenomeV4(**job["genome"])
+    seed = int(job["seed"])
+    steps = int(job["steps"])
+    final = bool(job["final"])
+    arena_mix = str(job.get("arena_mix", "v4_extended"))
+
+    net = build_model_v4(g, seed=seed, device=device)
+    tokens = batches[0].clone()
+    B, T = tokens.shape
+
+    # 1. Strict causality check
+    with torch.no_grad():
+        other = tokens[:8].clone()
+        other[:, 7:] = (other[:, 7:] + 1) % 64
+        prefix_leak = float((net.forward_logits(tokens[:8])[:, :8] - net.forward_logits(other)[:, :8]).abs().max().item())
+        assert prefix_leak == 0.0, f"Causality leak {prefix_leak} on {g.canonical_key}"
+
+    init_weights = [p.detach().clone() for p in net.parameters()]
+    stream = torch.cuda.Stream(device=device)
+    lr_buf = torch.tensor(0.0, device=device, dtype=torch.float32)
+
+    # 2. Warmup + eager reference gradients on dedicated stream
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        net.zero_grad(set_to_none=False)
+        logits = net.forward_logits(tokens)
+        ref_loss = F.cross_entropy(logits.flatten(0, 1), tokens.flatten())
+        ref_loss.backward()
+        params = [p for p in net.parameters() if p.grad is not None]
+        param_count = sum(p.numel() for p in params)
+        assert param_count <= MAX_PARAMS_SAFETY, f"Safety param ceiling exceeded: {param_count} > {MAX_PARAMS_SAFETY}"
+        init_loss = float(ref_loss.item())
+
+        # Compute exact clipped reference gradients matching clip_grad_norm_(params, 1.0)
+        ref_grads = [p.grad.detach().clone() for p in params]
+        tot_sq = sum(float(gr.float().pow(2).sum().item()) for gr in ref_grads)
+        step0_finite = math.isfinite(init_loss) and math.isfinite(tot_sq)
+        clip_coef = min(1.0, 1.0 / (math.sqrt(tot_sq) + 1e-6)) if step0_finite else 1.0
+        ref_clipped = [gr * clip_coef for gr in ref_grads]
+
+        opt = torch.optim.AdamW(params, lr=lr_buf, betas=(0.9, 0.98), weight_decay=0.01, fused=True, capturable=True)
+        for _ in range(2):
+            opt.zero_grad(set_to_none=False)
+            logits = net.forward_logits(tokens)
+            loss = F.cross_entropy(logits.flatten(0, 1), tokens.flatten())
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=False)
+            opt.step()
+    stream.synchronize()
+
+    # 3. Reset cleanly and capture FULL STEP into private-pool CUDA Graph
+    _reset_slot_state(net, opt, init_weights)
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        with torch.cuda.graph(graph, stream=stream):
+            opt.zero_grad(set_to_none=False)
+            logits = net.forward_logits(tokens)
+            loss_buf = F.cross_entropy(logits.flatten(0, 1), tokens.flatten())
+            loss_buf.backward()
+            torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=False)
+            opt.step()
+    stream.synchronize()
+
+    # 4. Verify CUDA Graph gradient parity (with lr_buf=0.0 so weights stay exact)
+    _reset_slot_state(net, opt, init_weights)
+    lr_buf.fill_(0.0)
+    tokens.copy_(batches[0])
+    with torch.cuda.stream(stream):
+        graph.replay()
+    stream.synchronize()
+    if step0_finite:
+        grad_err = max(float((p.grad - rg).abs().max().item()) for p, rg in zip(params, ref_clipped))
+        assert grad_err < 1e-3, f"CUDA Graph grad mismatch {grad_err} on {g.canonical_key}"
+    else:
+        grad_err = 0.0
+
+    # 5. Measure uncontaminated SOLO tok/s burst (~40 steps) before concurrent wave!
+    _reset_slot_state(net, opt, init_weights)
+    n_burst = min(steps, max(10, solo_timing_steps))
+    if step0_finite:
+        torch.cuda.synchronize(device)
+        t_b0 = time.monotonic()
+        for step_idx in range(1, n_burst + 1):
+            with torch.cuda.stream(stream):
+                tokens.copy_(batches[(step_idx - 1) % batches.shape[0]], non_blocking=True)
+                lr_buf.copy_(lr_sched[step_idx - 1], non_blocking=True)
+                graph.replay()
+        torch.cuda.synchronize(device)
+        burst_elapsed = max(1e-6, time.monotonic() - t_b0)
+        solo_tps = float((n_burst * B * T) / burst_elapsed)
+        early_nan = not bool(torch.isfinite(loss_buf).item())
+    else:
+        solo_tps = 0.0
+        early_nan = True
+
+    # 6. Restore exact initial weights + zero AdamW state for the real wave!
+    _reset_slot_state(net, opt, init_weights)
+    stream.synchronize()
+
+    return MultiStreamSlotV4(
+        job=job,
+        genome=g,
+        seed=seed,
+        steps=steps,
+        final=final,
+        arena_mix=arena_mix,
+        stream_hash=stream_hash,
+        batches=batches,
+        eval_suite=eval_suite,
+        stream=stream,
+        net=net,
+        params=params,
+        param_count=param_count,
+        prefix_leak=prefix_leak,
+        grad_err=grad_err,
+        init_loss=init_loss,
+        tokens=tokens,
+        lr_buf=lr_buf,
+        loss_buf=loss_buf,
+        opt=opt,
+        graph=graph,
+        solo_tps=solo_tps,
+        nan_abort=early_nan,
+        steps_done=n_burst if early_nan else 0,
+    )
+
+
+def run_wave_multistream_v4(
+    wave_jobs: list[dict],
+    batches_cache: dict,
+    eval_cache: dict,
+    device: torch.device,
+    check_every: int = 50,
+    solo_timing_steps: int = 40,
+) -> None:
+    """Execute up to K heterogeneous jobs concurrently on K private CUDA streams inside one GPU process."""
+    if not wave_jobs:
+        return
+    steps = int(wave_jobs[0]["steps"])
+    bs = int(wave_jobs[0].get("batch_size", 128))
+    arena_mix = str(wave_jobs[0].get("arena_mix", "v4_extended"))
+    lr_sched = make_lr_schedule_v4(steps, 1.2e-3, device)
+
+    torch.cuda.reset_peak_memory_stats(device)
+    slots: list[MultiStreamSlotV4] = []
+    for job in wave_jobs:
+        out_path = Path(job["path"])
+        seed = int(job["seed"])
+        final = bool(job["final"])
+        eval_n = job.get("eval_n")
+        cache_dir = Path(job.get("stream_cache_dir", out_path.parent.parent / "stream_cache"))
+
+        bkey = (seed, steps, bs, arena_mix)
+        if bkey not in batches_cache:
+            mmap_arr, shash, _ = build_or_load_stream(
+                cache_dir=cache_dir, seed=seed, steps=steps, batch_size=bs, arena_mix=arena_mix
+            )
+            batches_cache[bkey] = (
+                torch.as_tensor(np.array(mmap_arr, copy=True), device=device, dtype=torch.long),
+                shash,
+            )
+        batches_t, shash = batches_cache[bkey]
+
+        ekey = (final, eval_n, arena_mix)
+        if ekey not in eval_cache:
+            eval_cache[ekey] = build_eval_suite_v4(final=final, n_per_task=eval_n, arena_mix=arena_mix)
+        eval_suite = eval_cache[ekey]
+
+        g_tmp = GenomeV4(**job["genome"])
+        print(
+            f"START {g_tmp.canonical_key} seed={seed} steps={steps} mix={arena_mix} final={final} (wave_size={len(wave_jobs)})",
+            flush=True,
+        )
+        slots.append(
+            build_multistream_slot_v4(
+                job, batches_t, eval_suite, shash, lr_sched, device, solo_timing_steps=solo_timing_steps
+            )
+        )
+
+    active = [s for s in slots if not s.nan_abort]
+    cur_stream = torch.cuda.current_stream(device)
+    torch.cuda.synchronize(device)
+    t_wave0 = time.monotonic()
+
+    for step_idx in range(1, steps + 1):
+        if not active:
+            break
+        lr_val = lr_sched[step_idx - 1]
+        for slot in active:
+            b = slot.batches[(step_idx - 1) % slot.batches.shape[0]]
+            with torch.cuda.stream(slot.stream):
+                slot.tokens.copy_(b, non_blocking=True)
+                slot.lr_buf.copy_(lr_val, non_blocking=True)
+                slot.graph.replay()
+            slot.steps_done = step_idx
+
+        if (step_idx % check_every == 0) or (step_idx == steps):
+            for slot in active:
+                cur_stream.wait_stream(slot.stream)
+            finite_flags = torch.isfinite(torch.stack([s.loss_buf for s in active])).tolist()
+            next_active: list[MultiStreamSlotV4] = []
+            for slot, ok in zip(active, finite_flags):
+                if not ok:
+                    slot.nan_abort = True
+                else:
+                    next_active.append(slot)
+            active = next_active
+
+    torch.cuda.synchronize(device)
+    wave_elapsed = max(1e-6, time.monotonic() - t_wave0)
+    peak_bytes = int(torch.cuda.max_memory_allocated(device))
+    B, T = int(slots[0].tokens.shape[0]), int(slots[0].tokens.shape[1])
+    total_toks = sum(s.steps_done * B * T for s in slots)
+    wave_agg_tps = float(total_toks / wave_elapsed)
+    n_slots = len(slots)
+    dev_name = torch.cuda.get_device_name(device)
+    gpu_slot = os.environ.get("CUDA_VISIBLE_DEVICES", "cuda")
+
+    for slot in slots:
+        out_path = Path(slot.job["path"])
+        final_loss = float(slot.loss_buf.item()) if not slot.nan_abort else float("inf")
+        params_finite = (not slot.nan_abort) and math.isfinite(final_loss) and all(
+            bool(torch.isfinite(p).all().item()) for p in slot.params
+        )
+        if not params_finite:
+            row = {
+                "id": slot.genome.canonical_key,
+                "genome": slot.genome.__dict__,
+                "canonical_spec": slot.genome.canonical_spec(),
+                "arena_version": ARENA_VERSION,
+                "arena_mix": slot.arena_mix,
+                "seed": slot.seed,
+                "steps": slot.steps,
+                "batch_size": B,
+                "device": dev_name,
+                "gpu_slot": gpu_slot,
+                "parameters": slot.param_count,
+                "main_state_dim": slot.net.state_dim,
+                "total_state_floats": slot.net.total_state_floats,
+                "layer_widths": slot.net.layer_widths,
+                "stream_hash": slot.stream_hash,
+                "seconds": wave_elapsed / max(1, n_slots),
+                "wave_seconds": wave_elapsed,
+                "wave_streams": n_slots,
+                "wave_agg_tps": wave_agg_tps,
+                "tokens_per_second": 0.0,
+                "peak_train_bytes": peak_bytes,
+                "prefix_leak": slot.prefix_leak,
+                "gradient_error": slot.grad_err,
+                "telemetry": {"max_abs_psi": 999.0, "pre_clamp_exceedances": 999.0, "saturation_frac": 1.0, "bank_update_rms": []},
+                "max_abs_psi": 999.0,
+                "init_loss": slot.init_loss,
+                "final_loss": 999.0,
+                "stable": False,
+                "metrics": {},
+                "axes": {"bool_mean": 0.0, "reasoning": 0.0, "memory": 0.0, "adaptability": 0.0, "overall": 0.0, "legacy_overall": 0.0},
+                "raw_overall": 0.0,
+                "final": slot.final,
+            }
+        else:
+            metrics, telemetry = evaluate_arena_v4(slot.net, slot.eval_suite, device=device, batch_size=min(256, max(64, B)))
+            assert telemetry["max_abs_psi"] <= 3.005, f"State bound violated: max|Psi|={telemetry['max_abs_psi']} on {slot.genome.canonical_key}"
+            axes = score_axes_v4(metrics, arena_mix=slot.arena_mix)
+            row = {
+                "id": slot.genome.canonical_key,
+                "genome": slot.genome.__dict__,
+                "canonical_spec": slot.genome.canonical_spec(),
+                "arena_version": ARENA_VERSION,
+                "arena_mix": slot.arena_mix,
+                "seed": slot.seed,
+                "steps": slot.steps,
+                "batch_size": B,
+                "device": dev_name,
+                "gpu_slot": gpu_slot,
+                "parameters": slot.param_count,
+                "main_state_dim": slot.net.state_dim,
+                "total_state_floats": slot.net.total_state_floats,
+                "layer_widths": slot.net.layer_widths,
+                "stream_hash": slot.stream_hash,
+                "seconds": wave_elapsed / max(1, n_slots),
+                "wave_seconds": wave_elapsed,
+                "wave_streams": n_slots,
+                "wave_agg_tps": wave_agg_tps,
+                "tokens_per_second": slot.solo_tps,
+                "peak_train_bytes": peak_bytes,
+                "prefix_leak": slot.prefix_leak,
+                "gradient_error": slot.grad_err,
+                "telemetry": telemetry,
+                "max_abs_psi": telemetry["max_abs_psi"],
+                "init_loss": slot.init_loss,
+                "final_loss": final_loss,
+                "stable": True,
+                "metrics": metrics,
+                "axes": axes,
+                "raw_overall": axes["overall"],
+                "final": slot.final,
+            }
+
+        save_atomic(out_path, row)
+        ax = row["axes"]
+        print(
+            f"DONE {slot.genome.canonical_key} | RAW={ax['overall']*100:.2f}% (LEG={ax['legacy_overall']*100:.2f}%) "
+            f"(R={ax['reasoning']*100:.1f}% M={ax['memory']*100:.1f}% A={ax['adaptability']*100:.1f}%) "
+            f"| P={row['parameters']:,} S={row['total_state_floats']} | solo={row['tokens_per_second']:.0f} tok/s "
+            f"| wave={n_slots}x ({wave_agg_tps:.0f} agg tok/s)",
+            flush=True,
+        )
+
+    del slots
+    torch.cuda.empty_cache()
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("jobs", type=Path)
     ap.add_argument("--cpu", action="store_true")
+    ap.add_argument("--streams", type=int, default=1, help="Concurrent CUDA-Graph streams per GPU process (1=sequential, 8-12=multi-stream wave)")
     args = ap.parse_args()
 
     device = torch.device("cpu" if (args.cpu or not torch.cuda.is_available()) else "cuda")
@@ -548,6 +921,22 @@ def main() -> None:
         torch.backends.cudnn.allow_tf32 = True
 
     jobs = json.loads(args.jobs.read_text(encoding="utf-8"))
+    n_streams = max(1, int(args.streams))
+
+    # Multi-stream wave mode on CUDA for non-retime training jobs!
+    if device.type == "cuda" and n_streams > 1 and jobs and not any(bool(j.get("retime_only", False)) for j in jobs):
+        batches_cache: dict = {}
+        eval_cache: dict = {}
+        # Group by (steps, batch_size, arena_mix) preserving job order, then chunk into waves of n_streams
+        grouped_jobs: dict[tuple, list[dict]] = {}
+        for j in jobs:
+            gkey = (int(j["steps"]), int(j.get("batch_size", 128)), str(j.get("arena_mix", "v4_extended")))
+            grouped_jobs.setdefault(gkey, []).append(j)
+        for g_jobs in grouped_jobs.values():
+            for i in range(0, len(g_jobs), n_streams):
+                run_wave_multistream_v4(g_jobs[i : i + n_streams], batches_cache, eval_cache, device=device)
+        return
+
     cached_key = None
     batches = None
     stream_hash = ""

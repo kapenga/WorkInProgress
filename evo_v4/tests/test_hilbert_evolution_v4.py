@@ -175,7 +175,10 @@ class EvolutionV4Tests(unittest.TestCase):
     def test_controller_dedup_provisional_separation_and_resume(self):
         calls = []
 
-        def fake_dispatch(root, tag, jobs, n_gpus, workers_per_gpu=1, cpu=False):
+        seen_streams = {}
+
+        def fake_dispatch(root, tag, jobs, n_gpus, workers_per_gpu=1, streams_per_worker=1, cpu=False):
+            seen_streams[tag] = streams_per_worker
             for j in jobs:
                 calls.append(j)
                 g = eg.GenomeV4(**j["genome"])
@@ -219,12 +222,14 @@ class EvolutionV4Tests(unittest.TestCase):
             patch.object(
                 sys, "argv",
                 [
-                    "evolve_hilbert_v4.py", "--out", d, "--gpus", "4", "--population", "10", "--elite", "7",
+                    "evolve_hilbert_v4.py", "--out", d, "--gpus", "4", "--streams", "8", "--population", "10", "--elite", "7",
                     "--generations", "2", "--steps", "16", "--batch-size", "32", "--seeds", "2201", "2202", "--confirm", "2301",
                 ],
             ),
         ):
             evo.main()
+            self.assertEqual(seen_streams.get("gen0"), 8)
+            self.assertEqual(seen_streams.get("retime"), 1)
             self.assertTrue((Path(d) / "confirmed.json").exists())
             self.assertTrue((Path(d) / "retimed_finalists.json").exists())
             self.assertTrue((Path(d) / "LIVE_REPORT.md").exists())
@@ -232,6 +237,37 @@ class EvolutionV4Tests(unittest.TestCase):
             calls.clear()
             evo.main()
             self.assertEqual(calls, [])
+
+            # Test --allow-worker-upgrade allows worker hash bump while rejecting genome hash bump
+            cfg_path = Path(d) / "config.json"
+            cfg = json.loads(cfg_path.read_text())
+            cfg["source"]["evo_v4_worker.py"] = "old_worker_hash"
+            cfg_path.write_text(json.dumps(cfg))
+            with patch.object(
+                sys, "argv",
+                [
+                    "evolve_hilbert_v4.py", "--out", d, "--gpus", "4", "--streams", "12", "--allow-worker-upgrade",
+                    "--population", "10", "--elite", "7", "--generations", "2", "--steps", "16", "--batch-size", "32",
+                    "--seeds", "2201", "2202", "--confirm", "2301",
+                ],
+            ):
+                calls.clear()
+                evo.main()
+                self.assertEqual(calls, [])
+            cfg = json.loads(cfg_path.read_text())
+            self.assertTrue(cfg.get("worker_upgraded"))
+            cfg["source"]["evo_v4_genome.py"] = "tampered_genome_hash"
+            cfg_path.write_text(json.dumps(cfg))
+            with patch.object(
+                sys, "argv",
+                [
+                    "evolve_hilbert_v4.py", "--out", d, "--gpus", "4", "--streams", "12", "--allow-worker-upgrade",
+                    "--population", "10", "--elite", "7", "--generations", "2", "--steps", "16", "--batch-size", "32",
+                    "--seeds", "2201", "2202", "--confirm", "2301",
+                ],
+            ):
+                with self.assertRaises(SystemExit):
+                    evo.main()
 
             # Inject a 1-seed provisional file and confirm watch_evo_v4 separates it from complete seeds!
             sel = Path(d) / "selection"
