@@ -1,0 +1,56 @@
+# HilbertDelta — H200 Server Staging (`WorkInProgress`)
+
+Private transfer repository for preparing and scaling HilbertDelta experiments on the `4× H200` server.
+
+## 1. Quickstart (Zero Root Required)
+
+```bash
+git clone https://github.com/kapenga/WorkInProgress.git
+cd WorkInProgress
+
+# Optional: set proxy / HF token if behind corporate firewall or shared NAT
+# export HTTPS_PROXY=http://proxy.corp:8080
+# export HF_TOKEN=hf_...
+
+# Create venv, install deps, and run a zero-byte pre-flight check:
+bash scripts/setup_h200.sh /data/hilbert_corpus pilot 6
+```
+
+## 2. Multi-Tier Resumable Corpus Download
+
+All tiers write into the **same directory structure** and lock all HuggingFace / Xet / temp caches strictly inside `<root>/_hf_cache`, so you can start small (`pilot`) and expand seamlessly to `stage1` or `all` without re-downloading existing files.
+
+| `--stage` | Approx. Compressed Size | Approx. Raw Text | Contents |
+|---|---:|---:|---|
+| `pilot` | `~49.5 GB` | `~150 GB` | All 5 domains (Math, ArXiv/Lean/Coq, Full-Text Code, Reasoning CoT, Wikipedia EN) for immediate H200 scaling tests |
+| `reasoning` | `~117.5 GB` | `~360 GB` | Full verified Reasoning, Math & Code CoT suite (`OpenMathReasoning`, `OpenCodeReasoning`, `SYNTHETIC-1`, `OpenThoughts`, `NuminaMath`, `Codeforces-CoTs`, etc.) |
+| `stage1` | `~600 GB` | `~1.9 TB` | Full `reasoning` + `stackv2_edu`, `opc-code`, `finemath`, `proof-pile-2`, `stackexchange`, `wikipedia_en` |
+| `stage2` | `~792 GB` | `~2.5 TB` | `peS2o v3`, `Cosmopedia-v2`, `FineWeb-Edu-Dedup` |
+| `all` | `~1.39 TB` | `~4.4 TB` | Complete `stage1 + stage2` full-text flagship corpus (20 public repos, zero gated/blob-ID stubs) |
+
+### Launch Commands
+
+```bash
+source .venv/bin/activate
+
+# Start with the fast 5-domain pilot (~49.5 GB):
+nohup python -u scripts/download_training_data.py \
+  --root /data/hilbert_corpus --stage pilot --workers 6 --continue-on-error \
+  > download_pilot.log 2>&1 < /dev/null &
+
+# Later, expand seamlessly to Stage 1 (~600 GB) with a 100 GB free-space safety guard:
+nohup python -u scripts/download_training_data.py \
+  --root /data/hilbert_corpus --stage stage1 --workers 8 --min-free-gb 100 --continue-on-error --clean-cache \
+  > download_stage1.log 2>&1 < /dev/null &
+
+# Audit downloaded files & refresh manifest.json anytime:
+python scripts/download_training_data.py --root /data/hilbert_corpus --stage all --verify
+```
+
+## 3. Shared `8× H200` Node Isolation (4 Training GPUs)
+
+```bash
+export CUDA_VISIBLE_DEVICES=4,5,6,7
+# Optional power cap (~75-80% TDP -> ~92% throughput, -25% heat/power):
+# sudo nvidia-smi -i 4,5,6,7 -pl 540
+```

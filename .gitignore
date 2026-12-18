@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.log
+*.pt
+*.safetensors
+*.bin
+*.u32
+*.u64
+*.u8
+*.f32
+*.npz
+_hf_cache/
+data/
+runs/

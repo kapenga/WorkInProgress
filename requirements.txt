@@ -1,0 +1,6 @@
+# H200 training data download, verification, and sharding dependencies
+huggingface_hub[hf_xet]>=0.30.0
+pyarrow>=17.0.0
+zstandard>=0.22.0
+numpy>=1.26.0
+tqdm>=4.66.0
