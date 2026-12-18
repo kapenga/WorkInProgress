@@ -63,16 +63,17 @@ echo "$CUDA_VISIBLE_DEVICES"  # -> 4,5,6,7
 
 Zero-dependency standalone evolutionary architecture search (`>10^11` pure-`O(1)` topologies: multi-vector banks, temporary copy/clipboard/shadow-undo, 1–2 multi-hop queries, 1–2 heterogeneous writers, asymmetric layer widths, internal micro-pondering, auto-calibrated metabolic fitness, 7 protected species niches, and Stage-2 deep promotion).
 
-### Launch on 4× H200 (`2 workers/GPU = 8 concurrent CUDA-Graph workers`, locked to `GPUs 4,5,6,7`)
+### Launch on 4× H200 (`1 worker/GPU = 4 concurrent CUDA-Graph workers`, locked to `GPUs 4,5,6,7`)
 ```bash
 cd evo_v3
-nohup bash scripts/run_h200_evo_v3.sh runs/h200_evoarch_v3 evolution 2 > evo_v3.log 2>&1 < /dev/null &
+bash start_evo.sh
+# (Pass a 3rd arg of 2 later if you want 2 workers/GPU: bash start_evo.sh runs/h200_evoarch_v3 evolution 2)
 ```
 
 ### Live Insight & All-Time Top-10 Dashboard (Works Mid-Generation!)
 ```bash
-# Auto-refreshing Top-10 leaderboard + 7 species + emerging gene enrichment + live GPU stats:
-python3 scripts/watch_evo_v3.py runs/h200_evoarch_v3 --watch 30
+cd evo_v3
+bash watch_evo.sh
 
 # Or print the auto-updated markdown report anytime:
 cat runs/h200_evoarch_v3/LIVE_REPORT.md

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 import subprocess
 import time
@@ -259,12 +260,12 @@ def write_live_report(run_dir: Path, top_k: int = 10) -> str:
 
 def gpu_banner() -> str:
     try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader"],
-            text=True,
-            timeout=5,
-        ).strip()
-        return out
+        cmd = ["nvidia-smi"]
+        vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+        if vis and vis != "-1":
+            cmd += ["-i", vis]
+        cmd += ["--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader"]
+        return subprocess.check_output(cmd, text=True, timeout=5).strip()
     except Exception:
         return ""
 
