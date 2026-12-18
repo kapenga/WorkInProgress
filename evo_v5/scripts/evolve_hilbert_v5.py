@@ -414,13 +414,16 @@ def evaluate_population_v5(
                         dk: float(statistics.mean(r.get("depth_accuracy", {}).get(t, {}).get(dk, 0.0) for r in rows))
                         for dk in dkeys
                     }
-            ttc_rows = [r["ttc_probe"] for r in rows if r.get("ttc_probe") and r["ttc_probe"].get("curve")]
-            if ttc_rows:
+            ttc_rows = [r["ttc_probe"] for r in rows if r.get("ttc_probe") and r["ttc_probe"].get("curve") and r["ttc_probe"].get("contrast") == "2K_minus_K"]
+            if ttc_rows and len(ttc_rows) == len(rows):
                 ckeys = sorted(ttc_rows[0]["curve"].keys(), key=int)
+                k_val = int(ttc_rows[0]["train_iters"])
+                avg_curve = {ck_i: float(statistics.mean(tr["curve"][ck_i] for tr in ttc_rows)) for ck_i in ckeys}
                 ttc_avg = {
-                    "train_iters": int(ttc_rows[0]["train_iters"]),
-                    "curve": {ck_i: float(statistics.mean(tr["curve"][ck_i] for tr in ttc_rows)) for ck_i in ckeys},
-                    "extrap_gain": float(statistics.mean(tr.get("extrap_gain", 0.0) for tr in ttc_rows)),
+                    "train_iters": k_val,
+                    "curve": avg_curve,
+                    "extrap_gain": float(avg_curve[str(2 * k_val)] - avg_curve[str(k_val)]),
+                    "contrast": "2K_minus_K",
                 }
             else:
                 ttc_avg = {}

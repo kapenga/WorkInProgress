@@ -102,7 +102,9 @@ def evaluate_arena_v5_with_depths_and_ttc(
         probe_tasks = [t for t in EVO5_NEW_TASKS if t in eval_suite]
         probe_n = min(96, batch_size)
         curve: dict[str, float] = {}
-        for k_it in (1, 2, 4, 8, 16):
+        # Keep the standard curve and pre-specify K versus 2K for every seed.
+        k = int(g.recur_iters)
+        for k_it in sorted({1, 2, 4, 8, 16, k, 2 * k}):
             task_scores = []
             for name in probe_tasks:
                 item = eval_suite[name]
@@ -114,14 +116,11 @@ def evaluate_arena_v5_with_depths_and_ttc(
                 denom = max(1.0, float(bm.sum().item()))
                 task_scores.append(float(((pred == bt) & bm).sum().item()) / denom)
             curve[str(k_it)] = float(np.mean(task_scores))
-        # Compare best extrapolated iter (> train iters) against trained iter!
-        train_key = str(min((1, 2, 4, 8, 16), key=lambda x: abs(x - g.recur_iters)))
-        base_v = curve[train_key]
-        extrap_vals = [curve[str(k)] for k in (2, 4, 8, 16) if k > g.recur_iters]
         ttc_probe = {
-            "train_iters": int(g.recur_iters),
+            "train_iters": k,
             "curve": curve,
-            "extrap_gain": float(max(extrap_vals) - base_v) if extrap_vals else 0.0,
+            "extrap_gain": float(curve[str(2 * k)] - curve[str(k)]),
+            "contrast": "2K_minus_K",
         }
 
     return metrics, telemetry, depth_acc, ttc_probe

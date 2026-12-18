@@ -99,13 +99,16 @@ def load_live_summary_v5(run_dir: Path, top_k: int = 12) -> tuple[str, dict]:
             p_deltas = [float(r["raw_overall"] - base_by_seed[str(r["seed"])]) for r in rows if str(r["seed"]) in base_by_seed]
             task_names = sorted(rows[0]["metrics"].keys())
             task_acc = {t: float(statistics.mean(r["metrics"][t]["accuracy"] for r in rows)) for t in task_names}
-            ttc_rows = [r["ttc_probe"] for r in rows if r.get("ttc_probe") and r["ttc_probe"].get("curve")]
-            if ttc_rows:
+            ttc_rows = [r["ttc_probe"] for r in rows if r.get("ttc_probe") and r["ttc_probe"].get("curve") and r["ttc_probe"].get("contrast") == "2K_minus_K"]
+            if ttc_rows and len(ttc_rows) == len(rows):
                 ckeys = sorted(ttc_rows[0]["curve"].keys(), key=int)
+                k_val = int(ttc_rows[0]["train_iters"])
+                avg_curve = {ck_i: float(statistics.mean(tr["curve"][ck_i] for tr in ttc_rows)) for ck_i in ckeys}
                 ttc_avg = {
-                    "train_iters": int(ttc_rows[0]["train_iters"]),
-                    "curve": {ck_i: float(statistics.mean(tr["curve"][ck_i] for tr in ttc_rows)) for ck_i in ckeys},
-                    "extrap_gain": float(statistics.mean(tr.get("extrap_gain", 0.0) for tr in ttc_rows)),
+                    "train_iters": k_val,
+                    "curve": avg_curve,
+                    "extrap_gain": float(avg_curve[str(2 * k_val)] - avg_curve[str(k_val)]),
+                    "contrast": "2K_minus_K",
                 }
             else:
                 ttc_avg = {}
@@ -221,14 +224,16 @@ def load_live_summary_v5(run_dir: Path, top_k: int = 12) -> tuple[str, dict]:
         if ttc_cands:
             ttc_cands.sort(key=lambda r: (-r["ttc_probe"].get("extrap_gain", 0.0), -r["raw_overall"]))
             lines.append("## Test-Time Compute Extrapolation (Frozen Weights: 1 → 2 → 4 → 8 → 16 Iters on Evo5 Reasoning)")
-            lines.append("| Train Iters | 1 | 2 | 4 | 8 | 16 | Extrap Δ | Raw | Architecture |")
-            lines.append("|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+            lines.append("| K | 1 | 2 | 4 | 8 | 16 | At K | At 2K | 2K - K | Raw | Architecture |")
+            lines.append("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
             for r in ttc_cands[:8]:
                 tp = r["ttc_probe"]
                 c = tp["curve"]
+                k = int(tp["train_iters"])
                 lines.append(
                     f"| {tp['train_iters']} | {c.get('1',0)*100:.1f}% | {c.get('2',0)*100:.1f}% | {c.get('4',0)*100:.1f}% "
-                    f"| {c.get('8',0)*100:.1f}% | {c.get('16',0)*100:.1f}% | **{tp.get('extrap_gain',0)*100:+.2f} pp** "
+                    f"| {c.get('8',0)*100:.1f}% | {c.get('16',0)*100:.1f}% | "
+                    f"{c[str(k)]*100:.2f}% | {c[str(2*k)]*100:.2f}% | **{tp['extrap_gain']*100:+.2f} pp** "
                     f"| {r['raw_overall']*100:.2f}% | `{r['summary']}` |"
                 )
             lines.append("")

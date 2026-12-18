@@ -151,6 +151,27 @@ class EvolutionV5Tests(unittest.TestCase):
                 self.assertEqual(lg.shape, (2, 12, 64))
                 self.assertTrue(torch.isfinite(lg).all(), f"Non-finite TTC logits at iter={k_it}")
 
+    def test_exact_ttc_pair(self):
+        from types import SimpleNamespace
+        # The old nearest-depth / best-of rule reports +100 pp on this curve.
+        class Stub(torch.nn.Module):
+            def forward_logits(self, x, override_recur_iters=None):
+                hits = {2: 0, 3: 3, 6: 2, 8: 4}.get(override_recur_iters, 0)
+                logits = torch.zeros((*x.shape, 2))
+                logits[:hits, :, 1] = 1
+                return logits
+
+        labels = torch.ones((4, 1), dtype=torch.long)
+        item = {"tokens": labels, "mask": labels.bool(), "valid_slice": (0, 2)}
+        for k in range(2, 9):
+            with patch.object(wk, "evaluate_arena_v4", return_value=({}, {})):
+                _, _, _, ttc = wk.evaluate_arena_v5_with_depths_and_ttc(
+                    Stub(), SimpleNamespace(recur_iters=k), {"expr_eval": item}, torch.device("cpu")
+                )
+            self.assertEqual(ttc["extrap_gain"], ttc["curve"][str(2 * k)] - ttc["curve"][str(k)])
+            if k == 3:
+                self.assertEqual(ttc["extrap_gain"], -0.25)
+
     def test_controller_end_to_end_niches_deep_confirm_retime_and_resume(self):
         calls = []
         seen_streams = {}
@@ -189,7 +210,8 @@ class EvolutionV5Tests(unittest.TestCase):
                         val = 0.78
                     metrics[k] = {"axis": ax, "diagnostic_only": (ax == "diagnostic"), "accuracy": val, "raw64_accuracy": val * 0.95, "bpt": 0.9}
                 axes = dom5.score_axes_v5(metrics, arena_mix="v5_reasoning")
-                ttc = {"train_iters": g.recur_iters, "curve": {"1": 0.45, "2": 0.55, "4": 0.62, "8": 0.66, "16": 0.68}, "extrap_gain": 0.06} if g.recur_iters > 1 else {}
+                curve = {str(k): 0.4 + k / 100 for k in (1, 2, 4, 8, 16, g.recur_iters, 2 * g.recur_iters)}
+                ttc = {"train_iters": g.recur_iters, "curve": curve, "contrast": "2K_minus_K", "extrap_gain": g.recur_iters / 100} if g.recur_iters > 1 else {}
                 row = {
                     **j, "id": g.canonical_key, "canonical_spec": g.canonical_spec(), "equations": list(g.equations_str()),
                     "arena_version": dom5.ARENA_V5_VERSION, "stable": True, "abort_reason": None,
