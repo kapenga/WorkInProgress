@@ -80,3 +80,23 @@ cat runs/h200_evoarch_v3/LIVE_REPORT.md
 ```
 
 *(Everything is 100% resumable: if interrupted, re-run the exact same command and completed trials are reused automatically. To run a matched-budget random-search scientific control, pass `random` instead of `evolution`.)*
+
+## 5. Evolution v4 (`evo_v4/` — Isolated Successor, 4× H200, Default `3` Workers/GPU = 12 Workers)
+
+Strictly isolated from `evo_v3/` — resolves all Evo3 review diagnostics (ordered Q1/Q2 queries, canonical active dedup, identity-preserving directional box projection, active-only gain tiles, shortcut-free prime noisy `timeseries_v4`, balanced `prog_exec_v4`, dual-task `task_switch_v4`, Astra's `scope`/`path`/`regime` domains, shared mmap stream cache, and isolated finalist re-timing).
+
+### Launch on 4× H200 (`3 workers/GPU = 12 concurrent CUDA-Graph workers`, locked to `GPUs 4,5,6,7`)
+```bash
+cd ~/WorkInProgress
+git pull
+cd evo_v4
+bash start_evo_v4.sh                                           # 3 workers/GPU (12 total, ~1.1h full run!)
+# Optional: bump to 4 workers/GPU (16 total):
+# bash start_evo_v4.sh runs/h200_evo4 evolution 4 v4_extended
+```
+
+### Live Complete-Seed Top-10 Dashboard
+```bash
+cd ~/WorkInProgress/evo_v4
+bash watch_evo_v4.sh
+```
