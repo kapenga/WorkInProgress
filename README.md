@@ -47,10 +47,14 @@ nohup python -u scripts/download_training_data.py \
 python scripts/download_training_data.py --root /data/hilbert_corpus --stage all --verify
 ```
 
-## 3. Shared `8× H200` Node Isolation (4 Training GPUs)
+## 3. Shared `8× H200` Node Isolation (Locked to GPUs `4,5,6,7`)
+
+`scripts/setup_h200.sh` automatically locks `CUDA_VISIBLE_DEVICES=4,5,6,7` both during setup and permanently inside `.venv/bin/activate`, so every future SSH session that activates `.venv` is restricted to GPUs `4,5,6,7` (never touching GPUs `0,1,2,3`).
 
 ```bash
-export CUDA_VISIBLE_DEVICES=4,5,6,7
-# Optional power cap (~75-80% TDP -> ~92% throughput, -25% heat/power):
+source .venv/bin/activate
+echo "$CUDA_VISIBLE_DEVICES"  # -> 4,5,6,7
+
+# Optional power cap on GPUs 4,5,6,7 (~75-80% TDP -> ~92% throughput, -25% heat/power):
 # sudo nvidia-smi -i 4,5,6,7 -pl 540
 ```

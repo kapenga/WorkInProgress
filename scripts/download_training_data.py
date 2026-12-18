@@ -228,6 +228,8 @@ def main() -> int:
     os.environ["HF_XET_CACHE"] = str(cache_dir / "xet")
     os.environ["TMPDIR"] = str(tmp_dir)
     os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
+    # Default GPU visibility strictly to GPUs 4,5,6,7 on the shared 8x H200 node
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "4,5,6,7")
 
     jobs = select_jobs(args.stage, args.only, args.skip)
     if not jobs:
