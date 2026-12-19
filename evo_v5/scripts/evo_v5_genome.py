@@ -961,13 +961,12 @@ class HilbertDeltaV50_OpenEvo(nn.Module):
             self.rev_gate = None
 
         # Multi-bank cross-coupling (when K > 1 and bank_mix != independent; factored low-rank!)
+        self.ring_gate = None
+        self.mix_mat = None
         if self.K > 1 and g.bank_mix == "ring":
             self.ring_gate = nn.Parameter(torch.full((self.K, 1), -2.5))
         elif self.K > 1 and g.bank_mix == "all_to_all":
             self.mix_mat = nn.Parameter(torch.eye(self.K) * 0.9 + 0.1 / self.K)
-        else:
-            self.ring_gate = None
-            self.mix_mat = None
 
         # Final readout head
         self.out_norm = RMSNorm(self.d_read)

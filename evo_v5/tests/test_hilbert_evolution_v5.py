@@ -82,6 +82,22 @@ class EvolutionV5Tests(unittest.TestCase):
                 if p.grad is not None:
                     self.assertTrue(torch.isfinite(p.grad).all(), f"Non-finite grad in founder {idx} param {name}")
 
+    def test_all_bank_mix_write_gain_commit_and_write_modes(self):
+        toks = torch.randint(0, 64, (2, 8))
+        for bm in eg.BANK_MIXES:
+            for wg in eg.WRITE_GAINS:
+                for cm in eg.COMMIT_MODES:
+                    for wm in eg.WRITE_MODES:
+                        g = eg.GenomeV5(
+                            n_vectors=2, bank_dim=64, bank_mix=bm, d_read=64,
+                            layers=(("swiglu", 64), ("err_corr", 64)),
+                            write_mode=wm, write_slot=0, write_gain=wg, commit_mode=cm,
+                        )
+                        net = eg.build_model_v5(g, seed=7, device=torch.device("cpu"))
+                        lg = net.forward_logits(toks)
+                        self.assertEqual(lg.shape, (2, 8, 64))
+                        self.assertTrue(torch.isfinite(lg).all())
+
     def test_gradual_scaling_and_canonical_dedup(self):
         rng = random.Random(202)
         g = eg.FOUNDERS_V5[0]
