@@ -266,7 +266,7 @@ def load_live_atlas_v6(run_dir: Path, top_k: int = 15) -> tuple[str, dict]:
     for topo in TOPOLOGY_FAMILIES:
         t_r0 = [r for r in r0_rows if r.get("topology") == topo]
         n = len(t_r0)
-        kills = sum(1 for r in t_r0 if r.get("abort_reason") == "step50_dead")
+        kills = sum(1 for r in t_r0 if r.get("abort_reason") in ("step50_no_learn", "step50_dead"))
         st_r0 = [r for r in t_r0 if r.get("stable") and r.get("val_bpt", 99.0) < 9.0]
         hits = sum(1 for r in st_r0 if r["val_bpt"] <= top20_thresh)
         t_r1 = [r for r in r1_stable if r.get("topology") == topo]

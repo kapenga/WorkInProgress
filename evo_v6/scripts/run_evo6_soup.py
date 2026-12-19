@@ -255,11 +255,17 @@ def dispatch_workers_v6(
 # ---------------------------------------------------------------------------
 # Empirical Prior Learning (Stage 1 Census -> Stage 2 Mutation Distributions!)
 # ---------------------------------------------------------------------------
-def compute_learned_priors_v6(rung0_rows: list[dict], rung1_rows: list[dict], floor: float = 0.15) -> dict:
+def compute_learned_priors_v6(
+    rung0_rows: list[dict],
+    rung1_rows: list[dict],
+    rung2_rows: list[dict] | None = None,
+    floor: float = 0.15,
+) -> dict:
     """Build data-driven probability distributions over every architectural choice from independent
-    blank-slate Primordial Soup outcomes (smoothed with a `floor` uniform exploration guarantee!)."""
+    blank-slate Primordial Soup outcomes (smoothed across Rung 0, Rung 1, and Rung 2 with a uniform floor!)."""
     if not rung0_rows:
         return {}
+    rung2_rows = rung2_rows or []
 
     stable_r0 = [r for r in rung0_rows if r.get("stable") and r.get("val_bpt", 99.0) < 9.0]
     bpt_sorted = sorted(r["val_bpt"] for r in stable_r0)
@@ -270,6 +276,7 @@ def compute_learned_priors_v6(rung0_rows: list[dict], rung1_rows: list[dict], fl
         top_cnt: Counter = Counter()
         bpts: dict[str, list[float]] = defaultdict(list)
         r1_scores: dict[str, list[float]] = defaultdict(list)
+        r2_scores: dict[str, list[float]] = defaultdict(list)
 
         for r in rung0_rows:
             g = GenomeV6.from_dict(r["genome"])
@@ -289,7 +296,15 @@ def compute_learned_priors_v6(rung0_rows: list[dict], rung1_rows: list[dict], fl
             for v in extract_fn(g, r):
                 r1_scores[v].append(float(r.get("rung1_mean", 0.0)))
 
-        # Empirical weight = Laplace-smoothed top-20% survival rate + Rung-1 bonus, mixed with uniform floor!
+        for r in rung2_rows:
+            if not r.get("stable"):
+                continue
+            g = GenomeV6.from_dict(r["genome"])
+            for v in extract_fn(g, r):
+                r2_scores[v].append(float(r.get("raw_overall", 0.0)))
+
+        # Empirical weight = Laplace-smoothed R0 survival + R1 bonus + smoothed R2 full-eval evidence!
+        r2_global = float(statistics.mean(r.get("raw_overall", 0.0) for r in rung2_rows if r.get("stable"))) if any(r.get("stable") for r in rung2_rows) else 0.0
         raw_w = {}
         stats = {}
         for v in all_vals:
@@ -297,13 +312,19 @@ def compute_learned_priors_v6(rung0_rows: list[dict], rung1_rows: list[dict], fl
             k = top_cnt[v]
             rate = (k + 1.0) / (n + 5.0)
             r1_m = float(statistics.mean(r1_scores[v])) if r1_scores[v] else 0.0
-            raw_w[v] = rate * (1.0 + 2.0 * r1_m)
+            n2 = len(r2_scores[v])
+            r2_shrunk = ((sum(r2_scores[v]) + 2.0 * r2_global) / (n2 + 2.0)) if r2_global > 0.0 else 0.0
+            r2_max = float(max(r2_scores[v])) if r2_scores[v] else 0.0
+            raw_w[v] = rate * (1.0 + 1.5 * r1_m) * (1.0 + 3.0 * r2_shrunk + 1.5 * r2_max)
             stats[v] = {
                 "tried": int(n),
                 "top20_hits": int(k),
                 "top20_rate": round(float(k / max(1, n)), 4),
                 "mean_bpt": round(float(statistics.mean(bpts[v])), 4) if bpts[v] else 9.99,
                 "mean_r1": round(r1_m, 4),
+                "n_r2": int(n2),
+                "mean_r2": round(float(statistics.mean(r2_scores[v])), 4) if r2_scores[v] else 0.0,
+                "max_r2": round(r2_max, 4),
             }
 
         s_tot = sum(raw_w.values()) or 1.0
@@ -328,6 +349,7 @@ def compute_learned_priors_v6(rung0_rows: list[dict], rung1_rows: list[dict], fl
         "n_rung0_total": len(rung0_rows),
         "n_rung0_stable": len(stable_r0),
         "n_rung1_total": len(rung1_rows),
+        "n_rung2_total": len(rung2_rows),
         "top20_bpt_threshold": round(float(top20_thresh), 4),
         "exploration_floor": floor,
         # Ready-to-pass flat sampling weights for sample_primordial_genome_v6(rng, priors=...)
@@ -557,7 +579,7 @@ def run_soup_v6(args, root: Path) -> None:
             run_rung2_promotion(f"w{wave_idx}_r2", max_promote=args.r2_batch)
 
         # Update learned_priors.json + LIVE_ATLAS.md after every wave!
-        priors = compute_learned_priors_v6(rung0_rows, rung1_rows)
+        priors = compute_learned_priors_v6(rung0_rows, rung1_rows, rung2_rows)
         write_json(root / "learned_priors.json", priors)
         try:
             from watch_evo_v6 import write_live_atlas_v6
@@ -580,7 +602,7 @@ def run_soup_v6(args, root: Path) -> None:
                     rung1_rows.append(row)
 
     run_rung2_promotion("final_r2", max_promote=max(10, args.r2_batch))
-    priors = compute_learned_priors_v6(rung0_rows, rung1_rows)
+    priors = compute_learned_priors_v6(rung0_rows, rung1_rows, rung2_rows)
     write_json(root / "learned_priors.json", priors)
     try:
         from watch_evo_v6 import write_live_atlas_v6
