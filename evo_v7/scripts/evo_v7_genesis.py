@@ -1,21 +1,19 @@
-"""HilbertDelta Evolution v7 — Neural Genesis (True Zero-Template Temporal Computational Graphs).
+"""HilbertDelta Evolution v7 — Neural Genesis v2 (True Zero-Template Temporal Computational Graphs).
 
 ZERO architectural templates. ZERO built-in memory banks. ZERO built-in readers/writers.
 ZERO mandatory recurrence. ZERO HilbertDelta smuggling.
 
-An organism is purely:
-  1. External interface: Node 0 (INPUT token embedding) and Node N-1 (OUTPUT logits head).
-  2. Internal computational nodes (1..N-2): independent dimension, raw math/neural op, optional bound.
-  3. Directed temporal edges (src -> dst, delay, edge_type):
-       - delay = 0: instantaneous (strictly src < dst -> guaranteed within-step DAG)
-       - delay = 1: previous timestep t-1 (allowed anywhere: self-loops, backward feedback, cross-links)
-       - delay in {2, 3, 4, 8}: older history tap t-k (honestly charged k * dim_src state floats!)
-
-Automatic Exact FIR / IIR Compiler:
-  - Acyclic / feedforward / finite-delay (FIR) subgraphs compile to 100% parallel [B, T, d] ops
-    with ZERO sequential time loop!
-  - Only nodes inside or bridging directed cycles (IIR true recurrence) execute inside `for t in range(T)`.
-  - Exact streaming compatibility via `init_state` / `return_final_state` across ALL graphs.
+Incorporates all scientific audit fixes from Astra's review:
+  1. Explicit ordered operand ports (`port in {0, 1}`) + strict arity enforcement for binary ops
+     (`safe_div`, `dot_proj`, `bilinear`) BEFORE reachability pruning, cycle detection, hashing & compilation
+     -> ZERO ignored operands, ZERO imaginary memory!
+  2. Canonicalizes inactive edge/node aliases (unequal-width `scale`->`direct`, `concat_proj` `etype`->`direct`,
+     order-invariant `port`->`0`, non-delayed `init_mode`->`zeros`) BEFORE deduplication!
+  3. Evolvable initial state (`zeros | ones | rand_small | learned_vec | learned_scalar`) per delayed source node,
+     unlocking multiplicative memory (`Psi_t = x_t * Psi_{t-1}`) and symmetry breaking!
+  4. Honest separated anatomy metrics: persistent vector count, cyclic SCC count, multi-hop feedback flag,
+     in-cycle vs readout-only multiplication/subtraction, and cyclic state concentration!
+  5. Timing-preserving `add_node` / `del_node` mutations (delay-sum preservation) + `swap_ports` + `mutate_init`.
 """
 from __future__ import annotations
 
@@ -39,6 +37,11 @@ NODE_DIMS_V7: tuple[int, ...] = (64, 96, 128, 192, 256, 384, 512, 768, 1024)
 DELAY_CHOICES_V7: tuple[int, ...] = (0, 1, 2, 3, 4, 8)
 EDGE_TYPES_V7: tuple[str, ...] = ("direct", "scale", "linear")
 NODE_BOUNDS_V7: tuple[str, ...] = ("none", "rmsnorm", "tanh_clamp")
+INIT_MODES_V7: tuple[str, ...] = ("zeros", "ones", "rand_small", "learned_vec", "learned_scalar")
+
+# Strict 2-input binary ops (arity strictly enforced <= 2 with explicit ordered ports 0 & 1!)
+BINARY_OPS_V7: tuple[str, ...] = ("safe_div", "dot_proj", "bilinear")
+ORDERED_PORT_OPS_V7: tuple[str, ...] = ("sub", "safe_div", "dot_proj", "bilinear")
 
 MULTI_INPUT_OPS_V7: tuple[str, ...] = (
     "add",
@@ -73,13 +76,13 @@ UNARY_OPS_V7: tuple[str, ...] = (
 
 ALL_OPS_V7: tuple[str, ...] = MULTI_INPUT_OPS_V7 + UNARY_OPS_V7
 
+# Clean, non-overlapping anatomy classes defined strictly by actual persistent vector structure!
 ANATOMY_CLASSES_V7: tuple[str, ...] = (
     "pure_feedforward",
     "finite_delay_fir",
-    "single_hub_recurrent",
-    "dual_hub_recurrent",
-    "multi_hub_recurrent",
-    "tangled_feedback",
+    "single_vector_recurrent",
+    "dual_vector_recurrent",
+    "multi_vector_recurrent",
 )
 
 
@@ -88,14 +91,24 @@ def _snap_dim(d: int, lo: int = 64, hi: int = 1024) -> int:
     return min(NODE_DIMS_V7, key=lambda v: abs(v - c))
 
 
+def _snap_delay(d: int) -> int:
+    return min(DELAY_CHOICES_V7, key=lambda v: abs(v - int(d)))
+
+
 @dataclass(frozen=True)
 class NodeGene:
     dim: int = 128
-    op: str = "tanh"       # "input" for node 0, "output" for node N-1, else in ALL_OPS_V7
-    bound: str = "none"    # none | rmsnorm | tanh_clamp
+    op: str = "tanh"          # "input" for node 0, "output" for node N-1, else in ALL_OPS_V7
+    bound: str = "none"       # none | rmsnorm | tanh_clamp
+    init_mode: str = "zeros"  # zeros | ones | rand_small | learned_vec | learned_scalar (for delayed sources)
 
     def to_dict(self) -> dict:
-        return {"dim": int(self.dim), "op": str(self.op), "bound": str(self.bound)}
+        return {
+            "dim": int(self.dim),
+            "op": str(self.op),
+            "bound": str(self.bound),
+            "init_mode": str(self.init_mode),
+        }
 
     @classmethod
     def from_dict(cls, d: dict) -> "NodeGene":
@@ -103,6 +116,7 @@ class NodeGene:
             dim=int(d.get("dim", 128)),
             op=str(d.get("op", "tanh")),
             bound=str(d.get("bound", "none")),
+            init_mode=str(d.get("init_mode", "zeros")),
         )
 
 
@@ -112,9 +126,16 @@ class EdgeGene:
     dst: int
     delay: int = 0         # 0 (same step, src < dst), 1 (t-1), or k in {2,3,4,8}
     etype: str = "direct"  # direct | scale | linear
+    port: int = 0          # explicit operand slot (0 or 1 for ordered/binary ops; 0 otherwise)
 
     def to_dict(self) -> dict:
-        return {"src": int(self.src), "dst": int(self.dst), "delay": int(self.delay), "etype": str(self.etype)}
+        return {
+            "src": int(self.src),
+            "dst": int(self.dst),
+            "delay": int(self.delay),
+            "etype": str(self.etype),
+            "port": int(self.port),
+        }
 
     @classmethod
     def from_dict(cls, d: dict) -> "EdgeGene":
@@ -123,6 +144,7 @@ class EdgeGene:
             dst=int(d["dst"]),
             delay=int(d.get("delay", 0)),
             etype=str(d.get("etype", "direct")),
+            port=int(d.get("port", 0)),
         )
 
 
@@ -192,61 +214,110 @@ def _topo_sort_subset(nodes: set[int], edges: list[EdgeGene]) -> list[int]:
             if indeg[v] == 0:
                 q.append(v)
     if len(order) != len(nodes):
-        # Safety fallback (should never happen because CORE absorbed all cycles!)
         return sorted(nodes)
     return order
 
 
+def _enforce_arity_and_canonicalize(nodes: list[NodeGene], edges: list[EdgeGene]) -> list[EdgeGene]:
+    """Enforce strict <=2 arity on binary ops with explicit operand ports AND canonicalize inactive aliases."""
+    by_dst: dict[int, list[EdgeGene]] = defaultdict(list)
+    for e in edges:
+        dst_nd = nodes[e.dst]
+        src_nd = nodes[e.src]
+        # Canonicalize inactive edge adapters so equivalent circuits share one canonical_key!
+        et = e.etype if e.etype in EDGE_TYPES_V7 else "direct"
+        if dst_nd.op == "concat_proj":
+            et = "direct"
+        elif src_nd.dim != dst_nd.dim and et == "scale":
+            et = "direct"
+        pt = (1 if int(e.port) >= 1 else 0) if (dst_nd.op in ORDERED_PORT_OPS_V7) else 0
+        by_dst[e.dst].append(EdgeGene(e.src, e.dst, e.delay, et, pt))
+
+    out: list[EdgeGene] = []
+    for dst in sorted(by_dst.keys()):
+        elist = by_dst[dst]
+        # Deduplicate identical (src, dst, delay, port) keeping first deterministic occurrence
+        seen_k: set[tuple[int, int, int]] = set()
+        dedup: list[EdgeGene] = []
+        for e in elist:
+            k = (e.src, e.dst, e.delay)
+            if k not in seen_k:
+                seen_k.add(k)
+                dedup.append(e)
+
+        op = nodes[dst].op
+        if op in BINARY_OPS_V7 and len(dedup) > 2:
+            # Keep at most 1 edge in port 0 and 1 edge in port 1 (preserving port choice, NEVER ignoring executed edges!)
+            p0 = [e for e in dedup if e.port == 0]
+            p1 = [e for e in dedup if e.port == 1]
+            kept: list[EdgeGene] = []
+            if p0:
+                kept.append(p0[0])
+            if p1:
+                kept.append(p1[0])
+            for e in dedup:
+                if len(kept) >= 2:
+                    break
+                if e not in kept:
+                    kept.append(EdgeGene(e.src, e.dst, e.delay, e.etype, 1 if kept and kept[0].port == 0 else 0))
+            dedup = kept
+        elif op in BINARY_OPS_V7 and len(dedup) == 2 and dedup[0].port == dedup[1].port:
+            # Make explicit ordered slots (0, 1) unambiguous
+            dedup = [
+                EdgeGene(dedup[0].src, dedup[0].dst, dedup[0].delay, dedup[0].etype, 0),
+                EdgeGene(dedup[1].src, dedup[1].dst, dedup[1].delay, dedup[1].etype, 1),
+            ]
+        elif op in BINARY_OPS_V7 and len(dedup) == 1 and dedup[0].port != 0:
+            dedup = [EdgeGene(dedup[0].src, dedup[0].dst, dedup[0].delay, dedup[0].etype, 0)]
+
+        # Sort canonically: explicit port FIRST (so delayed edge in port 0 stays operand 0!), then delay, src!
+        dedup.sort(key=lambda x: (x.port, x.delay, x.src))
+        out.extend(dedup)
+
+    out.sort(key=lambda x: (x.dst, x.port, x.delay, x.src))
+    return out
+
+
 @dataclass(frozen=True)
 class GenesisGraphV7:
-    """Pure, template-free temporal computational graph."""
+    """Pure, template-free temporal computational graph with exact arity & canonical aliases."""
     nodes: tuple[NodeGene, ...]
     edges: tuple[EdgeGene, ...]
 
     def __post_init__(self) -> None:
         raw_nodes = list(self.nodes)[:MAX_NODES_V7]
         if len(raw_nodes) < 2:
-            raw_nodes = [NodeGene(128, "input", "none"), NodeGene(128, "output", "rmsnorm")]
+            raw_nodes = [NodeGene(128, "input", "none", "zeros"), NodeGene(128, "output", "rmsnorm", "zeros")]
 
-        # Enforce strictly minimal external interface (Node 0 = input, Node N-1 = output)
         N = len(raw_nodes)
         clean_nodes: list[NodeGene] = []
         for i, nd in enumerate(raw_nodes):
+            im = nd.init_mode if nd.init_mode in INIT_MODES_V7 else "zeros"
             if i == 0:
-                clean_nodes.append(NodeGene(_snap_dim(nd.dim, 64, 256), "input", "none"))
+                clean_nodes.append(NodeGene(_snap_dim(nd.dim, 64, 256), "input", "none", im))
             elif i == N - 1:
                 b = nd.bound if nd.bound in ("none", "rmsnorm") else "rmsnorm"
-                clean_nodes.append(NodeGene(_snap_dim(nd.dim, 64, 512), "output", b))
+                clean_nodes.append(NodeGene(_snap_dim(nd.dim, 64, 512), "output", b, "zeros"))
             else:
                 op = nd.op if nd.op in ALL_OPS_V7 else "tanh"
                 b = nd.bound if nd.bound in NODE_BOUNDS_V7 else "none"
-                clean_nodes.append(NodeGene(_snap_dim(nd.dim, 64, 1024), op, b))
+                clean_nodes.append(NodeGene(_snap_dim(nd.dim, 64, 1024), op, b, im))
 
-        # Clean edges: valid endpoints, no edges targeting INPUT(0) or leaving OUTPUT(N-1),
-        # strict DAG rule (src < dst) for delay == 0, deduplicate (src, dst, delay)!
-        seen_e: set[tuple[int, int, int]] = set()
-        clean_edges: list[EdgeGene] = []
+        # 1. Validate endpoints & strict delay==0 DAG rule
+        valid_edges: list[EdgeGene] = []
         for e in self.edges:
             s, d = int(e.src), int(e.dst)
             if s < 0 or s >= N - 1 or d <= 0 or d >= N:
                 continue
-            dl = int(e.delay)
-            if dl not in DELAY_CHOICES_V7:
-                dl = min(DELAY_CHOICES_V7, key=lambda v: abs(v - dl))
+            dl = _snap_delay(e.delay)
             if dl == 0 and s >= d:
-                # Delay 0 cannot form backward/self edge; skip cleanly (never force delay=1 silently!)
                 continue
-            et = e.etype if e.etype in EDGE_TYPES_V7 else "direct"
-            key = (s, d, dl)
-            if key in seen_e:
-                continue
-            seen_e.add(key)
-            clean_edges.append(EdgeGene(s, d, dl, et))
+            valid_edges.append(EdgeGene(s, d, dl, e.etype, int(e.port)))
 
-        # Sort edges canonically by (dst, delay, src)
-        clean_edges.sort(key=lambda x: (x.dst, x.delay, x.src))
+        # 2. Enforce strict binary arity BEFORE pruning/cycles/hashing -> ZERO ignored edges!
+        clean_edges = _enforce_arity_and_canonicalize(clean_nodes, valid_edges)
 
-        # Prune dead nodes that aren't on any INPUT -> OUTPUT path (preserving canonical compactness!)
+        # 3. Prune dead nodes not on any active INPUT -> OUTPUT path
         fwd: dict[int, list[int]] = defaultdict(list)
         bwd: dict[int, list[int]] = defaultdict(list)
         for e in clean_edges:
@@ -260,11 +331,12 @@ class GenesisGraphV7:
             remap = {old: new for new, old in enumerate(live)}
             pruned_nodes = [clean_nodes[old] for old in live]
             pruned_edges = [
-                EdgeGene(remap[e.src], remap[e.dst], e.delay, e.etype)
+                EdgeGene(remap[e.src], remap[e.dst], e.delay, e.etype, e.port)
                 for e in clean_edges
                 if e.src in remap and e.dst in remap
             ]
-            # Enforce max persistent state <= MAX_STATE_V7 by shrinking largest delayed nodes if needed
+
+            # 4. Enforce persistent state cap <= MAX_STATE_V7
             while True:
                 max_d: dict[int, int] = defaultdict(int)
                 for e in pruned_edges:
@@ -273,31 +345,30 @@ class GenesisGraphV7:
                 tot_s = sum(max_d[u] * pruned_nodes[u].dim for u in max_d)
                 if tot_s <= MAX_STATE_V7 or not max_d:
                     break
-                # Shrink the biggest state-consuming delayed node (or shorten its max delay)
                 worst_u = max(max_d.keys(), key=lambda u: max_d[u] * pruned_nodes[u].dim)
                 if pruned_nodes[worst_u].dim > 64:
                     nd = pruned_nodes[worst_u]
-                    pruned_nodes[worst_u] = NodeGene(_snap_dim(nd.dim // 2, 64, 1024), nd.op, nd.bound)
+                    pruned_nodes[worst_u] = NodeGene(_snap_dim(nd.dim // 2, 64, 1024), nd.op, nd.bound, nd.init_mode)
                 else:
-                    # Halve largest delay on worst_u
                     md = max_d[worst_u]
                     if md <= 1:
                         break
-                    new_dl = max(1, md // 2)
-                    new_pe = []
-                    seen2: set[tuple[int, int, int]] = set()
-                    for e in pruned_edges:
-                        dl2 = new_dl if (e.src == worst_u and e.delay == md) else e.delay
-                        k2 = (e.src, e.dst, dl2)
-                        if k2 not in seen2:
-                            seen2.add(k2)
-                            new_pe.append(EdgeGene(e.src, e.dst, dl2, e.etype))
-                    pruned_edges = new_pe
-            pruned_edges.sort(key=lambda x: (x.dst, x.delay, x.src))
-            object.__setattr__(self, "nodes", tuple(pruned_nodes))
+                    new_dl = _snap_delay(max(1, md // 2))
+                    pruned_edges = [
+                        EdgeGene(e.src, e.dst, new_dl if (e.src == worst_u and e.delay == md) else e.delay, e.etype, e.port)
+                        for e in pruned_edges
+                    ]
+
+            # 5. Re-canonicalize edge aliases (in case dims changed) & inactive init_mode on non-delayed nodes!
+            pruned_edges = _enforce_arity_and_canonicalize(pruned_nodes, pruned_edges)
+            delayed_srcs = {e.src for e in pruned_edges if e.delay >= 1}
+            final_nodes = [
+                NodeGene(nd.dim, nd.op, nd.bound, nd.init_mode if i in delayed_srcs else "zeros")
+                for i, nd in enumerate(pruned_nodes)
+            ]
+            object.__setattr__(self, "nodes", tuple(final_nodes))
             object.__setattr__(self, "edges", tuple(pruned_edges))
         else:
-            # Disconnected dead graph (kept cleanly so caller can reject in < 0.1ms!)
             object.__setattr__(self, "nodes", tuple(clean_nodes))
             object.__setattr__(self, "edges", tuple(clean_edges))
 
@@ -363,17 +434,19 @@ def partition_graph_v7(g: GenesisGraphV7) -> dict:
             self_loops.add(e.src)
 
     sccs = _tarjan_sccs(N, fwd)
-    cycle_nodes: set[int] = set(self_loops)
+    cyclic_sccs: list[list[int]] = []
+    cycle_nodes: set[int] = set()
     for comp in sccs:
-        if len(comp) > 1:
+        if len(comp) > 1 or (len(comp) == 1 and comp[0] in self_loops):
+            cyclic_sccs.append(sorted(comp))
             cycle_nodes.update(comp)
 
     if not cycle_nodes:
-        # 100% ACYCLIC (Pure feedforward OR finite-horizon FIR delay line): ZERO time loop!
         pre_set = set(range(1, N))
         pre_order = _topo_sort_subset(pre_set, list(g.edges))
         return {
             "cycle_nodes": set(),
+            "cyclic_sccs": [],
             "pre_order": pre_order,
             "core_order": [],
             "post_order": [],
@@ -382,10 +455,8 @@ def partition_graph_v7(g: GenesisGraphV7) -> dict:
     reach_from_cyc = _bfs(cycle_nodes, fwd)
     reach_to_cyc = _bfs(cycle_nodes, bwd)
     core_set = (reach_from_cyc & reach_to_cyc) - {0, N - 1}
-    # Core executes in ascending node index (valid topological order for all delay == 0 edges!)
     core_order = sorted(core_set)
 
-    # Nodes outside CORE reachable from CORE go to POST_PARALLEL; all others go to PRE_PARALLEL!
     post_set = (_bfs(core_set, fwd) - core_set) - {0}
     pre_set = set(range(1, N)) - core_set - post_set
 
@@ -393,6 +464,7 @@ def partition_graph_v7(g: GenesisGraphV7) -> dict:
     post_order = _topo_sort_subset(post_set, list(g.edges))
     return {
         "cycle_nodes": cycle_nodes,
+        "cyclic_sccs": cyclic_sccs,
         "pre_order": pre_order,
         "core_order": core_order,
         "post_order": post_order,
@@ -400,51 +472,54 @@ def partition_graph_v7(g: GenesisGraphV7) -> dict:
 
 
 def analyze_anatomy_v7(g: GenesisGraphV7) -> dict:
-    """Automatic unbiased structural anatomy & emergent-motif detector (for scientific tracking!)."""
+    """Honest, separated structural anatomy & emergent-motif analyzer (Astra's Bug 2 fix!)."""
     part = partition_graph_v7(g)
     cyc = part["cycle_nodes"]
+    cyclic_sccs = part["cyclic_sccs"]
     md = g.delayed_node_max_delay
-    tot_state = g.total_state_floats
     delayed_edges = [e for e in g.edges if e.delay >= 1]
-    backward_delayed = [e for e in delayed_edges if e.src > e.dst]
-    recurrent_delayed_nodes = sorted(u for u in md.keys() if u in cyc)
-    n_rec_hubs = len(recurrent_delayed_nodes)
+
+    # Separate delayed sources strictly INSIDE recurrent cycles from non-cyclic FIR delay sources!
+    cycle_delayed_edges = [e for e in delayed_edges if (e.src in cyc and e.dst in cyc)]
+    cycle_delayed_sources = sorted({e.src for e in cycle_delayed_edges})
+    n_cycle_vecs = len(cycle_delayed_sources)
 
     if not delayed_edges:
         acls = "pure_feedforward"
     elif not cyc:
         acls = "finite_delay_fir"
-    elif backward_delayed:
-        acls = "tangled_feedback"
-    elif n_rec_hubs <= 1:
-        acls = "single_hub_recurrent"
-    elif n_rec_hubs == 2:
-        acls = "dual_hub_recurrent"
+    elif n_cycle_vecs <= 1:
+        acls = "single_vector_recurrent"
+    elif n_cycle_vecs == 2:
+        acls = "dual_vector_recurrent"
     else:
-        acls = "multi_hub_recurrent"
+        acls = "multi_vector_recurrent"
 
-    # State concentration: fraction of persistent floats in the single largest state node (1.0 = single central vector!)
-    if tot_state > 0 and md:
-        largest_node_state = max(d * g.nodes[u].dim for u, d in md.items())
-        state_conc = float(largest_node_state) / float(tot_state)
+    # Compute cyclic state concentration strictly over cyclic persistent vectors (0.0 for non-recurrent!)
+    cyc_state_by_node = {u: md[u] * g.nodes[u].dim for u in cycle_delayed_sources}
+    cyc_state_tot = sum(cyc_state_by_node.values())
+    if cyc_state_tot > 0:
+        state_conc_rec = float(max(cyc_state_by_node.values())) / float(cyc_state_tot)
     else:
-        state_conc = 0.0
+        state_conc_rec = 0.0
 
-    # Check emergent Hilbert-like or Delta-like motifs PURELY from raw graph connectivity!
+    # Split multiplicative & subtractive ops strictly into IN-CYCLE (update path) vs READOUT-ONLY!
     mul_ops = {"mul", "complex_mul", "bilinear", "dot_proj"}
-    has_mul_on_rec = any(
-        (e.src in cyc) and (g.nodes[e.dst].op in mul_ops)
+    has_mul_in_cycle = any(g.nodes[u].op in mul_ops for u in cyc)
+    has_mul_readout = any(
+        (e.src in cyc) and (e.dst not in cyc) and (g.nodes[e.dst].op in mul_ops)
         for e in g.edges
     )
-    has_sub_on_rec = any(
-        (e.src in cyc) and (g.nodes[e.dst].op == "sub")
+    has_sub_in_cycle = any(g.nodes[u].op == "sub" for u in cyc)
+    has_sub_readout = any(
+        (e.src in cyc) and (e.dst not in cyc) and (g.nodes[e.dst].op == "sub")
         for e in g.edges
     )
-    has_direct_rec_to_out = any(
-        (e.src in cyc) and (e.dst == len(g.nodes) - 1)
-        for e in g.edges
-    )
+    has_direct_rec_to_out = any((e.src in cyc) and (e.dst == len(g.nodes) - 1) for e in g.edges)
+    has_multi_hop_fb = any(len(comp) > 1 for comp in cyclic_sccs)
     max_delay = max((e.delay for e in g.edges), default=0)
+    tot_delay_slots = sum(md.values())
+    non_zero_inits = sorted({g.nodes[u].init_mode for u in md.keys() if g.nodes[u].init_mode != "zeros"})
 
     return {
         "anatomy_class": acls,
@@ -452,17 +527,28 @@ def analyze_anatomy_v7(g: GenesisGraphV7) -> dict:
         "n_nodes": len(g.nodes),
         "n_edges": len(g.edges),
         "n_delayed_edges": len(delayed_edges),
+        "n_delayed_sources": len(md),
+        "n_cycle_delayed_sources": n_cycle_vecs,
+        "n_cyclic_sccs": len(cyclic_sccs),
         "n_cycle_nodes": len(cyc),
-        "n_recurrent_hubs": n_rec_hubs,
+        "has_multi_hop_feedback": bool(has_multi_hop_fb),
         "max_delay": int(max_delay),
-        "state_concentration": round(state_conc, 4),
+        "total_delay_slots": int(tot_delay_slots),
+        "cyclic_state_floats": int(cyc_state_tot),
+        "state_concentration": round(state_conc_rec, 4),
         "pre_parallel_nodes": len(part["pre_order"]),
         "core_nodes": len(part["core_order"]),
         "post_parallel_nodes": len(part["post_order"]),
-        "has_mul_on_recurrent": bool(has_mul_on_rec),
-        "has_sub_on_recurrent": bool(has_sub_on_rec),
+        "has_mul_in_cycle": bool(has_mul_in_cycle),
+        "has_mul_readout": bool(has_mul_readout),
+        "has_sub_in_cycle": bool(has_sub_in_cycle),
+        "has_sub_readout": bool(has_sub_readout),
+        # Backward-compatible aliases strictly tied to in-cycle semantics
+        "has_mul_on_recurrent": bool(has_mul_in_cycle),
+        "has_sub_on_recurrent": bool(has_sub_in_cycle),
         "has_direct_rec_to_out": bool(has_direct_rec_to_out),
         "has_parallel_sandwich": bool(len(part["pre_order"]) >= 1 and len(part["core_order"]) >= 1 and len(part["post_order"]) >= 2),
+        "non_zero_inits": non_zero_inits,
     }
 
 
@@ -470,17 +556,18 @@ def graph_diagram_v7(g: GenesisGraphV7, max_len: int = 110) -> str:
     """Compact human-readable circuit diagram of an arbitrary alien temporal graph."""
     part = partition_graph_v7(g)
     cyc = part["cycle_nodes"]
-    # List internal nodes + delayed feedback arcs cleanly
+    im_abbr = {"zeros": "", "ones": "@1", "rand_small": "@R", "learned_vec": "@Lv", "learned_scalar": "@Ls"}
     nd_strs = []
     for i, nd in enumerate(g.nodes):
+        itag = im_abbr.get(nd.init_mode, "")
         if i == 0:
-            nd_strs.append(f"0:IN({nd.dim})")
+            nd_strs.append(f"0:IN({nd.dim}){itag}")
         elif i == len(g.nodes) - 1:
             nd_strs.append(f"{i}:OUT({nd.dim})")
         else:
             btag = "" if nd.bound == "none" else ("~" if nd.bound == "rmsnorm" else "!")
             ctag = "*" if i in cyc else ""
-            nd_strs.append(f"{i}:{nd.op[:4]}{btag}({nd.dim}){ctag}")
+            nd_strs.append(f"{i}:{nd.op[:4]}{btag}({nd.dim}){ctag}{itag}")
     d_edges = [f"{e.src}->{e.dst}[t-{e.delay}]" for e in g.edges if e.delay >= 1]
     d_txt = " | D:" + ",".join(d_edges[:5]) + ("..." if len(d_edges) > 5 else "") if d_edges else " | ACYCLIC"
     s = " ".join(nd_strs) + d_txt
@@ -488,7 +575,7 @@ def graph_diagram_v7(g: GenesisGraphV7, max_len: int = 110) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Differentiable PyTorch Execution Engine (CUDA-Graph Safe, Zero Templates!)
+# Differentiable PyTorch Execution Engine (CUDA-Graph Safe, Evolvable Init!)
 # ---------------------------------------------------------------------------
 class RMSNormV7(nn.Module):
     def __init__(self, dim: int):
@@ -529,7 +616,7 @@ class EdgeModuleV7(nn.Module):
 
 
 class NodeModuleV7(nn.Module):
-    """Pure raw computational node with arbitrary incoming edges and optional stabilization."""
+    """Pure raw computational node with ordered operand ports and optional stabilization."""
 
     def __init__(self, gene: NodeGene, in_edges: list[EdgeGene], all_nodes: tuple[NodeGene, ...]):
         super().__init__()
@@ -539,7 +626,6 @@ class NodeModuleV7(nn.Module):
         self.bound = gene.bound
         self.in_edges = list(in_edges)
 
-        # Build edge adapters (except concat_proj, which takes raw unprojected inputs!)
         self.edge_mods = nn.ModuleList()
         self.concat_linear = None
         if self.op == "concat_proj":
@@ -551,7 +637,6 @@ class NodeModuleV7(nn.Module):
             for e in self.in_edges:
                 self.edge_mods.append(EdgeModuleV7(all_nodes[e.src].dim, self.dim, e.etype))
 
-        # Op-specific raw weights (strictly minimal!)
         self.lin = None
         self.bil_u = None
         self.bil_v = None
@@ -588,6 +673,17 @@ class NodeModuleV7(nn.Module):
         if self.op == "sub":
             if len(xs) == 1:
                 return -xs[0]
+            # Port 0 edges minus Port 1 edges (or xs[0] - sum(xs[1:]) if all share same port)
+            p0 = [x for x, e in zip(xs, self.in_edges) if e.port == 0]
+            p1 = [x for x, e in zip(xs, self.in_edges) if e.port == 1]
+            if p0 and p1:
+                a = p0[0]
+                for t in p0[1:]:
+                    a = a + t
+                b = p1[0]
+                for t in p1[1:]:
+                    b = b + t
+                return a - b
             y = xs[0]
             for x in xs[1:]:
                 y = y - x
@@ -704,7 +800,7 @@ class CompiledGenesisV7(nn.Module):
         self.d_in = g.nodes[0].dim
         self.d_out = g.nodes[-1].dim
         self.total_state_floats = g.total_state_floats
-        self.recur_iters = 1  # Compatibility attribute for Arena v5 evaluator
+        self.recur_iters = 1
 
         part = partition_graph_v7(g)
         self.pre_order: list[int] = part["pre_order"]
@@ -712,14 +808,26 @@ class CompiledGenesisV7(nn.Module):
         self.post_order: list[int] = part["post_order"]
         self.cycle_nodes: set[int] = part["cycle_nodes"]
 
-        # Delayed state specs (ordered deterministically by node id!)
         self.delayed_nodes: list[int] = sorted(g.delayed_node_max_delay.keys())
         self.max_delay: dict[int, int] = dict(g.delayed_node_max_delay)
         self.state_slices: list[tuple[int, int, int]] = [
             (u, self.max_delay[u], g.nodes[u].dim) for u in self.delayed_nodes
         ]
 
-        # Standard Arena-matched token input interface (strictly apples-to-apples with yardsticks!)
+        # Evolvable initial state per delayed source node (zeros | ones | rand_small | learned_vec | learned_scalar)!
+        self.init_params = nn.ParameterDict()
+        for u, md, d in self.state_slices:
+            im = g.nodes[u].init_mode
+            if im == "learned_vec":
+                self.init_params[str(u)] = nn.Parameter(torch.randn(1, md, d) * 0.1)
+            elif im == "learned_scalar":
+                self.init_params[str(u)] = nn.Parameter(torch.tensor(0.5))
+            elif im == "rand_small":
+                gen = torch.Generator()
+                gen.manual_seed(70001 + u * 997 + d)
+                buf = torch.randn((1, md, d), generator=gen) * 0.25
+                self.register_buffer(f"init_rand_{u}", buf, persistent=False)
+
         self.tok_emb = nn.Embedding(vocab_size + 1, self.d_in)
         bits = torch.tensor(
             [[1.0 if (i & (1 << b)) else -1.0 for b in range(5)] for i in range(32)],
@@ -729,7 +837,6 @@ class CompiledGenesisV7(nn.Module):
         self.bit_proj = nn.Linear(5, self.d_in, bias=False)
         self.in_norm = RMSNormV7(self.d_in)
 
-        # Build arbitrary computational nodes 1 .. N-1
         edges_by_dst: dict[int, list[EdgeGene]] = defaultdict(list)
         for e in g.edges:
             edges_by_dst[e.dst].append(e)
@@ -741,13 +848,30 @@ class CompiledGenesisV7(nn.Module):
 
         self.head = nn.Linear(self.d_out, vocab_size, bias=False)
 
-    def _unpack_init_hist(self, init_state, B: int, device: torch.device, dt: torch.dtype) -> dict[int, torch.Tensor]:
+    def _default_init_hist(self, B: int, device: torch.device, dt: torch.dtype) -> dict[int, torch.Tensor]:
         hist: dict[int, torch.Tensor] = {}
-        if init_state is None or init_state[0] is None or not self.state_slices:
-            for u, md, d in self.state_slices:
+        for u, md, d in self.state_slices:
+            im = self.genome.nodes[u].init_mode
+            if im == "ones":
+                hist[u] = torch.ones((B, md, d), device=device, dtype=dt)
+            elif im == "rand_small":
+                buf = getattr(self, f"init_rand_{u}").to(device=device, dtype=dt)
+                hist[u] = buf.expand(B, -1, -1)
+            elif im == "learned_vec":
+                p = (3.0 * torch.tanh(self.init_params[str(u)].float() / 3.0)).to(dt)
+                hist[u] = p.expand(B, -1, -1)
+            elif im == "learned_scalar":
+                p = (3.0 * torch.tanh(self.init_params[str(u)].float() / 3.0)).to(dt)
+                hist[u] = p.view(1, 1, 1).expand(B, md, d)
+            else:
                 hist[u] = torch.zeros((B, md, d), device=device, dtype=dt)
-            return hist
+        return hist
+
+    def _unpack_init_hist(self, init_state, B: int, device: torch.device, dt: torch.dtype) -> dict[int, torch.Tensor]:
+        if init_state is None or init_state[0] is None or not self.state_slices:
+            return self._default_init_hist(B, device, dt)
         flat = init_state[0].to(dt)
+        hist: dict[int, torch.Tensor] = {}
         offset = 0
         for u, md, d in self.state_slices:
             sz = md * d
@@ -756,7 +880,6 @@ class CompiledGenesisV7(nn.Module):
         return hist
 
     def _shift_seq(self, seq: torch.Tensor, hist_u: torch.Tensor, delay: int) -> torch.Tensor:
-        """Exact causal shift of [B, T, d] by `delay >= 1` using initial history [B, md, d]."""
         T = seq.shape[1]
         if delay >= T:
             return hist_u[:, -delay : -delay + T if (delay > T) else None, :]
@@ -805,14 +928,11 @@ class CompiledGenesisV7(nn.Module):
 
             # 2. RECURRENT CORE ZONE (ONLY runs when genuine cycles exist!)
             if self.core_order:
-                # Ring buffers stored as Python lists of [B, d] tensors (zero in-place mutation -> CUDA-Graph safe!)
                 ring: dict[int, list[torch.Tensor]] = {}
                 for u in self.delayed_nodes:
                     if u in self.core_order:
                         md = self.max_delay[u]
-                        # ring[u][-1] = t-1, ring[u][-k] = t-k
                         ring[u] = [init_hist[u][:, i, :] for i in range(md)]
-                # Pre-slice any PRE_PARALLEL tensors referenced by CORE edges (including delayed PRE->CORE!)
                 pre_delayed_cache: dict[tuple[int, int], torch.Tensor] = {}
                 for u in self.core_order:
                     for e in self.in_edges_map[u]:
@@ -837,7 +957,6 @@ class CompiledGenesisV7(nn.Module):
                         val_u = self.node_mods[str(u)](raw_ins)
                         cur_t[u] = val_u
                         core_out_lists[u].append(val_u)
-                    # Advance ring buffers after computing all core nodes at timestep t!
                     for u in ring:
                         ring[u].append(cur_t[u])
                         if len(ring[u]) > self.max_delay[u]:
@@ -875,7 +994,6 @@ class CompiledGenesisV7(nn.Module):
             max_abs = torch.zeros((), device=device, dtype=torch.float32)
             for u in self.delayed_nodes:
                 max_abs = torch.maximum(max_abs, seq_vals[u].float().abs().max())
-            # Also track peak internal activation across all live nodes for pure feedforward stability!
             max_act = torch.zeros((), device=device, dtype=torch.float32)
             for u in range(1, self.N):
                 max_act = torch.maximum(max_act, seq_vals[u].float().abs().max())
@@ -903,30 +1021,27 @@ def build_model_v7(g: GenesisGraphV7, seed: int, device: torch.device) -> Compil
 
 
 # ---------------------------------------------------------------------------
-# 100% Zero-Prior Random Alien Graph Sampler (NO Templates, NO Forced Recurrence!)
+# 100% Zero-Prior Random Alien Graph Sampler (Strict Arity + Evolvable Init!)
 # ---------------------------------------------------------------------------
 def sample_random_genesis_v7(rng: random.Random, max_state: int = 2048) -> GenesisGraphV7:
-    """Samples a completely arbitrary directed temporal graph from raw nodes, edges, and delays.
-    Can produce pure feedforward MLPs, FIR delay lines, 1-hub loops, multi-hub loops, or tangled aliens!"""
+    """Samples a completely arbitrary directed temporal graph from raw nodes, ordered edges, delays & init modes."""
     for _attempt in range(30):
         n_internal = rng.randint(3, 12)
-        N = n_internal + 2  # 0=INPUT, 1..n_internal, N-1=OUTPUT
+        N = n_internal + 2
         d_in = rng.choice((64, 96, 128, 192, 256))
         d_out = rng.choice((64, 96, 128, 192, 256))
 
-        nodes = [NodeGene(d_in, "input", "none")]
+        nodes = [NodeGene(d_in, "input", "none", rng.choice(INIT_MODES_V7))]
         for _ in range(n_internal):
             dim = rng.choice((64, 96, 128, 192, 256, 384, 512))
             op = rng.choice(ALL_OPS_V7)
-            # 50% unstabilized ("none"), 25% rmsnorm, 25% tanh_clamp — evolution must discover bounds if needed!
             bound = rng.choice(("none", "none", "rmsnorm", "tanh_clamp"))
-            nodes.append(NodeGene(dim, op, bound))
-        nodes.append(NodeGene(d_out, "output", rng.choice(("none", "rmsnorm"))))
+            init_mode = rng.choice(INIT_MODES_V7)
+            nodes.append(NodeGene(dim, op, bound, init_mode))
+        nodes.append(NodeGene(d_out, "output", rng.choice(("none", "rmsnorm")), "zeros"))
 
-        # Sample an unbiased random density & delay regime (including ~15% pure feedforward / zero-delay!)
         p_delay = rng.choice((0.0, 0.15, 0.25, 0.35, 0.50))
         edges: list[EdgeGene] = []
-        # Draw random directed edges across all pairs
         n_edges = rng.randint(N, min(32, N * 3))
         for _ in range(n_edges):
             if rng.random() < p_delay:
@@ -938,32 +1053,36 @@ def sample_random_genesis_v7(rng: random.Random, max_state: int = 2048) -> Genes
                 dst = rng.randint(src + 1, N - 1)
                 delay = 0
             etype = rng.choice(EDGE_TYPES_V7)
-            edges.append(EdgeGene(src, dst, delay, etype))
+            port = rng.choice((0, 1)) if nodes[dst].op in ORDERED_PORT_OPS_V7 else 0
+            edges.append(EdgeGene(src, dst, delay, etype, port))
 
-        # Guarantee at least one random spanning wire from 0 -> ... -> N-1 so we don't spin forever on empty graphs
         if not GenesisGraphV7(tuple(nodes), tuple(edges)).is_connected:
             chain = sorted(rng.sample(range(1, N - 1), k=rng.randint(1, min(4, n_internal))))
             pts = [0] + chain + [N - 1]
             for a, b in zip(pts[:-1], pts[1:]):
                 dl = 0 if rng.random() < 0.85 else rng.choice((1, 2))
-                edges.append(EdgeGene(a, b, dl, rng.choice(EDGE_TYPES_V7)))
+                pt = rng.choice((0, 1)) if nodes[b].op in ORDERED_PORT_OPS_V7 else 0
+                edges.append(EdgeGene(a, b, dl, rng.choice(EDGE_TYPES_V7), pt))
 
         g = GenesisGraphV7(tuple(nodes), tuple(edges))
         if g.is_connected and g.total_state_floats <= max_state and len(g.nodes) >= 3:
             return g
 
-    # Minimal fallback (still completely unbiased random 3-node graph)
     return GenesisGraphV7(
-        nodes=(NodeGene(128, "input", "none"), NodeGene(128, rng.choice(ALL_OPS_V7), "none"), NodeGene(128, "output", "rmsnorm")),
-        edges=(EdgeGene(0, 1, 0, "linear"), EdgeGene(1, 2, 0, "linear")),
+        nodes=(
+            NodeGene(128, "input", "none", "zeros"),
+            NodeGene(128, rng.choice(ALL_OPS_V7), "none", "zeros"),
+            NodeGene(128, "output", "rmsnorm", "zeros"),
+        ),
+        edges=(EdgeGene(0, 1, 0, "linear", 0), EdgeGene(1, 2, 0, "linear", 0)),
     )
 
 
 # ---------------------------------------------------------------------------
-# NEAT-Style Structural Graph Mutations & Subgraph Crossover (Stage B!)
+# NEAT-Style Structural Graph Mutations & Subgraph Crossover (Timing-Safe!)
 # ---------------------------------------------------------------------------
 def mutate_genesis_v7(parent: GenesisGraphV7, rng: random.Random, n_muts: int = 1, max_state: int = 4096) -> GenesisGraphV7:
-    """Open structural mutations: add/del node, add/del edge, mutate delay/op/dim/bound/etype!"""
+    """Open structural mutations: add/del node (timing-preserving), add/del edge, delay, port swap, init_mode, op, dim, bound."""
     cur = parent
     for _ in range(n_muts):
         nodes = list(cur.nodes)
@@ -974,9 +1093,11 @@ def mutate_genesis_v7(parent: GenesisGraphV7, rng: random.Random, n_muts: int = 
             "del_edge",
             "mutate_delay",
             "mutate_etype",
+            "swap_ports",
             "mutate_op",
             "mutate_dim",
             "mutate_bound",
+            "mutate_init",
             "add_node",
             "del_node",
         ))
@@ -990,7 +1111,11 @@ def mutate_genesis_v7(parent: GenesisGraphV7, rng: random.Random, n_muts: int = 
                 s = rng.randint(0, N - 2)
                 d = rng.randint(1, N - 1)
                 dl = rng.choice((1, 1, 1, 2, 3, 4, 8))
-            edges.append(EdgeGene(s, d, dl, rng.choice(EDGE_TYPES_V7)))
+            pt = rng.choice((0, 1)) if nodes[d].op in ORDERED_PORT_OPS_V7 else 0
+            # For binary ops already at arity 2, replace the chosen port cleanly rather than getting silently dropped!
+            if nodes[d].op in BINARY_OPS_V7:
+                edges = [e for e in edges if not (e.dst == d and e.port == pt)]
+            edges.append(EdgeGene(s, d, dl, rng.choice(EDGE_TYPES_V7), pt))
 
         elif mtype == "del_edge" and len(edges) > 2:
             idx = rng.randrange(len(edges))
@@ -1003,17 +1128,26 @@ def mutate_genesis_v7(parent: GenesisGraphV7, rng: random.Random, n_muts: int = 
             e = edges[idx]
             opts = [d for d in DELAY_CHOICES_V7 if (d > 0 or e.src < e.dst) and d != e.delay]
             if opts:
-                edges[idx] = EdgeGene(e.src, e.dst, rng.choice(opts), e.etype)
+                edges[idx] = EdgeGene(e.src, e.dst, rng.choice(opts), e.etype, e.port)
 
         elif mtype == "mutate_etype" and edges:
             idx = rng.randrange(len(edges))
             e = edges[idx]
-            edges[idx] = EdgeGene(e.src, e.dst, e.delay, rng.choice(EDGE_TYPES_V7))
+            edges[idx] = EdgeGene(e.src, e.dst, e.delay, rng.choice(EDGE_TYPES_V7), e.port)
+
+        elif mtype == "swap_ports":
+            ord_dsts = [i for i in range(1, N - 1) if nodes[i].op in ORDERED_PORT_OPS_V7]
+            if ord_dsts:
+                d = rng.choice(ord_dsts)
+                edges = [
+                    EdgeGene(e.src, e.dst, e.delay, e.etype, 1 - e.port) if e.dst == d else e
+                    for e in edges
+                ]
 
         elif mtype == "mutate_op" and N > 2:
             idx = rng.randint(1, N - 2)
             nd = nodes[idx]
-            nodes[idx] = NodeGene(nd.dim, rng.choice(ALL_OPS_V7), nd.bound)
+            nodes[idx] = NodeGene(nd.dim, rng.choice(ALL_OPS_V7), nd.bound, nd.init_mode)
 
         elif mtype == "mutate_dim" and N >= 2:
             idx = rng.randint(0, N - 1)
@@ -1026,37 +1160,58 @@ def mutate_genesis_v7(parent: GenesisGraphV7, rng: random.Random, n_muts: int = 
                 cur_i = NODE_DIMS_V7.index(_snap_dim(nd.dim))
                 step = rng.choice((-2, -1, 1, 2))
                 new_d = NODE_DIMS_V7[max(0, min(len(NODE_DIMS_V7) - 1, cur_i + step))]
-            nodes[idx] = NodeGene(new_d, nd.op, nd.bound)
+            nodes[idx] = NodeGene(new_d, nd.op, nd.bound, nd.init_mode)
 
         elif mtype == "mutate_bound" and N > 2:
             idx = rng.randint(1, N - 2)
             nd = nodes[idx]
-            nodes[idx] = NodeGene(nd.dim, nd.op, rng.choice(NODE_BOUNDS_V7))
+            nodes[idx] = NodeGene(nd.dim, nd.op, rng.choice(NODE_BOUNDS_V7), nd.init_mode)
+
+        elif mtype == "mutate_init":
+            d_srcs = sorted({e.src for e in edges if e.delay >= 1})
+            if d_srcs:
+                u = rng.choice(d_srcs)
+                nd = nodes[u]
+                opts = [m for m in INIT_MODES_V7 if m != nd.init_mode]
+                nodes[u] = NodeGene(nd.dim, nd.op, nd.bound, rng.choice(opts))
 
         elif mtype == "add_node" and N < MAX_NODES_V7 and edges:
-            # Split an existing edge (s -> d, dl) by inserting a new node at position ins!
+            # Split an existing edge while preserving exact total path delay (dl1 + dl2 == e.delay)!
             idx = rng.randrange(len(edges))
             e = edges[idx]
-            ins = rng.randint(1, N - 1) if e.delay > 0 else rng.randint(e.src + 1, e.dst)
-            new_nd = NodeGene(rng.choice((64, 96, 128, 192, 256, 384, 512)), rng.choice(ALL_OPS_V7), rng.choice(NODE_BOUNDS_V7))
+            if e.delay == 0:
+                ins = rng.randint(e.src + 1, e.dst)
+                dl1, dl2 = 0, 0
+            else:
+                # Choose an insertion index where either s2 < ins (dl1=0, dl2=e.delay) OR ins < d2 (dl1=e.delay, dl2=0)!
+                cand_ins = []
+                for pos in range(1, N):
+                    s2 = e.src + (1 if e.src >= pos else 0)
+                    d2 = e.dst + (1 if e.dst >= pos else 0)
+                    if s2 < pos:
+                        cand_ins.append((pos, 0, e.delay))
+                    if pos < d2:
+                        cand_ins.append((pos, e.delay, 0))
+                if not cand_ins:
+                    continue
+                ins, dl1, dl2 = rng.choice(cand_ins)
+
+            new_nd = NodeGene(
+                rng.choice((64, 96, 128, 192, 256, 384, 512)),
+                rng.choice(ALL_OPS_V7),
+                rng.choice(NODE_BOUNDS_V7),
+                rng.choice(INIT_MODES_V7),
+            )
             nodes.insert(ins, new_nd)
-            # Shift indices >= ins
             shifted: list[EdgeGene] = []
             for j, ej in enumerate(edges):
                 s2 = ej.src + (1 if ej.src >= ins else 0)
                 d2 = ej.dst + (1 if ej.dst >= ins else 0)
                 if j == idx:
-                    # Replace split edge with s2 -> ins -> d2 (preserving total delay!)
-                    dl1 = e.delay if (s2 >= ins) else 0
-                    dl2 = e.delay if (dl1 == 0 and (d2 <= ins or e.delay > 0)) else 0
-                    if dl1 == 0 and s2 >= ins:
-                        dl1 = 1
-                    if dl2 == 0 and ins >= d2:
-                        dl2 = 1
-                    shifted.append(EdgeGene(s2, ins, dl1, e.etype))
-                    shifted.append(EdgeGene(ins, d2, dl2, rng.choice(EDGE_TYPES_V7)))
+                    shifted.append(EdgeGene(s2, ins, dl1, e.etype, 0))
+                    shifted.append(EdgeGene(ins, d2, dl2, rng.choice(EDGE_TYPES_V7), e.port))
                 else:
-                    shifted.append(EdgeGene(s2, d2, ej.delay, ej.etype))
+                    shifted.append(EdgeGene(s2, d2, ej.delay, ej.etype, ej.port))
             edges = shifted
 
         elif mtype == "del_node" and N > 3:
@@ -1064,17 +1219,18 @@ def mutate_genesis_v7(parent: GenesisGraphV7, rng: random.Random, n_muts: int = 
             ins_e = [e for e in edges if e.dst == rm and e.src != rm]
             outs_e = [e for e in edges if e.src == rm and e.dst != rm]
             rem_e = [e for e in edges if e.src != rm and e.dst != rm]
-            # Bypass rm with direct connections from its predecessors to its successors
+            # Bypass rm preserving exact delay SUM (dl1 + dl2) snapped cleanly to valid delays!
             for ie in ins_e[:3]:
                 for oe in outs_e[:3]:
                     s, d = ie.src, oe.dst
-                    dl = max(ie.delay, oe.delay)
+                    dl_sum = ie.delay + oe.delay
+                    dl = _snap_delay(dl_sum) if dl_sum > 0 else 0
                     if dl == 0 and s >= d:
                         dl = 1
-                    rem_e.append(EdgeGene(s, d, dl, ie.etype))
+                    rem_e.append(EdgeGene(s, d, dl, ie.etype, oe.port))
             new_nodes = nodes[:rm] + nodes[rm + 1 :]
             new_edges = [
-                EdgeGene(e.src - (1 if e.src > rm else 0), e.dst - (1 if e.dst > rm else 0), e.delay, e.etype)
+                EdgeGene(e.src - (1 if e.src > rm else 0), e.dst - (1 if e.dst > rm else 0), e.delay, e.etype, e.port)
                 for e in rem_e
             ]
             if GenesisGraphV7(tuple(new_nodes), tuple(new_edges)).is_connected:
@@ -1087,7 +1243,7 @@ def mutate_genesis_v7(parent: GenesisGraphV7, rng: random.Random, n_muts: int = 
 
 
 def crossover_genesis_v7(pa: GenesisGraphV7, pb: GenesisGraphV7, rng: random.Random, max_state: int = 4096) -> GenesisGraphV7:
-    """Subgraph splice: take prefix subgraph from Parent A and suffix subgraph from Parent B with bridge edges!"""
+    """Subgraph splice: prefix from Parent A + suffix from Parent B with bridge edges."""
     na, nb = len(pa.nodes), len(pb.nodes)
     cut_a = rng.randint(1, max(1, na - 1))
     cut_b = rng.randint(1, max(1, nb - 1))
@@ -1104,29 +1260,25 @@ def crossover_genesis_v7(pa: GenesisGraphV7, pb: GenesisGraphV7, rng: random.Ran
     N = len(nodes)
 
     edges: list[EdgeGene] = []
-    # Preserve internal edges of Parent A's prefix
     for e in pa.edges:
         if e.src < cut_a and e.dst < cut_a:
             edges.append(e)
         elif e.src < cut_a and e.dst >= cut_a:
-            # Reconnect dangling outgoing edge into Parent B's suffix!
             dst_new = min(N - 1, off + rng.randrange(len(right_nodes)))
             dl = e.delay if (e.delay > 0 or e.src < dst_new) else 1
-            edges.append(EdgeGene(e.src, dst_new, dl, e.etype))
+            edges.append(EdgeGene(e.src, dst_new, dl, e.etype, e.port))
 
-    # Preserve internal edges of Parent B's suffix
     for e in pb.edges:
         if e.src >= cut_b and e.dst >= cut_b:
-            edges.append(EdgeGene(off + (e.src - cut_b), off + (e.dst - cut_b), e.delay, e.etype))
+            edges.append(EdgeGene(off + (e.src - cut_b), off + (e.dst - cut_b), e.delay, e.etype, e.port))
         elif e.src < cut_b and e.dst >= cut_b:
             src_new = rng.randrange(len(left_nodes))
             dst_new = off + (e.dst - cut_b)
             dl = e.delay if (e.delay > 0 or src_new < dst_new) else 1
-            edges.append(EdgeGene(src_new, dst_new, dl, e.etype))
+            edges.append(EdgeGene(src_new, dst_new, dl, e.etype, e.port))
 
-    # Ensure at least one forward bridge
     if off < N:
-        edges.append(EdgeGene(off - 1, off, 0, rng.choice(EDGE_TYPES_V7)))
+        edges.append(EdgeGene(off - 1, off, 0, rng.choice(EDGE_TYPES_V7), 0))
 
     child = GenesisGraphV7(tuple(nodes), tuple(edges))
     if child.is_connected and child.total_state_floats <= max_state:

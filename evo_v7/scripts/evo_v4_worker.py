@@ -80,11 +80,12 @@ def capture_graph_v4(net, tokens: torch.Tensor):
 
 @torch.no_grad()
 def _eval_bool_fixed15(net, fixed15, device: torch.device, max_rows: int = 64) -> float:
-    """Fixed-prefix k=15 independent-branch reconstruction accuracy (separates fixed-prefix from progressive 15..30!)."""
+    """Fixed-prefix k=15 independent-branch reconstruction accuracy (exact token alignment, zero skipped final obs)."""
     fx_x, fx_y, fx_q, fx_t = fixed15
     n = min(max_rows, fx_x.shape[0])
-    # Prefix: [TASK_BOOL, x0, y0, ..., x14, y14] -> length 31
-    pref = np.empty((n, 31), dtype=np.int64)
+    # Prefix: [TASK_BOOL, x0, y0, ..., x14, y14] -> length 31.
+    # Append 1 dummy token so forward_logits (which shifts [BOS, pref[:, :-1]]) consumes ALL 31 tokens including y14!
+    pref = np.zeros((n, 32), dtype=np.int64)
     pref[:, 0] = TASK_BOOL
     pref[:, 1:31:2] = fx_x[:n]
     pref[:, 2:31:2] = BOOL_0 + fx_y[:n]
@@ -104,11 +105,12 @@ def _eval_bool_fixed15(net, fixed15, device: torch.device, max_rows: int = 64) -
 
 @torch.no_grad()
 def _eval_prog_branch(net, item: dict, device: torch.device, max_rows: int = 128) -> float:
-    """Pre-reveal independent 3-register branch accuracy (zero answer-revelation leakage!)."""
+    """Pre-reveal independent 3-register branch accuracy (exact token alignment, zero skipped final prefix token)."""
     prefs = item["branch_prefixes"][:max_rows]
     tgts = item["branch_targets"][:max_rows]
     n = prefs.shape[0]
-    pref_t = torch.as_tensor(prefs, device=device, dtype=torch.long)
+    pref_pad = np.concatenate([prefs, np.zeros((n, 1), dtype=prefs.dtype)], axis=1)
+    pref_t = torch.as_tensor(pref_pad, device=device, dtype=torch.long)
     _, (psi_p, st_p) = net.forward_logits(pref_t, return_final_state=True)
     # Branch 3 queries [QRY, E0], [QRY, E1], [QRY, E2] independently from the same pre-reveal state!
     psi_rep = psi_p.repeat_interleave(3, dim=0)
@@ -122,11 +124,11 @@ def _eval_prog_branch(net, item: dict, device: torch.device, max_rows: int = 128
 
 @torch.no_grad()
 def _eval_timeseries_rollout(net, item: dict, device: torch.device, horizon: int = 4, max_rows: int = 128) -> float:
-    """Free-running multi-step rollout accuracy (feeding model's own predictions for 4 steps from t=32!)."""
+    """Free-running multi-step rollout accuracy (exact alignment: consumes [BOS, t0..t31] to predict t32..t35!)."""
     toks = item["tokens"][:max_rows]
-    pref_t = torch.as_tensor(toks[:, :32], device=device, dtype=torch.long)
+    # Pass tokens[:, :33] -> internal shift [BOS, t0..t31] consumes t31 and logits[:, -1] predicts t32!
+    pref_t = torch.as_tensor(toks[:, :33], device=device, dtype=torch.long)
     logits, (psi, st) = net.forward_logits(pref_t, return_final_state=True)
-    # First free-running step predicts t=32 from prefix [0..31]!
     cur_pred = logits[:, -1, 0:32].argmax(dim=-1)
     hits = torch.zeros((), device=device, dtype=torch.float32)
     tgt_t = torch.as_tensor(toks[:, 32 : 32 + horizon], device=device, dtype=torch.long)

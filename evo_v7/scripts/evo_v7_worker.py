@@ -130,6 +130,7 @@ def _abort_row_v7(
         "id": meta["id"],
         "kind": meta["kind"],
         "rung": int(job.get("rung", 0)),
+        "final": bool(job.get("final", False)),
         "stage": str(job.get("stage", "soup")),
         "gen": int(job.get("gen", -1)),
         "origin": str(job.get("origin", "random_soup")),
@@ -161,6 +162,7 @@ def _abort_row_v7(
         "axes": {},
         "task_accuracy": {},
         "depth_accuracy": {},
+        "memory_probe": {},
         "max_abs_psi": 999.0,
         "stable": False,
         "abort_reason": reason,
@@ -327,6 +329,84 @@ def build_slot_v7(
     )
 
 
+@torch.no_grad()
+def eval_functional_memory_probes_v7(
+    net: torch.nn.Module,
+    eval_suite: dict[str, dict],
+    device: torch.device,
+    max_rows: int = 64,
+) -> dict:
+    """Frozen-weight causal memory intervention probes (Astra Section 5):
+    Splits episodes at t=31->32 (exact aligned streaming!) and compares suffix accuracy under:
+      - real_state (exact continuation)
+      - zero_state (erased memory -> zero_drop)
+      - swap_state (rolled to another episode's memory -> swap_drop, proves episode-specific knowledge!)
+      - noise_state (state + 0.25*randn -> noise_drop, measures disturbance recovery!)
+    """
+    net.eval()
+    probe_tasks = [k for k in ("brackets_v4", "entity_reassign", "bool_xor", "task_switch_v4") if k in eval_suite]
+    if not probe_tasks:
+        return {}
+
+    totals = {"real": 0.0, "zero": 0.0, "swap": 0.0, "noise": 0.0, "n": 0.0}
+    g_cpu = torch.Generator()
+    g_cpu.manual_seed(7777)
+
+    for name in probe_tasks:
+        item = eval_suite[name]
+        lo, hi = item["valid_slice"]
+        n = min(max_rows, item["tokens"].shape[0])
+        if n < 2:
+            continue
+        toks = torch.as_tensor(item["tokens"][:n], device=device, dtype=torch.long)
+        mask = torch.as_tensor(item["mask"][:n], device=device, dtype=torch.bool)
+        # Exact streaming boundary:
+        #   prefix = toks[:, :32] -> consumes [BOS, t0..t30], leaves state after t30
+        #   suf_in = toks[:, 31:63] -> consumes [t31..t62], predicts suf_tgt = toks[:, 32:64]!
+        suf_in = toks[:, 31:63]
+        suf_tgt = toks[:, 32:64]
+        suf_mask = mask[:, 32:64]
+        m_cnt = float(suf_mask.sum().item())
+        if m_cnt <= 0:
+            continue
+
+        _, (st_real, aux_real) = net.forward_logits(toks[:, :32], return_final_state=True)
+
+        def _score_with(st_tensor: torch.Tensor) -> float:
+            lg = net.forward_logits(suf_in, init_state=(st_tensor, aux_real))
+            pred = lg[:, :, lo:hi].argmax(dim=-1) + lo
+            return float(((pred == suf_tgt) & suf_mask).sum().item())
+
+        totals["real"] += _score_with(st_real)
+        if st_real.numel() == 0:
+            totals["zero"] += _score_with(st_real)
+            totals["swap"] += _score_with(st_real)
+            totals["noise"] += _score_with(st_real)
+        else:
+            totals["zero"] += _score_with(torch.zeros_like(st_real))
+            totals["swap"] += _score_with(torch.roll(st_real, shifts=1, dims=0))
+            noise = torch.randn(st_real.shape, generator=g_cpu, dtype=torch.float32).to(device=device, dtype=st_real.dtype) * 0.25
+            totals["noise"] += _score_with(st_real + noise)
+        totals["n"] += m_cnt
+
+    if totals["n"] <= 0:
+        return {}
+    real_acc = totals["real"] / totals["n"]
+    zero_acc = totals["zero"] / totals["n"]
+    swap_acc = totals["swap"] / totals["n"]
+    noise_acc = totals["noise"] / totals["n"]
+    return {
+        "real_acc": round(float(real_acc), 4),
+        "zero_acc": round(float(zero_acc), 4),
+        "swap_acc": round(float(swap_acc), 4),
+        "noise_acc": round(float(noise_acc), 4),
+        "zero_drop": round(float(real_acc - zero_acc), 4),
+        "swap_drop": round(float(real_acc - swap_acc), 4),
+        "noise_drop": round(float(real_acc - noise_acc), 4),
+        "uses_memory_causally": bool((real_acc - swap_acc) >= 0.02),
+    }
+
+
 def finalize_slot_v7(
     slot: SlotV7,
     eval_suite: dict,
@@ -353,6 +433,7 @@ def finalize_slot_v7(
         "id": slot.meta["id"],
         "kind": slot.meta["kind"],
         "rung": slot.rung,
+        "final": bool(slot.job.get("final", False)),
         "stage": str(slot.job.get("stage", "soup")),
         "gen": int(slot.job.get("gen", -1)),
         "origin": str(slot.job.get("origin", "random_soup")),
@@ -438,6 +519,7 @@ def finalize_slot_v7(
             cp = Path(ckpt_path)
             cp.parent.mkdir(parents=True, exist_ok=True)
             torch.save({"kind": slot.meta["kind"], "genome": slot.job["genome"], "state_dict": slot.net.state_dict()}, cp)
+        mem_probe = eval_functional_memory_probes_v7(slot.net, eval_suite, device=device)
         base.update({
             "val_bpt": val_bpt,
             "val_raw64_acc": val_acc,
@@ -446,6 +528,7 @@ def finalize_slot_v7(
             "axes": axes,
             "task_accuracy": task_acc,
             "depth_accuracy": depth_acc,
+            "memory_probe": mem_probe,
             "max_abs_psi": max_psi,
         })
     return base
@@ -645,6 +728,7 @@ def run_job_seq_v7(
         "id": meta["id"],
         "kind": meta["kind"],
         "rung": rung,
+        "final": bool(job.get("final", False)),
         "stage": str(job.get("stage", "soup")),
         "gen": int(job.get("gen", -1)),
         "origin": str(job.get("origin", "random_soup")),
@@ -684,10 +768,12 @@ def run_job_seq_v7(
         metrics, telemetry, depth_acc, _ = evaluate_arena_v5_with_depths_and_ttc(net, meta["eval_genome"], eval_suite, device=device, batch_size=min(256, max(32, B)))
         axes = score_axes_v5(metrics, arena_mix=arena_mix)
         task_acc = {k: float(v["accuracy"]) for k, v in metrics.items()}
+        mem_probe = eval_functional_memory_probes_v7(net, eval_suite, device=device)
         row.update({
             "val_bpt": val_bpt, "val_raw64_acc": val_acc,
             "rung1_mean": float(np.mean([task_acc[k] for k in RUNG1_FAST_TASKS if k in task_acc])),
             "raw_overall": axes["overall"], "axes": axes, "task_accuracy": task_acc, "depth_accuracy": depth_acc,
+            "memory_probe": mem_probe,
             "max_abs_psi": float(telemetry["max_abs_psi"]),
         })
     return row
@@ -713,10 +799,10 @@ def main() -> None:
     eval_cache: dict[tuple, tuple[dict, torch.Tensor, torch.Tensor]] = {}
     stream_cache: dict[tuple, tuple[np.ndarray, str]] = {}
 
-    def get_eval(arena_mix: str, eval_n: int | None):
-        k = (arena_mix, eval_n)
+    def get_eval(arena_mix: str, eval_n: int | None, final: bool = False):
+        k = (arena_mix, eval_n, bool(final))
         if k not in eval_cache:
-            suite = build_eval_suite_v5(final=False, n_per_task=eval_n, arena_mix=arena_mix)
+            suite = build_eval_suite_v5(final=bool(final), n_per_task=eval_n, arena_mix=arena_mix)
             pt, pm, _ = build_rung0_probe_batch(suite, device=device)
             eval_cache[k] = (suite, pt, pm)
         return eval_cache[k]
@@ -731,7 +817,7 @@ def main() -> None:
     if device.type == "cpu" or args.streams <= 1:
         for job in pending:
             arr, sha = get_stream(job)
-            suite, pt, pm = get_eval(str(job.get("arena_mix", "v5_reasoning")), job.get("eval_n"))
+            suite, pt, pm = get_eval(str(job.get("arena_mix", "v5_reasoning")), job.get("eval_n"), bool(job.get("final", False)))
             try:
                 row = run_job_seq_v7(job, arr, sha, suite, pt, pm, device)
             except Exception as exc:
@@ -742,18 +828,18 @@ def main() -> None:
             save_atomic(Path(job["path"]), row)
         return
 
-    # Group GPU jobs by (rung, seed, steps, batch_size, arena_mix) for clean multi-stream wave execution!
+    # Group GPU jobs by (rung, seed, steps, batch_size, arena_mix, eval_n, final) for clean multi-stream wave execution!
     groups: dict[tuple, list[dict]] = {}
     for j in pending:
-        gk = (int(j.get("rung", 0)), int(j["seed"]), int(j["steps"]), int(j.get("batch_size", 128)), str(j.get("arena_mix", "v5_reasoning")), j.get("eval_n"))
+        gk = (int(j.get("rung", 0)), int(j["seed"]), int(j["steps"]), int(j.get("batch_size", 128)), str(j.get("arena_mix", "v5_reasoning")), j.get("eval_n"), bool(j.get("final", False)))
         groups.setdefault(gk, []).append(j)
 
     for gk, grp in groups.items():
-        rung, seed, steps, batch_size, arena_mix, eval_n = gk
+        rung, seed, steps, batch_size, arena_mix, eval_n, is_final = gk
         arr, sha = get_stream(grp[0])
         batches_gpu = torch.as_tensor(np.array(arr, copy=True), device=device, dtype=torch.long)
         lr_sched = make_lr_schedule_v4(steps, 1.2e-3, device)
-        suite, pt, pm = get_eval(arena_mix, eval_n)
+        suite, pt, pm = get_eval(arena_mix, eval_n, is_final)
 
         # Sort biggest state first for tighter wave packing
         grp.sort(key=lambda j: -int(j.get("est_state", 0)))

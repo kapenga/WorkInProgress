@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 4x H200 Evolution v7 â€” Neural Genesis (strictly locked to GPUs 4,5,6,7 on shared 8x H200 node)
+# 4x H200 Evolution v7 Ã¢â‚¬â€ Neural Genesis (strictly locked to GPUs 4,5,6,7 on shared 8x H200 node)
 # ZERO architectural templates. ZERO built-in Hilbert memory. ZERO human founders in the gene pool.
 #   - Stage A (Pure Alien Graph Soup): 20 waves x 48 = 960 completely random temporal computational graphs
 #   - Stage B (Open NEAT Structural Evolution): breeds strictly from Stage A's alien survivors across 9 niches
@@ -33,6 +33,7 @@ R1_STREAMS="${5:-8}"
 echo "[EVO-V7] PY=$PY_BIN | GPUs=$CUDA_VISIBLE_DEVICES | out=$OUT_DIR | hours=$HOURS | soup_waves=$SOUP_WAVES | r0_s=$R0_STREAMS | r1_s=$R1_STREAMS"
 "$PY_BIN" -m unittest \
   tests.test_hilbert_evolution_v7.EvolutionV7GenesisTests.test_zero_template_anatomies_fir_iir_compiler_and_streaming \
+  tests.test_hilbert_evolution_v7.EvolutionV7GenesisTests.test_astra_audit_fixes_arity_aliases_init_modes_and_complete_seeds \
   tests.test_hilbert_evolution_v7.EvolutionV7GenesisTests.test_all_25_raw_ops_and_mutations_and_crossover \
   tests.test_hilbert_evolution_v7.EvolutionV7GenesisTests.test_worker_crash_quarantine_and_windows_safe_banner -v
 
@@ -54,6 +55,8 @@ echo "[EVO-V7] PY=$PY_BIN | GPUs=$CUDA_VISIBLE_DEVICES | out=$OUT_DIR | hours=$H
   --r2-every-waves 5 \
   --r2-every-gens 3 \
   --r2-batch 6 \
+  --confirm-top 6 \
+  --confirm-seeds 2301 2302 \
   --max-soup-state 2048 \
   --max-evo-state 4096 \
   --batch-size 128 \

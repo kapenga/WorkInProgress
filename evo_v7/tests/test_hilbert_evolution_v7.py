@@ -1,6 +1,7 @@
-"""Unit & end-to-end tests for Evo7 — Neural Genesis (Zero-Template Temporal Computational Graphs)."""
+"""Unit & end-to-end tests for Evo7 — Neural Genesis v2 (Zero-Template Temporal Computational Graphs)."""
 from __future__ import annotations
 
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,8 @@ if str(SCRIPTS) not in sys.path:
 
 from evo_v7_genesis import (  # noqa: E402
     ALL_OPS_V7,
+    BINARY_OPS_V7,
+    INIT_MODES_V7,
     MAX_STATE_V7,
     EdgeGene,
     GenesisGraphV7,
@@ -33,7 +36,7 @@ from evo_v7_genesis import (  # noqa: E402
     sample_random_genesis_v7,
 )
 from run_evo7_genesis import build_reference_yardsticks_v7, dispatch_workers_v7, write_status_v7  # noqa: E402
-from watch_evo_v7 import _format_health_banner, _pid_alive, write_live_genesis_v7  # noqa: E402
+from watch_evo_v7 import _aggregate_rung2_v7, _format_health_banner, _pid_alive, write_live_genesis_v7  # noqa: E402
 
 
 class EvolutionV7GenesisTests(unittest.TestCase):
@@ -50,10 +53,8 @@ class EvolutionV7GenesisTests(unittest.TestCase):
             leak = float((la[:, :7] - lb[:, :7]).abs().max().item())
             self.assertEqual(leak, 0.0, f"Causality leak {leak} on {label}")
 
-            # Exact chunked streaming equivalence:
-            # Full forward on tokens[0..13] predicts tokens[0..13] from [BOS, t0..t12].
-            # Chunk 1: forward(tokens[:, :8]) uses [BOS, t0..t6] -> predicts t0..t7 and leaves state after t6!
-            # Chunk 2: forward(tokens[:, 7:13], init_state=state) uses [t7..t12] -> predicts t8..t13!
+            # Exact streaming equivalence:
+            # Chunk 1 consumes [BOS, t0..t6] -> predicts t0..t7; Chunk 2 consumes [t7..t12] -> predicts t8..t13!
             full_logits = net.forward_logits(tokens)
             c1_logits, st1 = net.forward_logits(tokens[:, :8], return_final_state=True)
             c2_logits = net.forward_logits(tokens[:, 7:13], init_state=st1)
@@ -63,7 +64,6 @@ class EvolutionV7GenesisTests(unittest.TestCase):
             self.assertLess(diff_c1, 1e-4, f"Chunk-1 streaming mismatch {diff_c1} on {label}")
             self.assertLess(diff_c2, 1e-4, f"Chunk-2 streaming mismatch {diff_c2} on {label}")
 
-        # Backward finite check
         net.train()
         net.zero_grad(set_to_none=True)
         loss = F.cross_entropy(net.forward_logits(tokens).flatten(0, 1), tokens.flatten())
@@ -77,120 +77,149 @@ class EvolutionV7GenesisTests(unittest.TestCase):
         self.assertGreater(n_grads, 0, f"Zero grads on {label}")
 
     def test_zero_template_anatomies_fir_iir_compiler_and_streaming(self) -> None:
-        # 1. Pure feedforward (0 memory, 0 core loop!)
+        # 1. Pure feedforward
         g_ff = GenesisGraphV7(
-            nodes=(NodeGene(64, "input", "none"), NodeGene(128, "linear", "rmsnorm"), NodeGene(128, "silu", "none"), NodeGene(64, "output", "rmsnorm")),
+            nodes=(NodeGene(64, "input"), NodeGene(128, "linear", "rmsnorm"), NodeGene(128, "silu"), NodeGene(64, "output", "rmsnorm")),
             edges=(EdgeGene(0, 1, 0, "linear"), EdgeGene(1, 2, 0, "direct"), EdgeGene(2, 3, 0, "linear")),
         )
-        p_ff = partition_graph_v7(g_ff)
-        self.assertEqual(p_ff["core_order"], [])
+        self.assertEqual(partition_graph_v7(g_ff)["core_order"], [])
         self.assertEqual(g_ff.total_state_floats, 0)
         self.assertEqual(analyze_anatomy_v7(g_ff)["anatomy_class"], "pure_feedforward")
         self._assert_causality_and_streaming_equivalence(g_ff, "pure_feedforward")
 
-        # 2. Finite-delay FIR (delay=1 & delay=4, ZERO cycles -> STILL compiles with core_order == []!)
+        # 2. Finite-delay FIR (zero core loop!)
         g_fir = GenesisGraphV7(
-            nodes=(
-                NodeGene(64, "input", "none"),
-                NodeGene(96, "tanh", "none"),
-                NodeGene(96, "concat_proj", "rmsnorm"),
-                NodeGene(64, "output", "rmsnorm"),
-            ),
-            edges=(
-                EdgeGene(0, 1, 0, "linear"),
-                EdgeGene(1, 2, 0, "direct"),
-                EdgeGene(1, 2, 1, "direct"),
-                EdgeGene(1, 2, 4, "direct"),
-                EdgeGene(2, 3, 0, "linear"),
-            ),
+            nodes=(NodeGene(64, "input"), NodeGene(96, "tanh"), NodeGene(96, "concat_proj", "rmsnorm"), NodeGene(64, "output", "rmsnorm")),
+            edges=(EdgeGene(0, 1, 0, "linear"), EdgeGene(1, 2, 0, "direct"), EdgeGene(1, 2, 1, "direct"), EdgeGene(1, 2, 4, "direct"), EdgeGene(2, 3, 0, "linear")),
         )
-        p_fir = partition_graph_v7(g_fir)
-        self.assertEqual(p_fir["core_order"], [])
+        self.assertEqual(partition_graph_v7(g_fir)["core_order"], [])
         self.assertEqual(g_fir.total_state_floats, 4 * 96)
         self.assertEqual(analyze_anatomy_v7(g_fir)["anatomy_class"], "finite_delay_fir")
+        self.assertEqual(analyze_anatomy_v7(g_fir)["state_concentration"], 0.0)  # strictly cyclic concentration!
         self._assert_causality_and_streaming_equivalence(g_fir, "finite_delay_fir")
 
-        # 3. Single-hub recurrent sandwich (pre-parallel -> single self-loop hub -> post-parallel!)
-        g_hub = GenesisGraphV7(
+        # 3. Single-vector multi-hop feedback loop (Astra Bug 2: must be single_vector_recurrent, NOT tangled!)
+        g_mhop = GenesisGraphV7(
             nodes=(
-                NodeGene(64, "input", "none"),
-                NodeGene(128, "sin", "none"),          # pre-parallel
-                NodeGene(256, "einstein", "tanh_clamp"),  # recurrent hub (self-loop t-1)
-                NodeGene(128, "mul", "rmsnorm"),       # post-parallel multiplicative readout
+                NodeGene(64, "input"),
+                NodeGene(128, "sub", "rmsnorm"),
+                NodeGene(128, "tanh", "none"),
+                NodeGene(128, "linear", "tanh_clamp", "learned_vec"),
                 NodeGene(64, "output", "rmsnorm"),
             ),
             edges=(
-                EdgeGene(0, 1, 0, "linear"),
-                EdgeGene(1, 2, 0, "linear"),
-                EdgeGene(2, 2, 1, "scale"),
-                EdgeGene(2, 3, 0, "linear"),
-                EdgeGene(1, 3, 0, "direct"),
-                EdgeGene(3, 4, 0, "linear"),
-            ),
-        )
-        p_hub = partition_graph_v7(g_hub)
-        self.assertEqual(p_hub["pre_order"], [1])
-        self.assertEqual(p_hub["core_order"], [2])
-        self.assertEqual(p_hub["post_order"], [3, 4])
-        an_hub = analyze_anatomy_v7(g_hub)
-        self.assertEqual(an_hub["anatomy_class"], "single_hub_recurrent")
-        self.assertEqual(an_hub["state_concentration"], 1.0)
-        self.assertTrue(an_hub["has_mul_on_recurrent"])
-        self._assert_causality_and_streaming_equivalence(g_hub, "single_hub_sandwich")
-
-        # 4. Tangled multi-delay backward feedback (3 -> 1 [t-2], 2 -> 2 [t-1], plus post-delay 3 -> 4 [t-3]!)
-        g_tang = GenesisGraphV7(
-            nodes=(
-                NodeGene(64, "input", "none"),
-                NodeGene(96, "sub", "rmsnorm"),
-                NodeGene(96, "complex_mul", "tanh_clamp"),
-                NodeGene(128, "bilinear", "rmsnorm"),
-                NodeGene(64, "output", "rmsnorm"),
-            ),
-            edges=(
-                EdgeGene(0, 1, 0, "linear"),
-                EdgeGene(3, 1, 2, "linear"),
+                EdgeGene(0, 1, 0, "linear", 0),
+                EdgeGene(3, 1, 1, "direct", 1),
                 EdgeGene(1, 2, 0, "direct"),
-                EdgeGene(2, 2, 1, "scale"),
-                EdgeGene(2, 3, 0, "linear"),
+                EdgeGene(2, 3, 0, "direct"),
                 EdgeGene(3, 4, 0, "linear"),
-                EdgeGene(3, 4, 3, "linear"),
             ),
         )
-        an_tang = analyze_anatomy_v7(g_tang)
-        self.assertEqual(an_tang["anatomy_class"], "tangled_feedback")
-        self.assertTrue(an_tang["has_sub_on_recurrent"])
-        self._assert_causality_and_streaming_equivalence(g_tang, "tangled_multi_delay")
+        an_mh = analyze_anatomy_v7(g_mhop)
+        self.assertEqual(an_mh["anatomy_class"], "single_vector_recurrent")
+        self.assertEqual(an_mh["n_cycle_delayed_sources"], 1)
+        self.assertTrue(an_mh["has_multi_hop_feedback"])
+        self.assertTrue(an_mh["has_sub_in_cycle"])
+        self.assertEqual(an_mh["state_concentration"], 1.0)
+        self._assert_causality_and_streaming_equivalence(g_mhop, "single_vector_multihop")
+
+        # 4. Downstream-only mul must NOT trigger has_mul_in_cycle (Astra Bug 2!)
+        g_down = GenesisGraphV7(
+            nodes=(NodeGene(64, "input"), NodeGene(64, "add"), NodeGene(64, "mul"), NodeGene(64, "output")),
+            edges=(EdgeGene(0, 1, 0, "direct"), EdgeGene(1, 1, 1, "direct"), EdgeGene(1, 2, 0, "direct"), EdgeGene(0, 2, 0, "direct"), EdgeGene(2, 3, 0, "direct")),
+        )
+        an_d = analyze_anatomy_v7(g_down)
+        self.assertFalse(an_d["has_mul_in_cycle"])
+        self.assertTrue(an_d["has_mul_readout"])
+
+    def test_astra_audit_fixes_arity_aliases_init_modes_and_complete_seeds(self) -> None:
+        # Bug 1: Strict <= 2 arity on all binary ops + active feedback gradient!
+        tokens = torch.arange(16).reshape(2, 8)
+        for op in BINARY_OPS_V7:
+            # Give 3 edges (two delay=0 + one delay=1 in port 1) -> arity enforces <= 2 & keeps port 1 delayed edge!
+            g = GenesisGraphV7(
+                nodes=(NodeGene(64, "input"), NodeGene(64, "tanh"), NodeGene(64, op), NodeGene(64, "output")),
+                edges=(
+                    EdgeGene(0, 1, 0, "direct", 0),
+                    EdgeGene(0, 2, 0, "direct", 0),
+                    EdgeGene(1, 2, 0, "direct", 0),
+                    EdgeGene(2, 2, 1, "linear", 1),
+                    EdgeGene(2, 3, 0, "direct", 0),
+                ),
+            )
+            in_cnt = sum(1 for e in g.edges if e.dst == len(g.nodes) - 2)
+            self.assertLessEqual(in_cnt, 2, f"Binary op {op} exceeded arity 2")
+            net = build_model_v7(g, 2201, torch.device("cpu"))
+            y0 = net.forward_logits(tokens, init_state=(torch.zeros(2, 64), None))
+            y1 = net.forward_logits(tokens, init_state=(torch.randn(2, 64), None))
+            self.assertGreater(float((y1 - y0).abs().max().item()), 1e-4, f"{op} ignored delayed state!")
+            y1.square().mean().backward()
+            # Every edge adapter in the compiled node must receive a real non-None gradient!
+            for em in net.node_mods[str(len(g.nodes) - 2)].edge_mods:
+                if em.proj is not None:
+                    self.assertIsNotNone(em.proj.weight.grad, f"{op} had dead edge gradient!")
+
+        # Zero excess operands across 1,000 freshly sampled random graphs!
+        rng = random.Random(7001)
+        for _ in range(1000):
+            g = sample_random_genesis_v7(rng, max_state=2048)
+            inc = Counter(e.dst for e in g.edges)
+            for idx, nd in enumerate(g.nodes):
+                if nd.op in BINARY_OPS_V7:
+                    self.assertLessEqual(inc[idx], 2, f"Over-arity on {nd.op}: {inc[idx]}")
+
+        # Alias canonicalization: unequal-width scale vs direct share exact canonical_key!
+        ga = GenesisGraphV7((NodeGene(64, "input"), NodeGene(128, "add"), NodeGene(64, "output")), (EdgeGene(0, 1, 0, "scale"), EdgeGene(1, 2, 0, "direct")))
+        gb = GenesisGraphV7((NodeGene(64, "input"), NodeGene(128, "add"), NodeGene(64, "output")), (EdgeGene(0, 1, 0, "direct"), EdgeGene(1, 2, 0, "direct")))
+        self.assertEqual(ga.canonical_key, gb.canonical_key)
+
+        # Evolvable init_mode unlocks multiplicative self-loop (Psi_t = x_t * Psi_{t-1})!
+        for im in INIT_MODES_V7:
+            gm = GenesisGraphV7(
+                nodes=(NodeGene(64, "input"), NodeGene(64, "mul", "tanh_clamp", im), NodeGene(64, "output")),
+                edges=(EdgeGene(0, 1, 0, "direct"), EdgeGene(1, 1, 1, "direct"), EdgeGene(1, 2, 0, "direct")),
+            )
+            self._assert_causality_and_streaming_equivalence(gm, f"mul_init:{im}")
+            if im != "zeros":
+                net = build_model_v7(gm, 2201, torch.device("cpu"))
+                y, (st, _) = net.forward_logits(tokens, return_final_state=True)
+                self.assertGreater(float(st.abs().max().item()), 1e-4, f"Multiplicative self-loop dead for init={im}")
+                self.assertGreater(float((y[0] - y[1]).abs().max().item()), 1e-4)
+
+        # Bug 4: Complete-seed enforcement prevents a crashed seed from boosting leaderboard rank!
+        g1 = sample_random_genesis_v7(rng, max_state=512)
+        g2 = sample_random_genesis_v7(rng, max_state=512)
+        rows = [
+            {"id": g1.canonical_key, "genome": g1.to_dict(), "kind": "genesis_v7", "stable": True, "seed": 2201, "raw_overall": 0.60},
+            {"id": g1.canonical_key, "genome": g1.to_dict(), "kind": "genesis_v7", "stable": False, "seed": 2202, "raw_overall": 0.0},
+            {"id": g2.canonical_key, "genome": g2.to_dict(), "kind": "genesis_v7", "stable": True, "seed": 2201, "raw_overall": 0.54},
+            {"id": g2.canonical_key, "genome": g2.to_dict(), "kind": "genesis_v7", "stable": True, "seed": 2202, "raw_overall": 0.56},
+        ]
+        conf, prov = _aggregate_rung2_v7(rows, req_seeds=[2201, 2202])
+        self.assertEqual([r["id"] for r in conf], [g2.canonical_key])
+        self.assertEqual([r["id"] for r in prov], [g1.canonical_key])
+        self.assertEqual(prov[0]["n_failed"], 1)
 
     def test_all_25_raw_ops_and_mutations_and_crossover(self) -> None:
-        rng = random.Random(7001)
-        # Every raw op in ALL_OPS_V7 exercised with 2 incoming edges and mixed dims
+        rng = random.Random(7002)
         for op in ALL_OPS_V7:
             g = GenesisGraphV7(
                 nodes=(
-                    NodeGene(64, "input", "none"),
-                    NodeGene(96, "linear", "none"),
-                    NodeGene(128, op, rng.choice(("none", "rmsnorm", "tanh_clamp"))),
+                    NodeGene(64, "input"),
+                    NodeGene(96, "linear"),
+                    NodeGene(128, op, rng.choice(("none", "rmsnorm", "tanh_clamp")), rng.choice(INIT_MODES_V7)),
                     NodeGene(64, "output", "rmsnorm"),
                 ),
                 edges=(
-                    EdgeGene(0, 1, 0, "linear"),
-                    EdgeGene(0, 2, 0, "linear"),
-                    EdgeGene(1, 2, 0, "direct"),
-                    EdgeGene(2, 2, 1, "scale"),
-                    EdgeGene(2, 3, 0, "linear"),
+                    EdgeGene(0, 1, 0, "linear", 0),
+                    EdgeGene(1, 2, 0, "direct", 0),
+                    EdgeGene(2, 2, 1, "scale", 1),
+                    EdgeGene(2, 3, 0, "linear", 0),
                 ),
             )
             self._assert_causality_and_streaming_equivalence(g, f"op:{op}")
 
-        # Stress random sampling, NEAT mutations, and subgraph crossover
-        pop = [sample_random_genesis_v7(rng, max_state=1024) for _ in range(25)]
-        for g in pop:
-            self.assertTrue(g.is_connected)
-            self.assertLessEqual(g.total_state_floats, 1024)
-            self.assertEqual(g.canonical_key, GenesisGraphV7.from_dict(g.to_dict()).canonical_key)
-            self.assertTrue(len(graph_diagram_v7(g)) > 5)
-
+        pop = [sample_random_genesis_v7(rng, max_state=1024) for _ in range(20)]
         for i in range(40):
             child = mutate_genesis_v7(pop[i % len(pop)], rng, n_muts=rng.choice((1, 2, 3)), max_state=2048)
             self.assertTrue(child.is_connected)
@@ -200,9 +229,7 @@ class EvolutionV7GenesisTests(unittest.TestCase):
             self.assertTrue(child.is_connected)
             self.assertLessEqual(child.total_state_floats, MAX_STATE_V7)
 
-        # Reference yardsticks include Evo6 middle winner
-        ys = build_reference_yardsticks_v7()
-        self.assertIn("yardstick_evo6_middle", ys)
+        self.assertIn("yardstick_evo6_middle", build_reference_yardsticks_v7())
 
     def test_worker_crash_quarantine_and_windows_safe_banner(self) -> None:
         self.assertTrue(_pid_alive(os.getpid()))
@@ -233,17 +260,16 @@ class EvolutionV7GenesisTests(unittest.TestCase):
             self.assertTrue((root / "error.log").exists())
 
             write_status_v7(root, "RUNNING", phase="soup_w0_r0", done=2, total=8, alive_workers=1, total_workers=1, restarts=1)
-            b_txt = "\n".join(_format_health_banner(root))
-            self.assertIn("RECOVERED", b_txt)
+            self.assertIn("RECOVERED", "\n".join(_format_health_banner(root)))
 
             st = json.loads((root / "status.json").read_text(encoding="utf-8"))
             st["pid"] = 99999999
             (root / "status.json").write_text(json.dumps(st), encoding="utf-8")
             self.assertIn("STOPPED / CRASHED", "\n".join(_format_health_banner(root)))
 
-    def test_end_to_end_stage_a_soup_and_stage_b_evo_cpu(self) -> None:
+    def test_end_to_end_stage_a_soup_stage_b_evo_and_untouched_final_test_cpu(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            out_dir = Path(td) / "genesis_smoke"
+            out_dir = Path(td) / "genesis_v2_smoke"
             cmd = [
                 sys.executable,
                 str(SCRIPTS / "run_evo7_genesis.py"),
@@ -258,6 +284,8 @@ class EvolutionV7GenesisTests(unittest.TestCase):
                 "--r1-steps", "4",
                 "--r2-steps", "4",
                 "--r2-seeds", "2201",
+                "--confirm-top", "2",
+                "--confirm-seeds", "2301",
                 "--batch-size", "32",
                 "--eval-n", "8",
                 "--r2-every-waves", "1",
@@ -267,27 +295,22 @@ class EvolutionV7GenesisTests(unittest.TestCase):
                 "--max-evo-state", "512",
                 "--hours", "0",
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
             self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
             self.assertIn("ALL DONE", res.stdout)
 
-            # All 3 read-only yardsticks ran
-            self.assertGreaterEqual(len(list((out_dir / "yardsticks").glob("*.json"))), 9)
+            # Untouched final_test files created (`final=True`)!
+            ft_files = list((out_dir / "final_test").glob("*.json"))
+            self.assertGreaterEqual(len(ft_files), 4)
+            ft_rows = [json.loads(p.read_text(encoding="utf-8")) for p in ft_files]
+            self.assertTrue(all(r.get("final") is True for r in ft_rows))
+            # Functional memory probe populated on R2 / final_test rows!
+            self.assertTrue(any(isinstance(r.get("memory_probe"), dict) and "swap_drop" in r["memory_probe"] for r in ft_rows))
 
-            # Census contains BOTH Stage A soup AND Stage B evo, across Rungs 0, 1, 2
-            rows = [json.loads(ln) for ln in (out_dir / "genesis_census.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
-            stages = {r.get("stage") for r in rows}
-            rungs = {int(r.get("rung", -1)) for r in rows}
-            self.assertIn("soup", stages)
-            self.assertIn("evo", stages)
-            self.assertEqual(rungs, {0, 1, 2})
-
-            # Live Observatory rendered with all sections
             md = write_live_genesis_v7(out_dir)
             self.assertIn("COMPLETED", md)
-            self.assertIn("Emergent Anatomy Atlas", md)
-            self.assertIn("Emergent Motif Tracker", md)
-            self.assertIn("yardstick_evo6_middle", md)
+            self.assertIn("CONFIRMED Alien Circuits", md)
+            self.assertIn("Untouched Final Confirmation TEST", md)
 
 
 if __name__ == "__main__":

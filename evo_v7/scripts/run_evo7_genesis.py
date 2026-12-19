@@ -1,19 +1,20 @@
-"""HilbertDelta Evolution v7 — Neural Genesis Orchestrator (Stage A Pure Alien Soup -> Stage B NEAT Graph Evolution).
+"""HilbertDelta Evolution v7 — Neural Genesis v2 Orchestrator.
 
 ZERO architectural templates. ZERO built-in Hilbert memory. ZERO human founders in the gene pool.
-  - Read-only yardsticks (v30-RTW, Evo5 Gen-27, Evo6 Middle ff9741ab) run ONCE purely as reference lines.
-  - Stage A (Pure Alien Graph Soup): screens hundreds/thousands of completely random temporal graphs
-    (pure feedforward, FIR delay-lines, single-hub loops, multi-hub loops, tangled feedback).
-  - Stage B (Open Multi-Species Structural Graph Evolution): breeds strictly from Stage A's alien survivors
-    via NEAT-style add/del node, add/del edge, mutate delay/op/dim/bound, subgraph crossover, and 15% fresh
-    random immigrants across 9 coexisting ecological species niches!
-  - Continuously logs every organism & emergent motif to `genesis_census.jsonl` and renders `LIVE_GENESIS.md`.
+Incorporates all scientific audit fixes from Astra's Evo7 review:
+  - Deficit-based round-robin Rung-2 fairness across all 5 anatomy classes + uniform R2 audit slot!
+  - Strict complete-seed tracking & missing (id, seed) resume (never drops a half-evaluated model or lets a crashed seed win!)
+  - Comparable cohort parent selection (confirmed multi-seed R2 elites separate from R1 explorers — never mixes 2000-step R2 with 500-step R1!)
+  - Frozen-weight functional memory intervention probes (zero/swap/noise) on all Rung-2 & Final-Test models!
+  - Untouched Final Confirmation Test Stage (`final=True` on fresh `--confirm-seeds`) with paired per-seed deltas against all 3 read-only yardsticks!
 """
 from __future__ import annotations
 
 import argparse
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -23,7 +24,7 @@ import sys
 import time
 import traceback
 
-from evo_v5_reasoning_domains import ARENA_V5_VERSION, build_or_load_stream_v5
+from evo_v5_reasoning_domains import ARENA_V5_VERSION, AXES_V5, build_or_load_stream_v5
 from evo_v6_topology import GenomeV6, MemoryBankGene, build_yardsticks_v6
 from evo_v7_genesis import (
     ANATOMY_CLASSES_V7,
@@ -113,14 +114,12 @@ def visible_devices() -> list[str]:
 
 
 def build_reference_yardsticks_v7() -> dict[str, GenomeV6]:
-    """Read-only reference yardsticks (v30-RTW, Evo5 Gen-27, Evo6 Middle #1 ff9741ab) — NEVER parents!"""
+    """Read-only reference yardsticks (v30-RTW, Evo5 Gen-27 approx, Evo6 Middle approx) — NEVER parents!"""
     ys = build_yardsticks_v6()
-    # Add Evo6 Middle #1 blank-slate winner: Tok->[Inh192]->{R:Ψ0(1024)}->[NMU128]->[Fou96]->{W:Ψ0}->[Fou96]->[Cpx128]->Out(+Ψ0)
-    # Write eq: min(silu(silu(err)), gate) with tanh_bound!
     evo6_mid_write = (
-        ("silu", 4, 0),   # r5 = silu(err)
-        ("silu", 5, 0),   # r6 = silu(silu(err))
-        ("min", 6, 2),    # r7 = min(silu(silu(err)), gate)
+        ("silu", 4, 0),
+        ("silu", 5, 0),
+        ("min", 6, 2),
     )
     ys["yardstick_evo6_middle"] = GenomeV6(
         d_read=256,
@@ -163,6 +162,7 @@ def _quarantine_row_v7(job: dict, reason: str) -> None:
         "id": cid,
         "kind": str(job.get("kind", "genesis_v7")),
         "rung": int(job.get("rung", 0)),
+        "final": bool(job.get("final", False)),
         "stage": str(job.get("stage", "soup")),
         "gen": int(job.get("gen", -1)),
         "origin": str(job.get("origin", "random_soup")),
@@ -192,6 +192,7 @@ def _quarantine_row_v7(job: dict, reason: str) -> None:
         "axes": {},
         "task_accuracy": {},
         "depth_accuracy": {},
+        "memory_probe": {},
         "max_abs_psi": 999.0,
         "stable": False,
         "abort_reason": reason,
@@ -308,13 +309,16 @@ def _make_job_v7(
     origin: str = "random_soup",
     promo_role: str = "soup",
     save_ckpt: str | None = None,
+    final: bool = False,
 ) -> dict:
+    prefix = "ft" if final else f"r{rung}"
     return {
         "kind": "genesis_v7",
         "genome": g.to_dict(),
         "canonical_key": g.canonical_key,
         "est_state": int(g.total_state_floats),
         "rung": rung,
+        "final": bool(final),
         "stage": stage,
         "gen": gen,
         "origin": origin,
@@ -326,12 +330,13 @@ def _make_job_v7(
         "promo_role": promo_role,
         "save_ckpt": save_ckpt,
         "stream_cache_dir": str(root / "stream_cache"),
-        "path": str(root / subdir / f"r{rung}_{g.canonical_key}_s{seed}.json"),
+        "path": str(root / subdir / f"{prefix}_{g.canonical_key}_s{seed}.json"),
     }
 
 
 def _make_yardstick_job_v7(
     root: Path,
+    subdir: str,
     yname: str,
     yg: GenomeV6,
     rung: int,
@@ -340,7 +345,9 @@ def _make_yardstick_job_v7(
     batch_size: int,
     arena_mix: str,
     eval_n: int | None,
+    final: bool = False,
 ) -> dict:
+    prefix = "ft" if final else f"r{rung}"
     return {
         "kind": "yardstick_v6",
         "genome": yg.to_dict(),
@@ -348,6 +355,7 @@ def _make_yardstick_job_v7(
         "diagram": yg.short_summary(),
         "est_state": int(yg.total_state_floats),
         "rung": rung,
+        "final": bool(final),
         "stage": "yardstick",
         "gen": -1,
         "origin": yname,
@@ -359,119 +367,133 @@ def _make_yardstick_job_v7(
         "promo_role": yname,
         "save_ckpt": None,
         "stream_cache_dir": str(root / "stream_cache"),
-        "path": str(root / "yardsticks" / f"r{rung}_{yname}_s{seed}.json"),
+        "path": str(root / subdir / f"{prefix}_{yname}_s{seed}.json"),
     }
 
 
-def select_species_parents_v7(rung1_rows: list[dict], rung2_rows: list[dict], rng: random.Random) -> list[tuple[str, GenesisGraphV7]]:
-    """Select breeding parents strictly from ALIEN Genesis organisms across 9 coexisting ecological niches!"""
-    # Index best R2 score per canonical id when available
-    r2_by_id: dict[str, list[dict]] = {}
+def _confirmed_r2_records(rung2_rows: list[dict], req_seeds: list[int]) -> list[dict]:
+    """Return ONLY confirmed Rung-2 alien organisms where ALL requested seeds succeeded (zero failed seeds!)."""
+    req_set = set(req_seeds)
+    by_id: dict[str, list[dict]] = defaultdict(list)
     for r in rung2_rows:
-        if r.get("kind") == "genesis_v7" and r.get("stable"):
-            r2_by_id.setdefault(r["id"], []).append(r)
+        if r.get("kind") == "genesis_v7" and not r.get("final", False):
+            by_id[r["id"]].append(r)
 
-    pool: list[dict] = []
-    seen_p: set[str] = set()
+    out = []
+    for cid, grp in by_id.items():
+        by_s = {int(r["seed"]): r for r in grp if int(r["seed"]) in req_set}
+        if len(by_s) < len(req_set):
+            continue
+        if any(not r.get("stable") for r in by_s.values()):
+            continue
+        vals = list(by_s.values())
+        rep = vals[0]
+        ax_keys = ("reasoning", "memory", "adaptability", "overall", "evo5_new_mean")
+        out.append({
+            "id": cid,
+            "genome": rep["genome"],
+            "anatomy_class": rep.get("anatomy_class", "?"),
+            "raw_overall": float(statistics.mean(x["raw_overall"] for x in vals)),
+            "val_bpt": float(statistics.mean(x["val_bpt"] for x in vals)),
+            "tokens_per_second": float(statistics.mean(x.get("tokens_per_second", 0.0) for x in vals)),
+            "axes": {k: float(statistics.mean(x.get("axes", {}).get(k, 0.0) for x in vals)) for k in ax_keys},
+            "stage": rep.get("stage", "soup"),
+            "gen": int(rep.get("gen", -1)),
+            "origin": rep.get("origin", "random_soup"),
+        })
+    out.sort(key=lambda x: (-x["raw_overall"], x["val_bpt"]))
+    return out
+
+
+def select_species_parents_v7(
+    rung1_rows: list[dict],
+    rung2_rows: list[dict],
+    req_r2_seeds: list[int],
+    rng: random.Random,
+) -> list[tuple[str, GenesisGraphV7]]:
+    """Comparable-cohort parent selection (Astra Bug 3 & 4 fix!):
+    - Confirmed multi-seed R2 elites are ranked strictly within the R2 cohort (true 3-axis R2 metrics!).
+    - R1 exploration parents are ranked strictly within the R1 cohort (comparable 500-step 6-task metrics!).
+    NEVER mixes 2000-step R2 scores with 500-step R1 means!
+    """
+    r2_elites = _confirmed_r2_records(rung2_rows, req_r2_seeds)
+
+    r1_pool: list[dict] = []
+    seen_r1: set[str] = set()
     for r in rung1_rows:
-        if r.get("kind") != "genesis_v7" or not r.get("stable"):
-            continue
-        if r["id"] in seen_p:
-            continue
-        seen_p.add(r["id"])
-        item = dict(r)
-        if r["id"] in r2_by_id:
-            item["eff_score"] = float(statistics.mean(x["raw_overall"] for x in r2_by_id[r["id"]]))
-        else:
-            item["eff_score"] = float(r.get("rung1_mean", 0.0))
-        pool.append(item)
-
-    if not pool:
-        return []
-
-    import math
-
-    def r_score(x: dict) -> float:
-        ta = x.get("task_accuracy", {})
-        vals = [ta.get(k, 0.0) for k in ("bool_xor", "hidden_op", "expr_eval")]
-        return float(statistics.mean(vals)) if vals else 0.0
-
-    def m_score(x: dict) -> float:
-        ta = x.get("task_accuracy", {})
-        vals = [ta.get(k, 0.0) for k in ("brackets_v4", "task_switch_v4")]
-        return float(statistics.mean(vals)) if vals else 0.0
-
-    def a_score(x: dict) -> float:
-        return float(x.get("task_accuracy", {}).get("counterfactual", 0.0))
-
-    def speed_iq(x: dict) -> float:
-        tps = max(1000.0, float(x.get("tokens_per_second", 1000.0)))
-        return float(x["eff_score"]) * (1.0 + 0.12 * math.log1p(tps / 50_000.0))
-
-    niches: list[tuple[str, list[dict], callable]] = [
-        ("generalist", pool, lambda x: -x["eff_score"]),
-        ("compression", pool, lambda x: x.get("val_bpt", 99.0)),
-        ("reasoning", pool, lambda x: -r_score(x)),
-        ("memory", pool, lambda x: -m_score(x)),
-        ("adaptability", pool, lambda x: -a_score(x)),
-        ("speed_iq", pool, lambda x: -speed_iq(x)),
-        ("acyclic_fir", [x for x in pool if x.get("anatomy_class") in ("pure_feedforward", "finite_delay_fir")], lambda x: -x["eff_score"]),
-        ("single_hub", [x for x in pool if x.get("anatomy_class") == "single_hub_recurrent"], lambda x: -x["eff_score"]),
-        ("multi_tangled", [x for x in pool if x.get("anatomy_class") in ("dual_hub_recurrent", "multi_hub_recurrent", "tangled_feedback")], lambda x: -x["eff_score"]),
-    ]
+        if r.get("kind") == "genesis_v7" and r.get("stable") and r["id"] not in seen_r1:
+            seen_r1.add(r["id"])
+            r1_pool.append(r)
 
     parents: list[tuple[str, GenesisGraphV7]] = []
     picked_ids: set[str] = set()
-    for nname, npool, kfn in niches:
-        if not npool:
-            continue
-        top_n = sorted(npool, key=kfn)[:4]
-        # Pick top 1-2 per niche (allowing slight stochasticity beyond #1 to keep diversity!)
-        for cand in top_n[:2]:
-            if cand["id"] not in picked_ids:
-                picked_ids.add(cand["id"])
-                parents.append((nname, GenesisGraphV7.from_dict(cand["genome"])))
+
+    def _pick_from(pool: list[dict], kfn, label: str, allow_alt: bool = False) -> None:
+        if not pool:
+            return
+        top = sorted(pool, key=kfn)[:4]
+        for c in top[:2]:
+            if c["id"] not in picked_ids:
+                picked_ids.add(c["id"])
+                parents.append((label, GenesisGraphV7.from_dict(c["genome"])))
                 break
-        if len(top_n) >= 2 and rng.random() < 0.5:
-            cand2 = rng.choice(top_n[1:])
-            if cand2["id"] not in picked_ids:
-                picked_ids.add(cand2["id"])
-                parents.append((f"{nname}_alt", GenesisGraphV7.from_dict(cand2["genome"])))
+        if allow_alt and len(top) >= 2 and rng.random() < 0.45:
+            c2 = rng.choice(top[1:])
+            if c2["id"] not in picked_ids:
+                picked_ids.add(c2["id"])
+                parents.append((f"{label}_alt", GenesisGraphV7.from_dict(c2["genome"])))
+
+    # 1. Confirmed R2 Elites (ranked strictly on comparable R2 2000-step multi-seed metrics!)
+    if r2_elites:
+        _pick_from(r2_elites, lambda x: -x["raw_overall"], "r2_generalist", allow_alt=True)
+        _pick_from(r2_elites, lambda x: -x["axes"]["reasoning"], "r2_reasoning")
+        _pick_from(r2_elites, lambda x: -x["axes"]["memory"], "r2_memory")
+        _pick_from(r2_elites, lambda x: -x["axes"]["adaptability"], "r2_adaptability")
+        _pick_from(
+            r2_elites,
+            lambda x: -(x["raw_overall"] * (1.0 + 0.10 * math.log1p(max(1000.0, x["tokens_per_second"]) / 50_000.0))),
+            "r2_speed_iq",
+        )
+
+    # 2. Comparable R1 Exploration Parents (500-step 6-task metrics + ecological anatomy niches!)
+    if r1_pool:
+        def r1_reason(x: dict) -> float:
+            ta = x.get("task_accuracy", {})
+            return float(statistics.mean(ta.get(k, 0.0) for k in ("bool_xor", "hidden_op", "expr_eval")))
+
+        def r1_mem(x: dict) -> float:
+            ta = x.get("task_accuracy", {})
+            return float(statistics.mean(ta.get(k, 0.0) for k in ("brackets_v4", "task_switch_v4")))
+
+        _pick_from(r1_pool, lambda x: -x["rung1_mean"], "r1_generalist", allow_alt=True)
+        _pick_from(r1_pool, lambda x: x.get("val_bpt", 99.0), "r1_compression")
+        _pick_from(r1_pool, lambda x: -r1_reason(x), "r1_reasoning")
+        _pick_from(r1_pool, lambda x: -r1_mem(x), "r1_memory")
+        _pick_from(
+            [x for x in r1_pool if x.get("anatomy_class") in ("pure_feedforward", "finite_delay_fir")],
+            lambda x: -x["rung1_mean"],
+            "r1_acyclic_fir",
+        )
+        _pick_from(
+            [x for x in r1_pool if x.get("anatomy_class") == "single_vector_recurrent"],
+            lambda x: -x["rung1_mean"],
+            "r1_single_vec",
+        )
+        _pick_from(
+            [x for x in r1_pool if x.get("anatomy_class") in ("dual_vector_recurrent", "multi_vector_recurrent")],
+            lambda x: -x["rung1_mean"],
+            "r1_multi_vec",
+        )
 
     return parents
 
 
-def run_genesis_v7(args, root: Path) -> None:
-    t_start = time.monotonic()
-    deadline = (t_start + args.hours * 3600.0 * 0.88) if args.hours > 0 else None
+def _reconcile_rows_from_disk(root: Path, census_path: Path) -> tuple[list[dict], list[dict], list[dict]]:
+    """Reconcile census against actual JSON result files on disk so interrupted resumes NEVER lose progress!"""
+    r0_map: dict[str, dict] = {}
+    r1_map: dict[str, dict] = {}
+    r2_map: dict[str, dict] = {}
 
-    stream_cache = root / "stream_cache"
-    build_or_load_stream_v5(stream_cache, seed=args.r0_seed, steps=args.r0_steps, batch_size=args.batch_size, arena_mix=args.arena_mix)
-    build_or_load_stream_v5(stream_cache, seed=args.r1_seed, steps=args.r1_steps, batch_size=args.batch_size, arena_mix=args.arena_mix)
-    for s2 in args.r2_seeds:
-        build_or_load_stream_v5(stream_cache, seed=s2, steps=args.r2_steps, batch_size=args.batch_size, arena_mix=args.arena_mix)
-
-    # 1. Read-Only Reference Yardsticks (v30-RTW, Evo5 Gen-27, Evo6 Middle #1) — NEVER parents!
-    yardsticks = build_reference_yardsticks_v7()
-    y_jobs = []
-    for yname, yg in yardsticks.items():
-        y_jobs.append(_make_yardstick_job_v7(root, yname, yg, 0, args.r0_seed, args.r0_steps, args.batch_size, args.arena_mix, args.eval_n))
-        y_jobs.append(_make_yardstick_job_v7(root, yname, yg, 1, args.r1_seed, args.r1_steps, args.batch_size, args.arena_mix, args.eval_n))
-        for s2 in args.r2_seeds:
-            y_jobs.append(_make_yardstick_job_v7(root, yname, yg, 2, s2, args.r2_steps, args.batch_size, args.arena_mix, args.eval_n))
-    missing_y = [j for j in y_jobs if not Path(j["path"]).exists()]
-    if missing_y:
-        print(f"[YARDSTICKS] Evaluating {len(missing_y)} read-only reference runs (v30-RTW, Evo5 Gen-27, Evo6 Middle)...", flush=True)
-        dispatch_workers_v7(root, "yardsticks", missing_y, n_gpus=args.gpus, streams_per_worker=min(6, args.r1_streams), cpu=args.cpu)
-
-    # Load existing census for 100% seamless resume!
-    census_path = root / "genesis_census.jsonl"
-    seen_r0: set[str] = set()
-    seen_r1: set[str] = set()
-    seen_r2: set[str] = set()
-    rung0_rows: list[dict] = []
-    rung1_rows: list[dict] = []
-    rung2_rows: list[dict] = []
     if census_path.exists():
         for ln in census_path.read_text(encoding="utf-8").splitlines():
             if not ln.strip():
@@ -479,45 +501,149 @@ def run_genesis_v7(args, root: Path) -> None:
             row = json.loads(ln)
             rg = int(row.get("rung", 0))
             if rg == 0:
-                rung0_rows.append(row)
-                seen_r0.add(row["id"])
+                r0_map[row["id"]] = row
             elif rg == 1:
-                rung1_rows.append(row)
-                seen_r1.add(row["id"])
-            elif rg == 2:
-                rung2_rows.append(row)
-                seen_r2.add(f"{row['id']}_{row['seed']}")
+                r1_map[row["id"]] = row
+            elif rg == 2 and not row.get("final", False):
+                r2_map[f"{row['id']}_{row['seed']}"] = row
+
+    for sub, target, keyed_seed in (("rung0", r0_map, False), ("rung1", r1_map, False), ("rung2", r2_map, True)):
+        d = root / sub
+        if not d.exists():
+            continue
+        for p in sorted(d.glob("*.json")):
+            try:
+                row = read_json(p)
+            except Exception:
+                continue
+            k = f"{row['id']}_{row['seed']}" if keyed_seed else row["id"]
+            if k not in target:
+                target[k] = row
+                append_jsonl(census_path, row)
+
+    return list(r0_map.values()), list(r1_map.values()), list(r2_map.values())
+
+
+def run_genesis_v7(args, root: Path) -> None:
+    t_start = time.monotonic()
+    deadline = (t_start + args.hours * 3600.0 * 0.84) if args.hours > 0 else None
+
+    # Save exact run config (promised seeds + explicit scoring axis counts!)
+    write_json(root / "config.json", {
+        "arena_version": ARENA_V5_VERSION,
+        "arena_mix": args.arena_mix,
+        "r0_steps": args.r0_steps,
+        "r1_steps": args.r1_steps,
+        "r2_steps": args.r2_steps,
+        "r0_seed": args.r0_seed,
+        "r1_seed": args.r1_seed,
+        "r2_seeds": list(args.r2_seeds),
+        "confirm_seeds": list(args.confirm_seeds),
+        "axis_task_counts": {k: len(v) for k, v in AXES_V5.items()},
+        "soup_waves": args.soup_waves,
+        "wave_size": args.wave_size,
+        "evo_gens": args.evo_gens,
+        "evo_pop": args.evo_pop,
+        "max_soup_state": args.max_soup_state,
+        "max_evo_state": args.max_evo_state,
+    })
+
+    stream_cache = root / "stream_cache"
+    build_or_load_stream_v5(stream_cache, seed=args.r0_seed, steps=args.r0_steps, batch_size=args.batch_size, arena_mix=args.arena_mix)
+    build_or_load_stream_v5(stream_cache, seed=args.r1_seed, steps=args.r1_steps, batch_size=args.batch_size, arena_mix=args.arena_mix)
+    for s2 in sorted(set(args.r2_seeds) | set(args.confirm_seeds)):
+        build_or_load_stream_v5(stream_cache, seed=s2, steps=args.r2_steps, batch_size=args.batch_size, arena_mix=args.arena_mix)
+
+    # 1. Read-Only Reference Yardsticks (v30-RTW, Evo5 Gen-27, Evo6 Middle) — NEVER parents!
+    yardsticks = build_reference_yardsticks_v7()
+    y_jobs = []
+    for yname, yg in yardsticks.items():
+        y_jobs.append(_make_yardstick_job_v7(root, "yardsticks", yname, yg, 0, args.r0_seed, args.r0_steps, args.batch_size, args.arena_mix, args.eval_n))
+        y_jobs.append(_make_yardstick_job_v7(root, "yardsticks", yname, yg, 1, args.r1_seed, args.r1_steps, args.batch_size, args.arena_mix, args.eval_n))
+        for s2 in args.r2_seeds:
+            y_jobs.append(_make_yardstick_job_v7(root, "yardsticks", yname, yg, 2, s2, args.r2_steps, args.batch_size, args.arena_mix, args.eval_n))
+    missing_y = [j for j in y_jobs if not Path(j["path"]).exists()]
+    if missing_y:
+        print(f"[YARDSTICKS] Evaluating {len(missing_y)} read-only reference runs (v30-RTW, Evo5 Gen-27, Evo6 Middle)...", flush=True)
+        dispatch_workers_v7(root, "yardsticks", missing_y, n_gpus=args.gpus, streams_per_worker=min(6, args.r1_streams), cpu=args.cpu)
+
+    # Reconcile census against result files on disk for lossless resume!
+    census_path = root / "genesis_census.jsonl"
+    rung0_rows, rung1_rows, rung2_rows = _reconcile_rows_from_disk(root, census_path)
+    seen_r0: set[str] = {r["id"] for r in rung0_rows}
+    seen_r1: set[str] = {r["id"] for r in rung1_rows}
+    seen_r2: set[str] = {f"{r['id']}_{r['seed']}" for r in rung2_rows}
 
     rng = random.Random(args.rng + len(rung0_rows))
 
     def promote_to_rung2(tag_r2: str, max_promote: int = 6) -> None:
+        """Deficit-fair Rung-2 promotion + missing-seed completion + uniform R2 audit slot!"""
         stable_r1 = [r for r in rung1_rows if r.get("kind") == "genesis_v7" and r.get("stable")]
         if not stable_r1:
             return
-        already_r2 = {r["id"] for r in rung2_rows}
-        picked: set[str] = set(already_r2)
+
+        # 1. First, resume any previously promoted organism that is missing one of `args.r2_seeds`!
+        r2_seeds_by_id: dict[str, set[int]] = defaultdict(set)
+        r2_rep_by_id: dict[str, dict] = {}
+        for r in rung2_rows:
+            if r.get("kind") == "genesis_v7" and not r.get("final", False):
+                r2_seeds_by_id[r["id"]].add(int(r["seed"]))
+                r2_rep_by_id[r["id"]] = r
+
+        r2_jobs: list[dict] = []
+        for cid, sset in sorted(r2_seeds_by_id.items()):
+            missing_ss = [s for s in args.r2_seeds if s not in sset]
+            if missing_ss:
+                rep = r2_rep_by_id[cid]
+                g = GenesisGraphV7.from_dict(rep["genome"])
+                for s2 in missing_ss:
+                    r2_jobs.append(_make_job_v7(
+                        root, "rung2", g, 2, s2, args.r2_steps, args.batch_size, args.arena_mix, args.eval_n,
+                        stage=str(rep.get("stage", "soup")), gen=int(rep.get("gen", -1)),
+                        origin=str(rep.get("origin", "random_soup")), promo_role=str(rep.get("promo_role", "r2_resume")),
+                    ))
+
+        # Count how many unique IDs each anatomy class has already promoted to R2 (deficit fairness!)
+        r2_cls_counts: Counter = Counter(r.get("anatomy_class", "?") for r in r2_rep_by_id.values())
+        picked: set[str] = set(r2_rep_by_id.keys())
         cands: list[tuple[dict, str]] = []
 
-        def pick(pool: list[dict], kfn, role: str) -> None:
+        def pick(pool: list[dict], kfn, role: str) -> bool:
             for r in sorted(pool, key=kfn):
                 if r["id"] not in picked and len(cands) < max_promote:
                     picked.add(r["id"])
                     cands.append((r, role))
-                    return
+                    r2_cls_counts[r.get("anatomy_class", "?")] += 1
+                    return True
+            return False
 
+        # Up to 3 pure merit picks (leaves >= 3 slots for deficit-fair anatomy diversity + uniform audit!)
         pick(stable_r1, lambda r: -r["rung1_mean"], "r2_top_r1")
         pick(stable_r1, lambda r: r["val_bpt"], "r2_top_bpt")
         pick(stable_r1, lambda r: -statistics.mean([r["task_accuracy"].get(k, 0.0) for k in ("bool_xor", "hidden_op", "expr_eval")]), "r2_top_reason")
-        pick(stable_r1, lambda r: -statistics.mean([r["task_accuracy"].get(k, 0.0) for k in ("brackets_v4", "task_switch_v4")]), "r2_top_mem")
-        pick(stable_r1, lambda r: -r["task_accuracy"].get("counterfactual", 0.0), "r2_top_adapt")
-        for acls in ANATOMY_CLASSES_V7:
-            apool = [r for r in stable_r1 if r.get("anatomy_class") == acls]
-            if apool:
-                pick(apool, lambda r: (-r["rung1_mean"], r["val_bpt"]), f"r2_anat:{acls}")
 
-        if not cands:
-            return
-        r2_jobs = []
+        # 1 uniform random audit slot straight to Rung 2 (protects slow-organizing aliens!)
+        unpicked_all = [r for r in stable_r1 if r["id"] not in picked]
+        if unpicked_all and len(cands) < max_promote:
+            aud = rng.choice(unpicked_all)
+            picked.add(aud["id"])
+            cands.append((aud, "r2_uniform_audit"))
+            r2_cls_counts[aud.get("anatomy_class", "?")] += 1
+
+        # Remaining slots go strictly to whichever anatomy class has the LOWEST R2 count so far!
+        while len(cands) < max_promote:
+            ordered_classes = sorted(ANATOMY_CLASSES_V7, key=lambda c: (r2_cls_counts[c], rng.random()))
+            added_any = False
+            for acls in ordered_classes:
+                apool = [r for r in stable_r1 if r.get("anatomy_class") == acls and r["id"] not in picked]
+                if apool and pick(apool, lambda r: (-r["rung1_mean"], r["val_bpt"]), f"r2_deficit:{acls}"):
+                    added_any = True
+                    break
+            if not added_any:
+                # Fall back to best remaining overall if no distinct classes remain
+                if not pick(stable_r1, lambda r: -r["rung1_mean"], "r2_merit_fill"):
+                    break
+
         for r, role in cands:
             g = GenesisGraphV7.from_dict(r["genome"])
             for si, s2 in enumerate(args.r2_seeds):
@@ -527,8 +653,11 @@ def run_genesis_v7(args, root: Path) -> None:
                     stage=str(r.get("stage", "soup")), gen=int(r.get("gen", -1)), origin=str(r.get("origin", "random_soup")),
                     promo_role=role, save_ckpt=ckp,
                 ))
+
         missing_r2 = [j for j in r2_jobs if not Path(j["path"]).exists()]
-        print(f"[{tag_r2}] Promoting {len(cands)} alien circuits ({len(missing_r2)} runs) to full 17-task Rung 2 ({args.r2_steps} steps)...", flush=True)
+        if not missing_r2:
+            return
+        print(f"[{tag_r2}] Promoting {len(cands)} alien circuits ({len(missing_r2)} runs, deficit-fair) to Rung 2 ({args.r2_steps} steps)...", flush=True)
         dispatch_workers_v7(root, tag_r2, missing_r2, n_gpus=args.gpus, streams_per_worker=args.r1_streams, cpu=args.cpu)
         for j in r2_jobs:
             k2 = f"{j['canonical_key']}_{j['seed']}"
@@ -557,6 +686,8 @@ def run_genesis_v7(args, root: Path) -> None:
         for j in r0_jobs:
             if Path(j["path"]).exists():
                 row = read_json(Path(j["path"]))
+                if row["id"] not in seen_r0:
+                    seen_r0.add(row["id"])
                 append_jsonl(census_path, row)
                 rung0_rows.append(row)
                 wave_r0.append(row)
@@ -569,7 +700,6 @@ def run_genesis_v7(args, root: Path) -> None:
             if r["id"] not in seen_r1:
                 chosen_ids.add(r["id"])
                 chosen.append((r, "rung0_bpt"))
-        # Also protect steepest slope
         for r in sorted([x for x in stable_w if x["id"] not in chosen_ids], key=lambda x: -x.get("slope", 0.0))[:2]:
             if r["id"] not in seen_r1:
                 chosen_ids.add(r["id"])
@@ -601,11 +731,11 @@ def run_genesis_v7(args, root: Path) -> None:
                     append_jsonl(census_path, row)
                     rung1_rows.append(row)
 
-    # 2. STAGE A: Pure Alien Primordial Graph Soup (ZERO templates, ZERO breeding!)
+    # 2. STAGE A: Pure Alien Primordial Graph Soup
     soup_done_waves = sum(1 for r in rung0_rows if r.get("stage") == "soup") // max(1, args.wave_size)
     for w_idx in range(soup_done_waves, args.soup_waves):
         if deadline is not None and w_idx >= 1 and time.monotonic() >= deadline:
-            print(f"[DEADLINE] Reached 88% of {args.hours:.2f}h during Stage A soup wave {w_idx}.", flush=True)
+            print(f"[DEADLINE] Reached 84% of {args.hours:.2f}h during Stage A soup wave {w_idx}.", flush=True)
             break
         specs: list[tuple[GenesisGraphV7, str, str, int]] = []
         for _ in range(args.wave_size * 6):
@@ -625,19 +755,17 @@ def run_genesis_v7(args, root: Path) -> None:
         except Exception as exc:
             print(f"[WARN] watch_evo_v7 render error: {exc}", flush=True)
 
-    # Ensure at least one Rung-2 sweep after Stage A before Stage B starts
     promote_to_rung2("stage_a_final_r2", max_promote=args.r2_batch)
 
     # 3. STAGE B: NEAT-Style Open Structural Graph Evolution (strictly bred from Stage A's alien survivors!)
     evo_gens_seen = max([int(r.get("gen", -1)) for r in rung0_rows if r.get("stage") == "evo"], default=-1) + 1
     for gen in range(evo_gens_seen, args.evo_gens):
         if deadline is not None and time.monotonic() >= deadline:
-            print(f"[DEADLINE] Reached 88% of {args.hours:.2f}h at Stage B Gen {gen}; running final Rung-2 sweep!", flush=True)
+            print(f"[DEADLINE] Reached 84% of {args.hours:.2f}h at Stage B Gen {gen}; running final Rung-2 + Untouched TEST!", flush=True)
             break
 
-        parents = select_species_parents_v7(rung1_rows, rung2_rows, rng)
+        parents = select_species_parents_v7(rung1_rows, rung2_rows, args.r2_seeds, rng)
         if not parents:
-            print("[STAGE B] No stable Stage A survivors yet; sampling extra random wave!", flush=True)
             parents = [("fallback_soup", sample_random_genesis_v7(rng, max_state=args.max_soup_state))]
 
         n_pop = args.evo_pop
@@ -646,7 +774,6 @@ def run_genesis_v7(args, root: Path) -> None:
         n_mut = max(1, n_pop - n_imm - n_cross)
 
         specs = []
-        # 65% NEAT structural mutations
         for _ in range(n_mut * 5):
             if len(specs) >= n_mut:
                 break
@@ -657,7 +784,6 @@ def run_genesis_v7(args, root: Path) -> None:
                 seen_r0.add(child.canonical_key)
                 specs.append((child, "evo", f"mut{k_m}:{niche_p}", gen))
 
-        # 20% Subgraph crossover between distinct species!
         c_added = 0
         for _ in range(n_cross * 5):
             if c_added >= n_cross or len(parents) < 2:
@@ -669,7 +795,6 @@ def run_genesis_v7(args, root: Path) -> None:
                 specs.append((child, "evo", f"cross:{na}x{nb}", gen))
                 c_added += 1
 
-        # 15% Fresh random alien immigrants!
         i_added = 0
         for _ in range(n_imm * 5):
             if i_added >= n_imm:
@@ -680,7 +805,7 @@ def run_genesis_v7(args, root: Path) -> None:
                 specs.append((imm, "evo", "immigrant", gen))
                 i_added += 1
 
-        print(f"[STAGE B — GEN {gen}/{args.evo_gens}] Screening {len(specs)} evolved alien circuits (from {len(parents)} niche parents)...", flush=True)
+        print(f"[STAGE B — GEN {gen}/{args.evo_gens}] Screening {len(specs)} evolved alien circuits (from {len(parents)} comparable-cohort parents)...", flush=True)
         screen_wave_and_promote_r1(f"evo_g{gen}", specs, keep_frac=0.25, include_audit=False)
         if (gen + 1) % max(1, args.r2_every_gens) == 0:
             promote_to_rung2(f"evo_g{gen}_r2", max_promote=args.r2_batch)
@@ -691,6 +816,45 @@ def run_genesis_v7(args, root: Path) -> None:
             print(f"[WARN] watch_evo_v7 render error: {exc}", flush=True)
 
     promote_to_rung2("final_r2", max_promote=max(8, args.r2_batch))
+
+    # 4. UNTOUCHED FINAL CONFIRMATION TEST (`final=True` on fresh `--confirm-seeds`!)
+    if args.confirm_seeds and args.confirm_top > 0:
+        confirmed_r2 = _confirmed_r2_records(rung2_rows, args.r2_seeds)
+        # Select top overall + best per anatomy class up to confirm_top
+        shortlist: list[dict] = []
+        picked_ft: set[str] = set()
+        for rec in confirmed_r2[: max(2, args.confirm_top // 2)]:
+            shortlist.append(rec)
+            picked_ft.add(rec["id"])
+        for acls in ANATOMY_CLASSES_V7:
+            for rec in confirmed_r2:
+                if rec["anatomy_class"] == acls and rec["id"] not in picked_ft and len(shortlist) < args.confirm_top:
+                    shortlist.append(rec)
+                    picked_ft.add(rec["id"])
+                    break
+        for rec in confirmed_r2:
+            if rec["id"] not in picked_ft and len(shortlist) < args.confirm_top:
+                shortlist.append(rec)
+                picked_ft.add(rec["id"])
+
+        ft_jobs = []
+        for rec in shortlist:
+            g = GenesisGraphV7.from_dict(rec["genome"])
+            for s_c in args.confirm_seeds:
+                ft_jobs.append(_make_job_v7(
+                    root, "final_test", g, 2, s_c, args.r2_steps, args.batch_size, args.arena_mix, args.eval_n,
+                    stage="final_test", gen=rec["gen"], origin=rec["origin"], promo_role="final_confirm", final=True,
+                ))
+        for yname, yg in yardsticks.items():
+            for s_c in args.confirm_seeds:
+                ft_jobs.append(_make_yardstick_job_v7(
+                    root, "final_test", yname, yg, 2, s_c, args.r2_steps, args.batch_size, args.arena_mix, args.eval_n, final=True,
+                ))
+        missing_ft = [j for j in ft_jobs if not Path(j["path"]).exists()]
+        if missing_ft:
+            print(f"[FINAL TEST] Evaluating {len(shortlist)} frozen finalists + {len(yardsticks)} yardsticks ({len(missing_ft)} runs) on UNTOUCHED TEST split (`final=True`, seeds={args.confirm_seeds})...", flush=True)
+            dispatch_workers_v7(root, "final_test", missing_ft, n_gpus=args.gpus, streams_per_worker=args.r1_streams, cpu=args.cpu)
+
     try:
         from watch_evo_v7 import write_live_genesis_v7
         print(write_live_genesis_v7(root), flush=True)
@@ -707,7 +871,7 @@ def main() -> None:
     ap.add_argument("--r0-streams", type=int, default=12)
     ap.add_argument("--r1-streams", type=int, default=8)
     ap.add_argument("--wave-size", type=int, default=48, help="Stage A random alien graphs per soup wave")
-    ap.add_argument("--soup-waves", type=int, default=20, help="Stage A pure zero-prior soup waves (20x48=960 aliens)")
+    ap.add_argument("--soup-waves", type=int, default=20, help="Stage A pure zero-prior soup waves")
     ap.add_argument("--evo-pop", type=int, default=48, help="Stage B offspring per evolution generation")
     ap.add_argument("--evo-gens", type=int, default=60, help="Stage B NEAT structural evolution generations")
     ap.add_argument("--hours", type=float, default=14.0, help="Wall-clock budget in hours (0=run all)")
@@ -718,6 +882,8 @@ def main() -> None:
     ap.add_argument("--r2-every-waves", type=int, default=4)
     ap.add_argument("--r2-every-gens", type=int, default=3)
     ap.add_argument("--r2-batch", type=int, default=6)
+    ap.add_argument("--confirm-top", type=int, default=6, help="Frozen finalists to confirm on untouched final=True TEST split")
+    ap.add_argument("--confirm-seeds", type=int, nargs="*", default=[2301, 2302], help="Fresh shared seeds for untouched TEST confirmation")
     ap.add_argument("--max-soup-state", type=int, default=2048)
     ap.add_argument("--max-evo-state", type=int, default=4096)
     ap.add_argument("--batch-size", type=int, default=128)
@@ -731,7 +897,7 @@ def main() -> None:
 
     root = args.out.resolve()
     root.mkdir(parents=True, exist_ok=True)
-    write_status_v7(root, "RUNNING", phase="init", note="starting Evo7 Neural Genesis")
+    write_status_v7(root, "RUNNING", phase="init", note="starting Evo7 Neural Genesis v2")
     try:
         run_genesis_v7(args, root)
         write_status_v7(root, "COMPLETED", phase="all_done", note="ALL DONE")
