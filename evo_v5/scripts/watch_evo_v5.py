@@ -5,6 +5,7 @@ import argparse
 from collections import Counter
 from datetime import datetime, timezone
 import json
+import os
 import statistics
 import time
 from pathlib import Path
@@ -25,6 +26,115 @@ def _pareto_frontier(rows: list[dict]) -> list[dict]:
         if r["raw_overall"] > best_raw + 1e-6:
             out.append(r)
             best_raw = r["raw_overall"]
+    return out
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        # Never call os.kill(pid, 0) on Windows (0 == CTRL_C_EVENT kills the console group!).
+        try:
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not h:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return code.value == STILL_ACTIVE
+                return False
+            finally:
+                ctypes.windll.kernel32.CloseHandle(h)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _format_health_banner(run_dir: Path) -> list[str]:
+    """Render an unmistakable visual health & error banner at the very top of the monitor."""
+    status_p = run_dir / "status.json"
+    err_p = run_dir / "error.log"
+
+    err_lines: list[str] = []
+    if err_p.exists():
+        try:
+            err_lines = [ln for ln in err_p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        except Exception:
+            err_lines = []
+    n_err = len(err_lines)
+
+    st = None
+    if status_p.exists():
+        try:
+            st = _rjson(status_p)
+        except Exception:
+            st = None
+
+    if st is None:
+        return [
+            "================================================================================",
+            f"⚪ STATUS: NO HEARTBEAT YET | error.log entries: {n_err}",
+            "================================================================================",
+            "",
+        ]
+
+    state = str(st.get("state", "UNKNOWN")).upper()
+    pid = int(st.get("pid", 0))
+    phase = str(st.get("phase", "?"))
+    done = int(st.get("done", 0))
+    total = int(st.get("total", 0))
+    alive_w = int(st.get("alive_workers", 0))
+    tot_w = int(st.get("total_workers", 0))
+    restarts = int(st.get("restarts", 0))
+    hb_epoch = float(st.get("heartbeat_epoch", 0.0))
+    age_s = max(0, int(time.time() - hb_epoch)) if hb_epoch > 0 else -1
+    age_str = f"{age_s}s ago" if age_s < 120 else (f"{age_s // 60}m{age_s % 60:02d}s ago" if age_s >= 0 else "unknown")
+
+    alive = _pid_alive(pid)
+    stale = (age_s > 900)  # >15 min without heartbeat update while supposed to be RUNNING
+
+    if state == "COMPLETED":
+        badge = "✅ STATUS: COMPLETED"
+    elif state == "CRASHED" or (state == "RUNNING" and not alive):
+        badge = "🔴 STATUS: STOPPED / CRASHED — CHECK error.log!"
+    elif state == "RUNNING" and stale:
+        badge = f"🔴 STATUS: STALLED (NO HEARTBEAT FOR {age_str}) — CHECK error.log!"
+    elif n_err > 0 or restarts > 0:
+        badge = f"🟡 STATUS: RUNNING (RECOVERED {n_err} ERRORS / {restarts} RESTARTS)"
+    else:
+        badge = "🟢 STATUS: RUNNING (HEALTHY)"
+
+    bar = ""
+    if total > 0:
+        frac = max(0.0, min(1.0, done / float(total)))
+        filled = int(round(frac * 20))
+        bar = f" | Wave: [{'#' * filled}{'-' * (20 - filled)}] {done}/{total}"
+
+    out = [
+        "================================================================================",
+        f"{badge}",
+        f"   PID={pid} ({'ALIVE' if alive else 'DEAD'}) | Phase: {phase}{bar}",
+        f"   Workers: {alive_w}/{tot_w} active | Heartbeat: {age_str} | error.log: {n_err} entries | Restarts: {restarts}",
+        "================================================================================",
+    ]
+    if n_err > 0:
+        show_n = 8 if ("🔴" in badge) else 3
+        out.append(f"   Recent error.log (last {min(show_n, n_err)} of {n_err}):")
+        for ln in err_lines[-show_n:]:
+            out.append(f"     ! {ln[:160]}")
+        out.append("================================================================================")
+    out.append("")
     return out
 
 
@@ -64,7 +174,8 @@ def load_live_summary_v5(run_dir: Path, top_k: int = 12) -> tuple[str, dict]:
             "baseline_raw_by_seed": {str(r["seed"]): float(r.get("raw_overall", 0.0)) for r in ref_rows},
         }
     if mref is None:
-        return f"# HilbertDelta Evolution v5 — Waiting for first completed trial in `{run_dir}`...\n", {"n_complete": 0, "n_provisional": 0}
+        banner = "\n".join(_format_health_banner(run_dir))
+        return f"{banner}# HilbertDelta Evolution v5 — Waiting for first completed trial in `{run_dir}`...\n", {"n_complete": 0, "n_provisional": 0}
 
     base_by_seed = mref.get("baseline_raw_by_seed", {})
     complete_pool: dict[str, dict] = {}
@@ -155,7 +266,7 @@ def load_live_summary_v5(run_dir: Path, top_k: int = 12) -> tuple[str, dict]:
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
     tot_runs = sum(len(v) for v in by_id.values())
     n_gens_cfg = cfg.get("generations", "?")
-    lines = [
+    lines = _format_health_banner(run_dir) + [
         f"# HilbertDelta Evolution v5 — Open Math & Architecture Discovery Report (`{arena_mix}`)",
         f"- **Run dir:** `{run_dir}` | **Updated (UTC):** `{now_utc}`",
         f"- **Progress:** `{len(gens)}/{n_gens_cfg}` gens complete | `{len(complete_pool)}` complete canonical archs (`{len(stable_complete)}` stable, `{len(provisional_pool)}` provisional) | `{tot_runs}` seed runs | `{sum(aliases.values())}` alias collisions skipped",

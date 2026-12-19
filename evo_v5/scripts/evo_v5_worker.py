@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import math
 import os
 import time
+import traceback
 from pathlib import Path
 
 import numpy as np
@@ -37,6 +39,18 @@ from evo_v5_reasoning_domains import (
 )
 
 MIN_SOLO_TPS_SAFETY = 8_000.0
+
+
+def append_error_log(run_root: Path, message: str) -> None:
+    """Append a UTC-timestamped diagnostic entry to <run_root>/error.log."""
+    try:
+        run_root.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+        gpu = os.environ.get("CUDA_VISIBLE_DEVICES", "cpu")
+        with (run_root / "error.log").open("a", encoding="utf-8") as f:
+            f.write(f"[{ts}] [gpu={gpu}] {message.rstrip()}\n")
+    except Exception:
+        pass
 
 
 @torch.no_grad()
@@ -412,10 +426,16 @@ def run_candidate_seq_v5(
         }
     except torch.cuda.OutOfMemoryError:
         torch.cuda.empty_cache()
+        append_error_log(Path(job["path"]).parent.parent, f"OOM solo mutant {g.canonical_key} seed={seed}")
         return _abort_row(g, job, stream_hash, dev_name, gpu_slot, 0, "cuda_oom")
     except Exception as exc:
         if is_cuda:
             torch.cuda.empty_cache()
+        tb_last = traceback.format_exc().strip().splitlines()[-3:]
+        append_error_log(
+            Path(job["path"]).parent.parent,
+            f"FAULTY_MUTANT solo {g.canonical_key} seed={seed}: {type(exc).__name__}: {exc} | {' // '.join(tb_last)}",
+        )
         return _abort_row(g, job, stream_hash, dev_name, gpu_slot, 0, f"runtime_err:{type(exc).__name__}")
 
 
@@ -614,6 +634,7 @@ def run_wave_multistream_v5(
     gpu_slot = os.environ.get("CUDA_VISIBLE_DEVICES", "cuda")
 
     slots: list[MultiStreamSlotV5] = []
+    run_root = Path(wave_jobs[0]["path"]).parent.parent
     try:
         torch.cuda.reset_peak_memory_stats(device)
         for job in wave_jobs:
@@ -644,9 +665,21 @@ def run_wave_multistream_v5(
                 f"START {g_tmp.canonical_key} seed={seed} steps={steps} mix={arena_mix} final={final} (wave={len(wave_jobs)})",
                 flush=True,
             )
-            built = build_multistream_slot_v5(
-                job, batches_t, eval_suite, shash, lr_sched, device, solo_timing_steps=solo_timing_steps
-            )
+            try:
+                built = build_multistream_slot_v5(
+                    job, batches_t, eval_suite, shash, lr_sched, device, solo_timing_steps=solo_timing_steps
+                )
+            except torch.cuda.OutOfMemoryError:
+                raise
+            except Exception as exc:
+                tb_last = traceback.format_exc().strip().splitlines()[-3:]
+                append_error_log(
+                    run_root,
+                    f"FAULTY_MUTANT build {g_tmp.canonical_key} seed={seed}: {type(exc).__name__}: {exc} | {' // '.join(tb_last)}",
+                )
+                built = _abort_row(g_tmp, job, shash, dev_name, gpu_slot, 0, f"mutant_err:{type(exc).__name__}")
+                torch.cuda.empty_cache()
+
             if isinstance(built, dict):
                 save_atomic(out_path, built)
                 print(f"ABORT {g_tmp.canonical_key} | reason={built['abort_reason']} | solo={built['tokens_per_second']:.0f} tok/s", flush=True)
@@ -711,51 +744,64 @@ def run_wave_multistream_v5(
                     peak_bytes=peak_bytes, seconds=wave_elapsed / max(1, n_slots),
                 )
             else:
-                metrics, telemetry, depth_acc, ttc_probe = evaluate_arena_v5_with_depths_and_ttc(
-                    slot.net, slot.genome, slot.eval_suite, device=device, batch_size=min(256, max(64, B))
-                )
-                assert telemetry["max_abs_psi"] <= 3.005, f"State bound violated: max|Psi|={telemetry['max_abs_psi']} on {slot.genome.canonical_key}"
-                axes = score_axes_v5(metrics, arena_mix=slot.arena_mix)
-                late_imp = float(max(0.0, slot.loss_75 - final_loss)) if math.isfinite(slot.loss_75) else 0.0
-                row = {
-                    "id": slot.genome.canonical_key,
-                    "genome": slot.genome.to_dict(),
-                    "canonical_spec": slot.genome.canonical_spec(),
-                    "equations": list(slot.genome.equations_str()),
-                    "arena_version": ARENA_V5_VERSION,
-                    "arena_mix": slot.arena_mix,
-                    "seed": slot.seed,
-                    "steps": slot.steps,
-                    "batch_size": B,
-                    "device": dev_name,
-                    "gpu_slot": gpu_slot,
-                    "parameters": slot.param_count,
-                    "main_state_dim": slot.genome.total_state_floats,
-                    "total_state_floats": slot.genome.total_state_floats,
-                    "stream_hash": slot.stream_hash,
-                    "seconds": wave_elapsed / max(1, n_slots),
-                    "wave_seconds": wave_elapsed,
-                    "wave_streams": n_slots,
-                    "wave_agg_tps": wave_agg_tps,
-                    "tokens_per_second": slot.solo_tps,
-                    "peak_train_bytes": peak_bytes,
-                    "prefix_leak": slot.prefix_leak,
-                    "gradient_error": slot.grad_err,
-                    "telemetry": telemetry,
-                    "max_abs_psi": telemetry["max_abs_psi"],
-                    "init_loss": slot.init_loss,
-                    "loss_75": slot.loss_75,
-                    "final_loss": final_loss,
-                    "late_improvement": late_imp,
-                    "stable": True,
-                    "abort_reason": None,
-                    "metrics": metrics,
-                    "depth_accuracy": depth_acc,
-                    "ttc_probe": ttc_probe,
-                    "axes": axes,
-                    "raw_overall": axes["overall"],
-                    "final": slot.final,
-                }
+                try:
+                    metrics, telemetry, depth_acc, ttc_probe = evaluate_arena_v5_with_depths_and_ttc(
+                        slot.net, slot.genome, slot.eval_suite, device=device, batch_size=min(256, max(64, B))
+                    )
+                    assert telemetry["max_abs_psi"] <= 3.005, f"State bound violated: max|Psi|={telemetry['max_abs_psi']} on {slot.genome.canonical_key}"
+                    axes = score_axes_v5(metrics, arena_mix=slot.arena_mix)
+                    late_imp = float(max(0.0, slot.loss_75 - final_loss)) if math.isfinite(slot.loss_75) else 0.0
+                    row = {
+                        "id": slot.genome.canonical_key,
+                        "genome": slot.genome.to_dict(),
+                        "canonical_spec": slot.genome.canonical_spec(),
+                        "equations": list(slot.genome.equations_str()),
+                        "arena_version": ARENA_V5_VERSION,
+                        "arena_mix": slot.arena_mix,
+                        "seed": slot.seed,
+                        "steps": slot.steps,
+                        "batch_size": B,
+                        "device": dev_name,
+                        "gpu_slot": gpu_slot,
+                        "parameters": slot.param_count,
+                        "main_state_dim": slot.genome.total_state_floats,
+                        "total_state_floats": slot.genome.total_state_floats,
+                        "stream_hash": slot.stream_hash,
+                        "seconds": wave_elapsed / max(1, n_slots),
+                        "wave_seconds": wave_elapsed,
+                        "wave_streams": n_slots,
+                        "wave_agg_tps": wave_agg_tps,
+                        "tokens_per_second": slot.solo_tps,
+                        "peak_train_bytes": peak_bytes,
+                        "prefix_leak": slot.prefix_leak,
+                        "gradient_error": slot.grad_err,
+                        "telemetry": telemetry,
+                        "max_abs_psi": telemetry["max_abs_psi"],
+                        "init_loss": slot.init_loss,
+                        "loss_75": slot.loss_75,
+                        "final_loss": final_loss,
+                        "late_improvement": late_imp,
+                        "stable": True,
+                        "abort_reason": None,
+                        "metrics": metrics,
+                        "depth_accuracy": depth_acc,
+                        "ttc_probe": ttc_probe,
+                        "axes": axes,
+                        "raw_overall": axes["overall"],
+                        "final": slot.final,
+                    }
+                except Exception as exc:
+                    tb_last = traceback.format_exc().strip().splitlines()[-3:]
+                    append_error_log(
+                        run_root,
+                        f"FAULTY_MUTANT eval {slot.genome.canonical_key} seed={slot.seed}: {type(exc).__name__}: {exc} | {' // '.join(tb_last)}",
+                    )
+                    row = _abort_row(
+                        slot.genome, slot.job, slot.stream_hash, dev_name, gpu_slot, slot.param_count,
+                        f"eval_err:{type(exc).__name__}", init_loss=slot.init_loss,
+                        prefix_leak=slot.prefix_leak, grad_err=slot.grad_err,
+                        peak_bytes=peak_bytes, seconds=wave_elapsed / max(1, n_slots),
+                    )
             save_atomic(out_path, row)
             ax = row["axes"]
             print(
@@ -771,14 +817,41 @@ def run_wave_multistream_v5(
         if len(wave_jobs) == 1:
             j = wave_jobs[0]
             g = GenomeV5.from_dict(j["genome"])
+            append_error_log(run_root, f"OOM solo wave {g.canonical_key} seed={j['seed']}")
             row = _abort_row(g, j, "", dev_name, gpu_slot, 0, "cuda_oom")
             save_atomic(Path(j["path"]), row)
             print(f"ABORT {g.canonical_key} | reason=cuda_oom (solo)", flush=True)
             return
         mid = len(wave_jobs) // 2
+        append_error_log(run_root, f"OOM_SPLIT wave of {len(wave_jobs)} -> {mid} + {len(wave_jobs) - mid}")
         print(f"[OOM-SPLIT] Splitting wave of {len(wave_jobs)} into {mid} + {len(wave_jobs) - mid}", flush=True)
         run_wave_multistream_v5(wave_jobs[:mid], batches_cache, eval_cache, device, check_every, solo_timing_steps)
         run_wave_multistream_v5(wave_jobs[mid:], batches_cache, eval_cache, device, check_every, solo_timing_steps)
+        return
+    except Exception as exc:
+        tb_last = traceback.format_exc().strip().splitlines()[-3:]
+        append_error_log(run_root, f"WAVE_ERROR ({len(wave_jobs)} jobs): {type(exc).__name__}: {exc} | {' // '.join(tb_last)}")
+        if "slots" in locals():
+            del slots
+        torch.cuda.empty_cache()
+        # Fall back to isolated 1-by-1 sequential execution so only the faulty mutant is aborted!
+        for j in wave_jobs:
+            out_p = Path(j["path"])
+            if out_p.exists():
+                continue
+            bkey = (int(j["seed"]), int(j["steps"]), int(j.get("batch_size", 128)), str(j.get("arena_mix", "v5_reasoning")))
+            if bkey not in batches_cache:
+                mmap_arr, shash, _ = build_or_load_stream_v5(
+                    Path(j.get("stream_cache_dir", out_p.parent.parent / "stream_cache")),
+                    seed=bkey[0], steps=bkey[1], batch_size=bkey[2], arena_mix=bkey[3],
+                )
+                batches_cache[bkey] = (torch.as_tensor(np.array(mmap_arr, copy=True), device=device, dtype=torch.long), shash)
+            bt, shash = batches_cache[bkey]
+            ekey = (bool(j["final"]), j.get("eval_n"), bkey[3])
+            if ekey not in eval_cache:
+                eval_cache[ekey] = build_eval_suite_v5(final=ekey[0], n_per_task=ekey[1], arena_mix=ekey[2])
+            row = run_candidate_seq_v5(j, bt, eval_cache[ekey], shash, device=device)
+            save_atomic(out_p, row)
         return
     finally:
         if "slots" in locals():

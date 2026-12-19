@@ -271,6 +271,53 @@ class EvolutionV5Tests(unittest.TestCase):
             evo.main()
             self.assertEqual(calls, [])
 
+    def test_error_log_worker_restart_quarantine_and_health_banner(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            g = eg.FOUNDERS_V5[0]
+            out_p = root / "selection" / f"{g.canonical_key}_2201.json"
+            job = {
+                "genome": g.to_dict(), "canonical_key": g.canonical_key,
+                "seed": 2201, "steps": 16, "batch_size": 32, "arena_mix": "v5_reasoning",
+                "final": False, "path": str(out_p),
+            }
+
+            class FailingProc:
+                def __init__(self, *args, **kwargs):
+                    pass
+                def poll(self):
+                    return 1
+                def terminate(self):
+                    pass
+                def wait(self):
+                    return 1
+
+            with patch.object(evo.subprocess, "Popen", FailingProc):
+                evo.dispatch_workers_v5(root, "gen7", [job], n_gpus=1, cpu=True, max_retries=1)
+
+            # Should NOT crash; faulty job should be quarantined & logged to error.log!
+            self.assertTrue(out_p.exists())
+            row = json.loads(out_p.read_text(encoding="utf-8"))
+            self.assertFalse(row["stable"])
+            self.assertEqual(row["abort_reason"], "worker_crash_quarantined")
+            err_txt = (root / "error.log").read_text(encoding="utf-8")
+            self.assertIn("WORKER_CRASH", err_txt)
+            self.assertIn("QUARANTINE_FAULTY_MUTANT", err_txt)
+
+            # Check health banner reflects live running/recovered/crashed/completed states
+            evo.write_status_v5(root, "RUNNING", phase="gen7", done=1, total=4, alive_workers=4, total_workers=4, restarts=1)
+            b_warn = "\n".join(watch._format_health_banner(root))
+            self.assertIn("YELLOW" if False else "🟡", b_warn)
+            self.assertIn("Recent error.log", b_warn)
+
+            evo.write_status_v5(root, "CRASHED", phase="gen7")
+            b_red = "\n".join(watch._format_health_banner(root))
+            self.assertIn("🔴", b_red)
+
+            evo.write_status_v5(root, "COMPLETED", phase="all_done")
+            b_ok = "\n".join(watch._format_health_banner(root))
+            self.assertIn("✅", b_ok)
+
 
 if __name__ == "__main__":
     unittest.main()

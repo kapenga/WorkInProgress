@@ -13,6 +13,7 @@ Unlocks:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -22,6 +23,7 @@ import statistics
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 from evo_v5_genome import (
@@ -100,6 +102,88 @@ def visible_devices() -> list[str]:
     ).split()
 
 
+def append_error_log_v5(root: Path, message: str) -> None:
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+        with (root / "error.log").open("a", encoding="utf-8") as f:
+            f.write(f"[{ts}] [orchestrator] {message.rstrip()}\n")
+    except Exception:
+        pass
+
+
+def write_status_v5(
+    root: Path,
+    state: str,
+    phase: str,
+    done: int = 0,
+    total: int = 0,
+    alive_workers: int = 0,
+    total_workers: int = 0,
+    restarts: int = 0,
+    note: str = "",
+) -> None:
+    now_ts = time.time()
+    payload = {
+        "state": state,
+        "pid": os.getpid(),
+        "phase": phase,
+        "done": int(done),
+        "total": int(total),
+        "alive_workers": int(alive_workers),
+        "total_workers": int(total_workers),
+        "restarts": int(restarts),
+        "note": note,
+        "heartbeat_epoch": now_ts,
+        "heartbeat_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ"),
+    }
+    try:
+        write_json(root / "status.json", payload)
+    except Exception:
+        pass
+
+
+def _write_crash_abort_row(job: dict, reason: str) -> None:
+    g = GenomeV5.from_dict(job["genome"])
+    row = {
+        "id": g.canonical_key,
+        "genome": g.to_dict(),
+        "canonical_spec": g.canonical_spec(),
+        "equations": list(g.equations_str()),
+        "arena_version": ARENA_V5_VERSION,
+        "arena_mix": str(job.get("arena_mix", "v5_reasoning")),
+        "seed": int(job["seed"]),
+        "steps": int(job["steps"]),
+        "batch_size": int(job.get("batch_size", 128)),
+        "device": "worker_crash",
+        "gpu_slot": "crash",
+        "parameters": 0,
+        "main_state_dim": g.total_state_floats,
+        "total_state_floats": g.total_state_floats,
+        "stream_hash": "",
+        "seconds": 0.0,
+        "tokens_per_second": 0.0,
+        "peak_train_bytes": 0,
+        "prefix_leak": 0.0,
+        "gradient_error": 0.0,
+        "telemetry": {"max_abs_psi": 999.0, "pre_clamp_exceedances": 999.0, "saturation_frac": 1.0, "bank_update_rms": []},
+        "max_abs_psi": 999.0,
+        "init_loss": 999.0,
+        "loss_75": 999.0,
+        "final_loss": 999.0,
+        "late_improvement": 0.0,
+        "stable": False,
+        "abort_reason": reason,
+        "metrics": {},
+        "depth_accuracy": {},
+        "ttc_probe": {},
+        "axes": {"bool_mean": 0.0, "reasoning": 0.0, "memory": 0.0, "adaptability": 0.0, "overall": 0.0, "legacy_overall": 0.0, "evo4_overall": 0.0, "evo5_new_mean": 0.0},
+        "raw_overall": 0.0,
+        "final": bool(job["final"]),
+    }
+    write_json(Path(job["path"]), row)
+
+
 def dispatch_workers_v5(
     root: Path,
     tag: str,
@@ -108,7 +192,11 @@ def dispatch_workers_v5(
     workers_per_gpu: int = 1,
     streams_per_worker: int = 8,
     cpu: bool = False,
+    max_retries: int = 2,
 ) -> None:
+    """Fault-tolerant worker launcher with live status.json heartbeat, error.log recording,
+    and automatic worker restart (dropping to streams=1 on final retry) so one bad mutant
+    never stalls or kills an overnight run!"""
     if not jobs:
         return
     if cpu:
@@ -120,39 +208,90 @@ def dispatch_workers_v5(
         gpu_slots = slots[:n_gpus]
 
     worker_slots = [s for _ in range(max(1, workers_per_gpu)) for s in gpu_slots]
-    n_workers = min(len(worker_slots), len(jobs))
-    eff_streams = 1 if cpu else max(1, int(streams_per_worker))
+    total_jobs = len(jobs)
+    restarts = 0
+    pending = [j for j in jobs if not Path(j["path"]).exists()]
 
-    procs = []
-    try:
-        for i in range(n_workers):
-            jfile = root / f"{tag}_worker{i}.json"
-            write_json(jfile, jobs[i::n_workers])
-            env = dict(os.environ)
-            if not cpu:
-                env["CUDA_VISIBLE_DEVICES"] = worker_slots[i]
-            cmd = [sys.executable, "-u", str(WORKER), str(jfile)]
-            if cpu:
-                cmd.append("--cpu")
-            else:
-                cmd.extend(["--streams", str(eff_streams)])
-            with jfile.with_suffix(".log").open("a", encoding="utf-8") as log:
-                p = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
-            procs.append((p, jfile))
+    for attempt in range(max_retries + 1):
+        if not pending:
+            break
+        n_workers = min(len(worker_slots), len(pending))
+        # On final retry, drop to 1 stream/worker for maximum fault isolation!
+        eff_streams = 1 if (cpu or attempt >= max_retries) else max(1, int(streams_per_worker))
+        suffix = "" if attempt == 0 else f"_retry{attempt}"
 
-        while any(p.poll() is None for p, _ in procs):
-            if any(p.poll() not in (0, None) for p, _ in procs):
-                break
-            time.sleep(1.0)
+        procs = []
+        try:
+            for i in range(n_workers):
+                slice_jobs = pending[i::n_workers]
+                jfile = root / f"{tag}{suffix}_worker{i}.json"
+                write_json(jfile, slice_jobs)
+                env = dict(os.environ)
+                if not cpu:
+                    env["CUDA_VISIBLE_DEVICES"] = worker_slots[i]
+                cmd = [sys.executable, "-u", str(WORKER), str(jfile)]
+                if cpu:
+                    cmd.append("--cpu")
+                else:
+                    cmd.extend(["--streams", str(eff_streams)])
+                with jfile.with_suffix(".log").open("a", encoding="utf-8") as log:
+                    p = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
+                procs.append((p, jfile, worker_slots[i], slice_jobs))
 
-        for p, jfile in procs:
-            if p.poll() not in (0, None):
-                raise RuntimeError(f"Worker failed (exit={p.poll()}), see {jfile.with_suffix('.log')}")
-    finally:
-        for p, _ in procs:
-            if p.poll() is None:
-                p.terminate()
-            p.wait()
+            last_hb = 0.0
+            while any(p.poll() is None for p, _, _, _ in procs):
+                now = time.monotonic()
+                if now - last_hb >= 10.0:
+                    alive = sum(1 for p, _, _, _ in procs if p.poll() is None)
+                    done_n = sum(1 for j in jobs if Path(j["path"]).exists())
+                    write_status_v5(
+                        root, "RUNNING", phase=f"{tag}{suffix}",
+                        done=done_n, total=total_jobs,
+                        alive_workers=alive, total_workers=n_workers, restarts=restarts,
+                    )
+                    last_hb = now
+                time.sleep(1.0)
+
+            # Inspect any non-zero worker exits (healthy sibling GPUs already finished cleanly!)
+            for p, jfile, gslot, slice_jobs in procs:
+                rc = p.poll()
+                if rc not in (0, None):
+                    restarts += 1
+                    lpath = jfile.with_suffix(".log")
+                    tail_txt = ""
+                    try:
+                        tail_lines = lpath.read_text(encoding="utf-8", errors="replace").splitlines()[-5:]
+                        tail_txt = " // ".join(tail_lines)
+                    except Exception:
+                        pass
+                    msg = f"WORKER_CRASH tag={tag}{suffix} gpu={gslot} exit={rc} log={lpath.name} | {tail_txt}"
+                    append_error_log_v5(root, msg)
+                    print(f"[RECOVER] {msg}", flush=True)
+        finally:
+            for p, _, _, _ in procs:
+                if p.poll() is None:
+                    p.terminate()
+                p.wait()
+
+        pending = [j for j in jobs if not Path(j["path"]).exists()]
+        done_n = total_jobs - len(pending)
+        write_status_v5(
+            root, "RUNNING", phase=f"{tag}{suffix}",
+            done=done_n, total=total_jobs, alive_workers=0, total_workers=n_workers, restarts=restarts,
+        )
+        if pending and attempt < max_retries:
+            append_error_log_v5(
+                root,
+                f"RESTARTING {len(pending)} unfinished jobs in {tag} (attempt {attempt + 1}/{max_retries}, next streams={1 if attempt + 1 >= max_retries else eff_streams})",
+            )
+            time.sleep(2.0)
+
+    # Any job still missing after max_retries crashed even solo -> quarantine as unstable so overnight run continues!
+    for j in pending:
+        if not Path(j["path"]).exists():
+            ck = j.get("canonical_key", "unknown")
+            append_error_log_v5(root, f"QUARANTINE_FAULTY_MUTANT {ck} seed={j['seed']} after {max_retries} worker restarts")
+            _write_crash_abort_row(j, "worker_crash_quarantined")
 
 
 def _arith_prog_score(r: dict) -> float:
@@ -539,6 +678,20 @@ def main() -> None:
 
     root = args.out.resolve()
     root.mkdir(parents=True, exist_ok=True)
+    write_status_v5(root, "RUNNING", phase="init", note="starting orchestrator")
+    try:
+        _run_evolution_v5(args, ap, root)
+        write_status_v5(root, "COMPLETED", phase="all_done", note="ALL DONE")
+    except SystemExit:
+        raise
+    except Exception as exc:
+        tb_last = traceback.format_exc().strip().splitlines()[-4:]
+        append_error_log_v5(root, f"ORCHESTRATOR_CRASH: {type(exc).__name__}: {exc} | {' // '.join(tb_last)}")
+        write_status_v5(root, "CRASHED", phase="orchestrator_error", note=f"{type(exc).__name__}: {exc}")
+        raise
+
+
+def _run_evolution_v5(args, ap, root: Path) -> None:
     t_start = time.monotonic()
     # Reserve last 22% of overnight wall-clock budget for Stage-2 Deep Promotion + Untouched TEST Confirmation!
     evo_deadline = (t_start + args.hours * 3600.0 * 0.78) if args.hours > 0 else None
