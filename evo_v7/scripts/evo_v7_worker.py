@@ -336,19 +336,28 @@ def eval_functional_memory_probes_v7(
     device: torch.device,
     max_rows: int = 64,
 ) -> dict:
-    """Frozen-weight causal memory intervention probes (Astra Section 5):
-    Splits episodes at t=31->32 (exact aligned streaming!) and compares suffix accuracy under:
-      - real_state (exact continuation)
-      - zero_state (erased memory -> zero_drop)
-      - swap_state (rolled to another episode's memory -> swap_drop, proves episode-specific knowledge!)
-      - noise_state (state + 0.25*randn -> noise_drop, measures disturbance recovery!)
+    """Distance-resolved, per-task frozen-weight causal memory retention probes (Astra v2 P2.5):
+    Splits episodes at t=31->32 (exact aligned streaming!) and measures:
+      - Per-task drops & equal-task mean (prevents bool_xor from dominating aggregate!)
+      - Distance retention curve across bins: d1 (offset 1), d2_4 (2..4), d5_8 (5..8), d9_16 (9..16), d17_32 (17..32)
+      - Multiple derangements (roll +1 and roll +n//2) for swap intervention
+      - RMS-matched noise scale (0.25 * state_rms)
+      - `uses_persistent_memory`: swap_drop >= 0.02 strictly at distance >= 9 (beyond max single-edge delay 8!)
     """
     net.eval()
     probe_tasks = [k for k in ("brackets_v4", "entity_reassign", "bool_xor", "task_switch_v4") if k in eval_suite]
     if not probe_tasks:
         return {}
 
-    totals = {"real": 0.0, "zero": 0.0, "swap": 0.0, "noise": 0.0, "n": 0.0}
+    dist_bins: tuple[tuple[str, int, int], ...] = (
+        ("d1", 0, 1),
+        ("d2_4", 1, 4),
+        ("d5_8", 4, 8),
+        ("d9_16", 8, 16),
+        ("d17_32", 16, 32),
+    )
+    bin_acc: dict[str, dict[str, float]] = {bn: {"real": 0.0, "zero": 0.0, "swap": 0.0, "noise": 0.0, "n": 0.0} for bn, _, _ in dist_bins}
+    per_task: dict[str, dict] = {}
     g_cpu = torch.Generator()
     g_cpu.manual_seed(7777)
 
@@ -360,9 +369,6 @@ def eval_functional_memory_probes_v7(
             continue
         toks = torch.as_tensor(item["tokens"][:n], device=device, dtype=torch.long)
         mask = torch.as_tensor(item["mask"][:n], device=device, dtype=torch.bool)
-        # Exact streaming boundary:
-        #   prefix = toks[:, :32] -> consumes [BOS, t0..t30], leaves state after t30
-        #   suf_in = toks[:, 31:63] -> consumes [t31..t62], predicts suf_tgt = toks[:, 32:64]!
         suf_in = toks[:, 31:63]
         suf_tgt = toks[:, 32:64]
         suf_mask = mask[:, 32:64]
@@ -372,38 +378,91 @@ def eval_functional_memory_probes_v7(
 
         _, (st_real, aux_real) = net.forward_logits(toks[:, :32], return_final_state=True)
 
-        def _score_with(st_tensor: torch.Tensor) -> float:
+        def _hits_tensor(st_tensor: torch.Tensor) -> torch.Tensor:
             lg = net.forward_logits(suf_in, init_state=(st_tensor, aux_real))
             pred = lg[:, :, lo:hi].argmax(dim=-1) + lo
-            return float(((pred == suf_tgt) & suf_mask).sum().item())
+            return ((pred == suf_tgt) & suf_mask).float()
 
-        totals["real"] += _score_with(st_real)
+        h_real = _hits_tensor(st_real)
         if st_real.numel() == 0:
-            totals["zero"] += _score_with(st_real)
-            totals["swap"] += _score_with(st_real)
-            totals["noise"] += _score_with(st_real)
+            h_zero = h_real
+            h_swap = h_real
+            h_noise = h_real
         else:
-            totals["zero"] += _score_with(torch.zeros_like(st_real))
-            totals["swap"] += _score_with(torch.roll(st_real, shifts=1, dims=0))
-            noise = torch.randn(st_real.shape, generator=g_cpu, dtype=torch.float32).to(device=device, dtype=st_real.dtype) * 0.25
-            totals["noise"] += _score_with(st_real + noise)
-        totals["n"] += m_cnt
+            h_zero = _hits_tensor(torch.zeros_like(st_real))
+            # Average two distinct derangements (shift 1 and shift n//2)
+            sh2 = max(1, n // 2) if n > 2 else 1
+            h_swap = 0.5 * (_hits_tensor(torch.roll(st_real, shifts=1, dims=0)) + _hits_tensor(torch.roll(st_real, shifts=sh2, dims=0)))
+            st_rms = float(torch.sqrt(st_real.float().pow(2).mean() + 1e-8).item())
+            sigma = max(1e-3, 0.25 * st_rms)
+            noise = torch.randn(st_real.shape, generator=g_cpu, dtype=torch.float32).to(device=device, dtype=st_real.dtype) * sigma
+            h_noise = _hits_tensor(st_real + noise)
 
-    if totals["n"] <= 0:
+        r_t = float(h_real.sum().item()) / m_cnt
+        z_t = float(h_zero.sum().item()) / m_cnt
+        s_t = float(h_swap.sum().item()) / m_cnt
+        n_t = float(h_noise.sum().item()) / m_cnt
+        per_task[name] = {
+            "n": int(m_cnt),
+            "real_acc": round(r_t, 4),
+            "zero_drop": round(r_t - z_t, 4),
+            "swap_drop": round(r_t - s_t, 4),
+            "noise_drop": round(r_t - n_t, 4),
+        }
+
+        for bn, i0, i1 in dist_bins:
+            bm = suf_mask[:, i0:i1]
+            bc = float(bm.sum().item())
+            if bc > 0:
+                bin_acc[bn]["real"] += float(h_real[:, i0:i1].sum().item())
+                bin_acc[bn]["zero"] += float(h_zero[:, i0:i1].sum().item())
+                bin_acc[bn]["swap"] += float(h_swap[:, i0:i1].sum().item())
+                bin_acc[bn]["noise"] += float(h_noise[:, i0:i1].sum().item())
+                bin_acc[bn]["n"] += bc
+
+    if not per_task:
         return {}
-    real_acc = totals["real"] / totals["n"]
-    zero_acc = totals["zero"] / totals["n"]
-    swap_acc = totals["swap"] / totals["n"]
-    noise_acc = totals["noise"] / totals["n"]
+
+    # Equal-task mean (prevents bool_xor from dominating!)
+    eq_real = float(np.mean([v["real_acc"] for v in per_task.values()]))
+    eq_zero = float(np.mean([v["zero_drop"] for v in per_task.values()]))
+    eq_swap = float(np.mean([v["swap_drop"] for v in per_task.values()]))
+    eq_noise = float(np.mean([v["noise_drop"] for v in per_task.values()]))
+
+    by_distance: dict[str, dict] = {}
+    for bn, _, _ in dist_bins:
+        b = bin_acc[bn]
+        if b["n"] > 0:
+            rb = b["real"] / b["n"]
+            by_distance[bn] = {
+                "n": int(b["n"]),
+                "real_acc": round(rb, 4),
+                "zero_drop": round(rb - b["zero"] / b["n"], 4),
+                "swap_drop": round(rb - b["swap"] / b["n"], 4),
+                "noise_drop": round(rb - b["noise"] / b["n"], 4),
+            }
+        else:
+            by_distance[bn] = {"n": 0, "real_acc": 0.0, "zero_drop": 0.0, "swap_drop": 0.0, "noise_drop": 0.0}
+
+    # Persistent memory strictly at distance >= 9 (beyond max single-edge delay 8!)
+    n_p = bin_acc["d9_16"]["n"] + bin_acc["d17_32"]["n"]
+    if n_p > 0:
+        r_p = (bin_acc["d9_16"]["real"] + bin_acc["d17_32"]["real"]) / n_p
+        s_p = (bin_acc["d9_16"]["swap"] + bin_acc["d17_32"]["swap"]) / n_p
+        persist_swap_drop = float(r_p - s_p)
+    else:
+        persist_swap_drop = 0.0
+
     return {
-        "real_acc": round(float(real_acc), 4),
-        "zero_acc": round(float(zero_acc), 4),
-        "swap_acc": round(float(swap_acc), 4),
-        "noise_acc": round(float(noise_acc), 4),
-        "zero_drop": round(float(real_acc - zero_acc), 4),
-        "swap_drop": round(float(real_acc - swap_acc), 4),
-        "noise_drop": round(float(real_acc - noise_acc), 4),
-        "uses_memory_causally": bool((real_acc - swap_acc) >= 0.02),
+        "real_acc": round(eq_real, 4),
+        "zero_drop": round(eq_zero, 4),
+        "swap_drop": round(eq_swap, 4),
+        "noise_drop": round(eq_noise, 4),
+        "persist_d9_32_swap_drop": round(persist_swap_drop, 4),
+        "uses_memory_causally": bool(eq_swap >= 0.02),
+        "uses_persistent_memory": bool(persist_swap_drop >= 0.02),
+        "per_task": per_task,
+        "by_distance": by_distance,
     }
 
 

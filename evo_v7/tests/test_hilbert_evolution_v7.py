@@ -36,7 +36,9 @@ from evo_v7_genesis import (  # noqa: E402
     sample_random_genesis_v7,
 )
 from run_evo7_genesis import build_reference_yardsticks_v7, dispatch_workers_v7, write_status_v7  # noqa: E402
-from watch_evo_v7 import _aggregate_rung2_v7, _format_health_banner, _pid_alive, write_live_genesis_v7  # noqa: E402
+from watch_evo_v7 import _aggregate_complete_seeds, _aggregate_rung2_v7, _format_health_banner, _pid_alive, write_live_genesis_v7  # noqa: E402
+from evo_v7_worker import eval_functional_memory_probes_v7  # noqa: E402
+from evo_v5_reasoning_domains import build_eval_suite_v5  # noqa: E402
 
 
 class EvolutionV7GenesisTests(unittest.TestCase):
@@ -200,6 +202,64 @@ class EvolutionV7GenesisTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in prov], [g1.canonical_key])
         self.assertEqual(prov[0]["n_failed"], 1)
 
+    def test_astra_v2_audit_fixes_cyclic_storage_ports_final_seeds_and_retention_curve(self) -> None:
+        # 1. Within-SCC cyclic storage (64-dim self-loop + 8-step output tap => total=512, cyclic=64, strict_1v=False!)
+        g_tap = GenesisGraphV7(
+            nodes=(NodeGene(64, "input"), NodeGene(64, "add"), NodeGene(64, "output")),
+            edges=(EdgeGene(0, 1, 0, "direct"), EdgeGene(1, 1, 1, "direct"), EdgeGene(1, 2, 8, "direct")),
+        )
+        an_tap = analyze_anatomy_v7(g_tap)
+        self.assertEqual(g_tap.total_state_floats, 512)
+        self.assertEqual(an_tap["cyclic_state_floats"], 64)
+        self.assertFalse(an_tap["is_strict_single_vector"])
+
+        # Strict single vector: 1 feedback source, 1 total delayed slot!
+        g_strict = GenesisGraphV7(
+            nodes=(NodeGene(64, "input"), NodeGene(64, "add"), NodeGene(64, "output")),
+            edges=(EdgeGene(0, 1, 0, "direct"), EdgeGene(1, 1, 1, "direct"), EdgeGene(1, 2, 0, "direct")),
+        )
+        self.assertTrue(analyze_anatomy_v7(g_strict)["is_strict_single_vector"])
+
+        # 2. Unary mul/complex_mul (in-degree 1) must NOT count as multi-signal mul!
+        g_umul = GenesisGraphV7(
+            nodes=(NodeGene(64, "input"), NodeGene(64, "add"), NodeGene(64, "complex_mul"), NodeGene(64, "output")),
+            edges=(EdgeGene(0, 1, 0, "direct"), EdgeGene(2, 1, 1, "direct"), EdgeGene(1, 2, 0, "direct"), EdgeGene(2, 3, 0, "direct")),
+        )
+        self.assertFalse(analyze_anatomy_v7(g_umul)["has_mul_in_cycle"])
+
+        # 3. Ordered-port deduplication preserves distinct adapters on ports 0 & 1 from same (src, delay)!
+        g_ports = GenesisGraphV7(
+            nodes=(NodeGene(64, "input"), NodeGene(64, "safe_div"), NodeGene(64, "output")),
+            edges=(EdgeGene(0, 1, 0, "direct", 0), EdgeGene(0, 1, 0, "linear", 1), EdgeGene(1, 2, 0, "direct", 0)),
+        )
+        self.assertEqual(sum(1 for e in g_ports.edges if e.dst == 1), 2)
+
+        # 4. Final TEST complete-seed validation ignores stale 3rd seed & quarantines failed 2nd seed!
+        ft_rows = [
+            {"id": "M_A", "kind": "genesis_v7", "final": True, "stable": True, "seed": 2301, "raw_overall": 0.60, "genome": g_strict.to_dict()},
+            {"id": "M_A", "kind": "genesis_v7", "final": True, "stable": False, "seed": 2302, "raw_overall": 0.0, "genome": g_strict.to_dict()},
+            {"id": "M_B", "kind": "genesis_v7", "final": True, "stable": True, "seed": 2301, "raw_overall": 0.54, "genome": g_strict.to_dict()},
+            {"id": "M_B", "kind": "genesis_v7", "final": True, "stable": True, "seed": 2302, "raw_overall": 0.56, "genome": g_strict.to_dict()},
+            {"id": "M_B", "kind": "genesis_v7", "final": True, "stable": True, "seed": 2399, "raw_overall": 0.99, "genome": g_strict.to_dict()},
+        ]
+        fc, fp = _aggregate_complete_seeds(ft_rows, req_seeds=[2301, 2302], allowed_ids={"M_A", "M_B"}, require_final=True)
+        self.assertEqual([r["id"] for r in fc], ["M_B"])
+        self.assertAlmostEqual(fc[0]["raw_overall"], 0.55, places=4)  # stale seed 2399 strictly ignored!
+        self.assertEqual([r["id"] for r in fp], ["M_A"])
+
+        # 5. Distance-resolved retention curve: 1-step FIR has EXACTLY 0.0 persistent swap drop at d9..32!
+        g_fir1 = GenesisGraphV7(
+            nodes=(NodeGene(64, "input"), NodeGene(64, "linear"), NodeGene(64, "output")),
+            edges=(EdgeGene(0, 1, 1, "linear"), EdgeGene(1, 2, 0, "linear")),
+        )
+        net_fir1 = build_model_v7(g_fir1, seed=11, device=torch.device("cpu"))
+        suite = build_eval_suite_v5(final=False, n_per_task=8, arena_mix="v5_reasoning")
+        mp = eval_functional_memory_probes_v7(net_fir1, suite, device=torch.device("cpu"), max_rows=8)
+        self.assertIn("by_distance", mp)
+        self.assertIn("per_task", mp)
+        self.assertEqual(mp["persist_d9_32_swap_drop"], 0.0)
+        self.assertFalse(mp["uses_persistent_memory"])
+
     def test_all_25_raw_ops_and_mutations_and_crossover(self) -> None:
         rng = random.Random(7002)
         for op in ALL_OPS_V7:
@@ -311,6 +371,16 @@ class EvolutionV7GenesisTests(unittest.TestCase):
             self.assertIn("COMPLETED", md)
             self.assertIn("CONFIRMED Alien Circuits", md)
             self.assertIn("Untouched Final Confirmation TEST", md)
+            self.assertTrue((out_dir / "final_manifest.json").exists())
+            self.assertTrue((out_dir / "run_state.json").exists())
+
+            # Idempotent restart: re-running a completed run must dispatch ZERO jobs!
+            before_files = set(out_dir.rglob("*.json"))
+            res2 = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            self.assertEqual(res2.returncode, 0)
+            self.assertIn("dispatching 0 jobs", res2.stdout)
+            after_files = set(out_dir.rglob("*.json"))
+            self.assertEqual(before_files, after_files)
 
 
 if __name__ == "__main__":

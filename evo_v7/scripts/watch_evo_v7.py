@@ -137,57 +137,89 @@ def _load_dir_rows(folder: Path) -> list[dict]:
     return rows
 
 
-def _aggregate_rung2_v7(rows: list[dict], req_seeds: list[int] | None = None) -> tuple[list[dict], list[dict]]:
-    """Split Rung-2 results strictly into CONFIRMED (all requested seeds stable, 0 failed) vs PROVISIONAL (Astra Bug 4 fix!)."""
+def _aggregate_complete_seeds(
+    rows: list[dict],
+    req_seeds: list[int] | None = None,
+    allowed_ids: set[str] | None = None,
+    require_final: bool | None = None,
+    kind_filter: str | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Shared complete-seed validator across R2, Yardsticks, and Final TEST (Astra v2 P1.2):
+    - Strictly filters by allowed_ids (frozen manifest), require_final, kind_filter, and req_seeds.
+    - Deduplicates per (id, seed).
+    - CONFIRMED requires ALL promised seeds stable with 0 failures!
+    - Partial, missing, or failed-seed entries go strictly to PROVISIONAL.
+    """
     by_id: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
-        if r.get("kind") == "genesis_v7":
-            by_id[r["id"]].append(r)
+        if kind_filter is not None and r.get("kind") != kind_filter:
+            continue
+        if require_final is not None and ("final" in r) and bool(r.get("final", False)) != bool(require_final):
+            continue
+        cid = r["id"]
+        if allowed_ids is not None and cid not in allowed_ids:
+            continue
+        by_id[cid].append(r)
 
     if req_seeds is None:
-        all_s = sorted({int(r["seed"]) for r in rows if "seed" in r})
-        req_set = set(all_s) if all_s else set()
+        all_s = sorted({int(r["seed"]) for grp in by_id.values() for r in grp if "seed" in r})
+        req_list = all_s
     else:
-        req_set = set(int(s) for s in req_seeds)
+        req_list = sorted(set(int(s) for s in req_seeds))
+    req_set = set(req_list)
 
     confirmed: list[dict] = []
     provisional: list[dict] = []
 
     for cid, grp in by_id.items():
-        # Deduplicate per seed
         per_seed = {int(r["seed"]): r for r in grp if (not req_set or int(r["seed"]) in req_set)}
-        stable_grp = [r for r in per_seed.values() if r.get("stable")]
-        failed_grp = [r for r in per_seed.values() if not r.get("stable")]
-        if not stable_grp:
-            continue
-        rep = stable_grp[0]
-        raw = float(statistics.mean(r.get("raw_overall", 0.0) for r in stable_grp))
-        bpt = float(statistics.mean(r.get("val_bpt", 9.99) for r in stable_grp))
-        tps = float(statistics.mean(r.get("tokens_per_second", 0.0) for r in stable_grp))
-        axes_keys = ("reasoning", "memory", "adaptability", "evo4_overall", "evo5_new_mean")
-        axes = {k: float(statistics.mean(r.get("axes", {}).get(k, 0.0) for r in stable_grp)) for k in axes_keys}
-        an = rep.get("anatomy") or analyze_anatomy_v7(GenesisGraphV7.from_dict(rep["genome"]))
+        stable_grp = [per_seed[s] for s in sorted(per_seed.keys()) if per_seed[s].get("stable")]
+        failed_grp = [per_seed[s] for s in sorted(per_seed.keys()) if not per_seed[s].get("stable")]
+        rep = stable_grp[0] if stable_grp else (failed_grp[0] if failed_grp else grp[0])
 
-        # Aggregate functional memory probes across stable seeds
+        per_seed_scores = {
+            s: (round(float(per_seed[s].get("raw_overall", 0.0)), 4) if per_seed[s].get("stable") else None)
+            for s in sorted(per_seed.keys())
+        }
+        raw = float(statistics.mean(r.get("raw_overall", 0.0) for r in stable_grp)) if stable_grp else 0.0
+        bpt = float(statistics.mean(r.get("val_bpt", 9.99) for r in stable_grp)) if stable_grp else 99.0
+        tps = float(statistics.mean(r.get("tokens_per_second", 0.0) for r in stable_grp)) if stable_grp else 0.0
+        axes_keys = ("reasoning", "memory", "adaptability", "evo4_overall", "evo5_new_mean")
+        axes = {
+            k: (float(statistics.mean(r.get("axes", {}).get(k, 0.0) for r in stable_grp)) if stable_grp else 0.0)
+            for k in axes_keys
+        }
+        an = rep.get("anatomy") or (
+            analyze_anatomy_v7(GenesisGraphV7.from_dict(rep["genome"]))
+            if (rep.get("kind") == "genesis_v7" and rep.get("genome"))
+            else {"anatomy_class": rep.get("anatomy_class", "yardstick_ref")}
+        )
+
         mp_rows = [r.get("memory_probe") for r in stable_grp if isinstance(r.get("memory_probe"), dict) and r["memory_probe"]]
         mem_probe = {}
         if mp_rows:
             sd = float(statistics.mean(m.get("swap_drop", 0.0) for m in mp_rows))
             zd = float(statistics.mean(m.get("zero_drop", 0.0) for m in mp_rows))
             nd = float(statistics.mean(m.get("noise_drop", 0.0) for m in mp_rows))
+            pd = float(statistics.mean(m.get("persist_d9_32_swap_drop", m.get("swap_drop", 0.0)) for m in mp_rows))
             mem_probe = {
                 "swap_drop": sd,
                 "zero_drop": zd,
                 "noise_drop": nd,
+                "persist_d9_32_swap_drop": pd,
                 "uses_memory_causally": bool(sd >= 0.02),
+                "uses_persistent_memory": bool(pd >= 0.02),
             }
 
+        n_req = len(req_set) if req_set else len(per_seed)
         rec = {
             "id": cid,
+            "kind": rep.get("kind", "genesis_v7"),
             "n_stable": len(stable_grp),
             "n_failed": len(failed_grp),
-            "n_req": max(len(req_set), len(per_seed)),
-            "n_seeds": len(stable_grp),  # compatibility
+            "n_req": n_req,
+            "n_seeds": len(stable_grp),
+            "per_seed_scores": per_seed_scores,
             "stage": rep.get("stage", "soup"),
             "gen": int(rep.get("gen", -1)),
             "origin": rep.get("origin", "random_soup"),
@@ -195,7 +227,7 @@ def _aggregate_rung2_v7(rows: list[dict], req_seeds: list[int] | None = None) ->
             "anatomy": an,
             "anatomy_class": an.get("anatomy_class", rep.get("anatomy_class", "?")),
             "diagram": rep.get("diagram", ""),
-            "genome": rep["genome"],
+            "genome": rep.get("genome", {}),
             "raw_overall": raw,
             "val_bpt": bpt,
             "tokens_per_second": tps,
@@ -204,7 +236,7 @@ def _aggregate_rung2_v7(rows: list[dict], req_seeds: list[int] | None = None) ->
             "axes": axes,
             "memory_probe": mem_probe,
         }
-        is_complete = (len(failed_grp) == 0) and (len(stable_grp) >= rec["n_req"])
+        is_complete = (len(failed_grp) == 0) and (len(stable_grp) >= n_req) and (n_req > 0)
         if is_complete:
             confirmed.append(rec)
         else:
@@ -215,25 +247,30 @@ def _aggregate_rung2_v7(rows: list[dict], req_seeds: list[int] | None = None) ->
     return confirmed, provisional
 
 
+def _aggregate_rung2_v7(rows: list[dict], req_seeds: list[int] | None = None) -> tuple[list[dict], list[dict]]:
+    return _aggregate_complete_seeds(rows, req_seeds=req_seeds, require_final=False, kind_filter="genesis_v7")
+
+
 def _motif_stats(rows: list[dict]) -> dict[str, str]:
     if not rows:
-        return {k: "—" for k in ("rec", "single", "conc", "mul_c", "mul_r", "sub_c", "mhop", "nz_init", "causal", "state")}
+        return {k: "—" for k in ("rec", "single", "strict1v", "conc", "mul_c", "mul_r", "sub_c", "mhop", "nz_init", "persist", "state")}
     ans = [r.get("anatomy", {}) for r in rows]
     n = max(1, len(ans))
     rec_ans = [a for a in ans if a.get("is_recurrent")]
     conc_str = f"{statistics.mean(float(a.get('state_concentration', 0.0)) for a in rec_ans):.2f}" if rec_ans else "—"
     mp_rows = [r.get("memory_probe") for r in rows if isinstance(r.get("memory_probe"), dict) and r["memory_probe"]]
-    causal_str = f"{100.0 * sum(1 for m in mp_rows if m.get('uses_memory_causally')) / len(mp_rows):.0f}%" if mp_rows else "—"
+    persist_str = f"{100.0 * sum(1 for m in mp_rows if m.get('uses_persistent_memory')) / len(mp_rows):.0f}%" if mp_rows else "—"
     return {
         "rec": f"{100.0 * len(rec_ans) / n:.0f}%",
         "single": f"{100.0 * sum(1 for a in ans if a.get('anatomy_class') == 'single_vector_recurrent') / n:.0f}%",
+        "strict1v": f"{100.0 * sum(1 for a in ans if a.get('is_strict_single_vector')) / n:.1f}%",
         "conc": conc_str,
         "mul_c": f"{100.0 * sum(1 for a in ans if a.get('has_mul_in_cycle')) / n:.0f}%",
         "mul_r": f"{100.0 * sum(1 for a in ans if a.get('has_mul_readout')) / n:.0f}%",
         "sub_c": f"{100.0 * sum(1 for a in ans if a.get('has_sub_in_cycle')) / n:.0f}%",
         "mhop": f"{100.0 * sum(1 for a in ans if a.get('has_multi_hop_feedback')) / n:.0f}%",
         "nz_init": f"{100.0 * sum(1 for a in ans if a.get('non_zero_inits')) / n:.0f}%",
-        "causal": causal_str,
+        "persist": persist_str,
         "state": f"{statistics.mean(float(r.get('total_state_floats', 0)) for r in rows):.0f}",
     }
 
@@ -271,11 +308,15 @@ def load_live_genesis_v7(run_dir: Path, top_k: int = 15) -> tuple[str, dict]:
         lines.append(f"- **Early Cutoffs / Safety Isolations:** `{ab_txt}`")
     lines.append("")
 
-    # 1. Read-Only Reference Yardsticks
+    # 1. Read-Only Reference Yardsticks (complete-seed validated!)
     if yard_rows:
-        lines.append("## Read-Only Reference Yardsticks (Dev Split — Never Bred in Genesis)")
-        lines.append("| Reference | R0 BPT ↓ | R1 Mean ↑ | R2 Raw OVR ↑ | R2 R / M / A | New5 | Mem SwapΔ | P / S / tok/s |")
-        lines.append("|---|---:|---:|---:|---|---:|---:|---|")
+        lines.append("## Read-Only Reference Yardsticks (Dev Split — Complete-Seed Validated, Never Bred)")
+        lines.append("| Reference | R0 BPT ↓ | R1 Mean ↑ | R2 Status | R2 Raw OVR ↑ | R2 R / M / A | New5 | SwapΔ (eq/d9-32) | P / S / tok/s |")
+        lines.append("|---|---:|---:|---|---:|---|---:|---:|---|")
+        yr2_all = [r for r in yard_rows if int(r.get("rung", -1)) == 2]
+        yr2_conf, yr2_prov = _aggregate_complete_seeds(yr2_all, req_seeds=req_r2_seeds, require_final=False)
+        yr2_map = {r["id"]: (r, True) for r in yr2_conf}
+        yr2_map.update({r["id"]: (r, False) for r in yr2_prov})
         by_y: dict[str, list[dict]] = defaultdict(list)
         for r in yard_rows:
             by_y[r.get("promo_role", r["id"])].append(r)
@@ -283,51 +324,62 @@ def load_live_genesis_v7(run_dir: Path, top_k: int = 15) -> tuple[str, dict]:
             grp = by_y[yname]
             yr0 = [r for r in grp if int(r.get("rung", -1)) == 0]
             yr1 = [r for r in grp if int(r.get("rung", -1)) == 1]
-            yr2 = [r for r in grp if int(r.get("rung", -1)) == 2 and r.get("stable")]
+            cid = grp[0]["id"]
             r0_s = f"{yr0[0]['val_bpt']:.3f}" if (yr0 and yr0[0].get("stable")) else "—"
             r1_s = f"{100.0 * yr1[0]['rung1_mean']:.2f}%" if (yr1 and yr1[0].get("stable")) else "—"
-            if yr2:
-                raw_m = 100.0 * statistics.mean(r["raw_overall"] for r in yr2)
-                rr = 100.0 * statistics.mean(r.get("axes", {}).get("reasoning", 0.0) for r in yr2)
-                rm = 100.0 * statistics.mean(r.get("axes", {}).get("memory", 0.0) for r in yr2)
-                ra = 100.0 * statistics.mean(r.get("axes", {}).get("adaptability", 0.0) for r in yr2)
-                n5 = 100.0 * statistics.mean(r.get("axes", {}).get("evo5_new_mean", 0.0) for r in yr2)
-                mps = [r.get("memory_probe", {}).get("swap_drop", 0.0) for r in yr2 if r.get("memory_probe")]
-                sw_s = f"{100.0 * statistics.mean(mps):+.1f}pp" if mps else "—"
-                r2_s, rma_s, n5_s = f"**{raw_m:.2f}%**", f"{rr:.1f} / {rm:.1f} / {ra:.1f}", f"{n5:.1f}%"
+            if cid in yr2_map:
+                rec, is_ok = yr2_map[cid]
+                st_s = f"OK ({rec['n_stable']}/{rec['n_req']})" if is_ok else f"PARTIAL ({rec['n_stable']}ok/{rec['n_failed']}f)"
+                ax = rec["axes"]
+                mp = rec.get("memory_probe") or {}
+                sw_s = f"{100.0 * mp['swap_drop']:+.1f}/{100.0 * mp['persist_d9_32_swap_drop']:+.1f}" if mp else "—"
+                r2_s = f"**{100.0 * rec['raw_overall']:.2f}%**" if is_ok else f"*{100.0 * rec['raw_overall']:.2f}%*"
+                rma_s = f"{100.0 * ax['reasoning']:.1f} / {100.0 * ax['memory']:.1f} / {100.0 * ax['adaptability']:.1f}"
+                n5_s = f"{100.0 * ax['evo5_new_mean']:.1f}%"
             else:
-                r2_s, rma_s, n5_s, sw_s = "—", "—", "—", "—"
-            rep = (yr2 or yr1 or yr0)[0]
+                st_s, r2_s, rma_s, n5_s, sw_s = "—", "—", "—", "—", "—"
+            rep = (yr1 or yr0 or grp)[0]
             p_m = rep.get("parameters", 0) / 1e6
             tps = rep.get("tokens_per_second", 0.0) / 1e3
-            lines.append(f"| `{yname}` | {r0_s} | {r1_s} | {r2_s} | {rma_s} | {n5_s} | {sw_s} | {p_m:.2f}M / {rep.get('total_state_floats', 0)} / {tps:.0f}k |")
+            lines.append(f"| `{yname}` | {r0_s} | {r1_s} | {st_s} | {r2_s} | {rma_s} | {n5_s} | {sw_s} | {p_m:.2f}M / {rep.get('total_state_floats', 0)} / {tps:.0f}k |")
         lines.append("")
 
-    # 2. Emergent Anatomy Atlas (with exposure & R2 completion tracking!)
+    # 2. Emergent Anatomy Atlas (including Strict Single Vector — pure HilbertDelta memory cohort!)
     lines.append("## Emergent Anatomy Atlas (Persistent Vector Structure — Zero-Template)")
     lines.append("| Anatomy Class | R0 Tried | Credible | R1 Tested | R2 Conf | Best R0 BPT ↓ | Best R1 ↑ | Best R2 Raw ↑ | Med tok/s |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
-    for acls in ANATOMY_CLASSES_V7:
-        t0 = [r for r in r0_rows if r.get("anatomy_class") == acls]
+    def _atlas_row(label: str, t0: list[dict], t1: list[dict], t2: list[dict]) -> str:
         n = len(t0)
         st0 = [r for r in t0 if r.get("stable") and r.get("val_bpt", 99.0) < 9.0]
-        t1 = [r for r in r1_stable if r.get("anatomy_class") == acls]
-        t2 = [r for r in r2_conf if r.get("anatomy_class") == acls]
         best_bpt = f"{min(r['val_bpt'] for r in st0):.3f}" if st0 else "—"
         best_r1 = f"{100.0 * max(r['rung1_mean'] for r in t1):.2f}%" if t1 else "—"
         best_r2 = f"**{100.0 * max(r['raw_overall'] for r in t2):.2f}%**" if t2 else "—"
         tps_vals = [r.get("tokens_per_second", 0.0) for r in st0 if r.get("tokens_per_second", 0.0) > 0]
         med_tps = f"{statistics.median(tps_vals) / 1e3:.0f}k" if tps_vals else "—"
         cred_s = f"{100.0 * len(st0) / n:.0f}%" if n else "—"
-        lines.append(f"| `{acls}` | {n} | {cred_s} | {len(t1)} | {len(t2)} | {best_bpt} | {best_r1} | {best_r2} | {med_tps} |")
+        return f"| {label} | {n} | {cred_s} | {len(t1)} | {len(t2)} | {best_bpt} | {best_r1} | {best_r2} | {med_tps} |"
+
+    for acls in ANATOMY_CLASSES_V7:
+        lines.append(_atlas_row(
+            f"`{acls}`",
+            [r for r in r0_rows if r.get("anatomy_class") == acls],
+            [r for r in r1_stable if r.get("anatomy_class") == acls],
+            [r for r in r2_conf if r.get("anatomy_class") == acls],
+        ))
+    lines.append(_atlas_row(
+        "`strict_single_vector` *(1-vec, 1-slot)*",
+        [r for r in r0_rows if r.get("anatomy", {}).get("is_strict_single_vector")],
+        [r for r in r1_stable if r.get("anatomy", {}).get("is_strict_single_vector")],
+        [r for r in r2_conf if r.get("anatomy", {}).get("is_strict_single_vector")],
+    ))
     lines.append("")
 
-    # 3. Emergent Motif Tracker (separated in-cycle vs readout + causal memory!)
+    # 3. Emergent Motif Tracker (separated in-cycle vs readout + strict 1-vector + persistent d9-32 memory!)
     top25_r1 = sorted(r1_stable, key=lambda x: -x["rung1_mean"])[: max(1, len(r1_stable) // 4)] if r1_stable else []
     top10_r2 = r2_conf[:10]
-    lines.append("## Emergent Motif Tracker (Separated Update-Cycle vs Readout + Causal Memory)")
-    lines.append("| Cohort | N | Rec | 1-Vec | CycConc | Mul-Cyc | Mul-Rd | Sub-Cyc | MultiHop | Non0-Init | CausalMem | State |")
-    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    lines.append("## Emergent Motif Tracker (In-Cycle vs Readout + Strict 1-Vector + Persistent d9-32 Memory)")
+    lines.append("| Cohort | N | Rec | 1-Vec | Strict1V | CycConc | Mul-Cyc | Mul-Rd | Sub-Cyc | MultiHop | Non0-Init | PersistMem | State |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for label, cohort in (
         ("Stage-A Random Soup (all)", r0_soup),
         ("Stage-B Evolved (all)", r0_evo),
@@ -336,8 +388,8 @@ def load_live_genesis_v7(run_dir: Path, top_k: int = 15) -> tuple[str, dict]:
     ):
         ms = _motif_stats(cohort)
         lines.append(
-            f"| {label} | {len(cohort)} | {ms['rec']} | {ms['single']} | {ms['conc']} | {ms['mul_c']} | {ms['mul_r']} | "
-            f"{ms['sub_c']} | {ms['mhop']} | {ms['nz_init']} | {ms['causal']} | {ms['state']} |"
+            f"| {label} | {len(cohort)} | {ms['rec']} | {ms['single']} | {ms['strict1v']} | {ms['conc']} | {ms['mul_c']} | {ms['mul_r']} | "
+            f"{ms['sub_c']} | {ms['mhop']} | {ms['nz_init']} | {ms['persist']} | {ms['state']} |"
         )
     lines.append("")
 
@@ -371,7 +423,7 @@ def load_live_genesis_v7(run_dir: Path, top_k: int = 15) -> tuple[str, dict]:
             an = r["anatomy"]
             mp = r.get("memory_probe") or {}
             rma = f"{100.0 * ax['reasoning']:.1f} / {100.0 * ax['memory']:.1f} / {100.0 * ax['adaptability']:.1f}"
-            mp_s = f"{100.0 * mp['swap_drop']:+.1f} / {100.0 * mp['zero_drop']:+.1f}" if mp else "—"
+            mp_s = f"{100.0 * mp['swap_drop']:+.1f} / {100.0 * mp['persist_d9_32_swap_drop']:+.1f}" if mp else "—"
             p_m = r["parameters"] / 1e6
             tps = r["tokens_per_second"] / 1e3
             pcp = f"{an.get('pre_parallel_nodes', 0)}/{an.get('core_nodes', 0)}/{an.get('post_parallel_nodes', 0)}"
@@ -407,34 +459,41 @@ def load_live_genesis_v7(run_dir: Path, top_k: int = 15) -> tuple[str, dict]:
             lines.append(f"| `{r['id']}` | `{r['anatomy_class']}` | {r['n_stable']} / {r['n_failed']} / {r['n_req']} | {100.0 * r['raw_overall']:.2f}% | {r['val_bpt']:.3f} |")
         lines.append("")
 
-    # 6. UNTOUCHED FINAL TEST TABLE (`final=True` on fresh confirmation seeds!)
+    # 6. UNTOUCHED FINAL TEST TABLE (strictly complete-seed validated & filtered by frozen final_manifest.json!)
     if ft_rows:
-        lines.append("## Untouched Final Confirmation TEST Results (`final=True`, Fresh Shared Seeds)")
-        lines.append("| Model / Reference | Kind / Anatomy | Seeds | TEST Raw OVR ↑ | TEST R / M / A | TEST New5 | Mem SwapΔ / ZeroΔ | tok/s |")
-        lines.append("|---|---|---|---:|---|---:|---:|---:|")
-        by_ft: dict[str, list[dict]] = defaultdict(list)
-        for r in ft_rows:
-            by_ft[r["id"]].append(r)
-        ft_summary = []
-        for cid, grp in by_ft.items():
-            st = [r for r in grp if r.get("stable")]
-            n_req = len(confirm_seeds) if confirm_seeds else len(grp)
-            if not st:
-                continue
-            rep = st[0]
-            mps = [r.get("memory_probe") for r in st if r.get("memory_probe")]
-            sw_s = f"{100.0 * statistics.mean(m['swap_drop'] for m in mps):+.1f} / {100.0 * statistics.mean(m['zero_drop'] for m in mps):+.1f}" if mps else "—"
-            ft_summary.append((
-                -statistics.mean(r["raw_overall"] for r in st),
-                f"| `{cid}` | `{rep.get('anatomy_class', rep.get('kind'))}` | {len(st)}/{n_req} | "
-                f"**{100.0 * statistics.mean(r['raw_overall'] for r in st):.2f}%** | "
-                f"{100.0 * statistics.mean(r['axes']['reasoning'] for r in st):.1f} / {100.0 * statistics.mean(r['axes']['memory'] for r in st):.1f} / {100.0 * statistics.mean(r['axes']['adaptability'] for r in st):.1f} | "
-                f"{100.0 * statistics.mean(r['axes']['evo5_new_mean'] for r in st):.1f}% | {sw_s} | "
-                f"{statistics.mean(r['tokens_per_second'] for r in st) / 1e3:.0f}k |"
-            ))
-        for _, row_str in sorted(ft_summary):
-            lines.append(row_str)
+        manifest_p = run_dir / "final_manifest.json"
+        allowed_ft = None
+        req_ft_seeds = confirm_seeds
+        if manifest_p.exists():
+            mf = _rjson(manifest_p)
+            req_ft_seeds = mf.get("confirm_seeds", confirm_seeds)
+            allowed_ft = {x["id"] for x in mf.get("finalists", [])} | {f"YS_{y}" for y in mf.get("yardsticks", [])}
+
+        ft_conf, ft_prov = _aggregate_complete_seeds(
+            ft_rows, req_seeds=req_ft_seeds, allowed_ids=allowed_ft, require_final=True
+        )
+        lines.append("## Untouched Final Confirmation TEST Results — CONFIRMED (`final=True`, Complete Seeds Only)")
+        lines.append("| Model / Reference | Kind / Anatomy | Seeds | Per-Seed Raw | TEST Raw OVR ↑ | TEST R / M / A | TEST New5 | SwapΔ (eq/d9-32) | tok/s |")
+        lines.append("|---|---|---|---|---:|---|---:|---:|---:|")
+        for r in ft_conf:
+            ax = r["axes"]
+            mp = r.get("memory_probe") or {}
+            sw_s = f"{100.0 * mp['swap_drop']:+.1f} / {100.0 * mp['persist_d9_32_swap_drop']:+.1f}" if mp else "—"
+            ps_s = ", ".join(f"{100.0 * v:.1f}%" for v in r["per_seed_scores"].values() if v is not None)
+            lines.append(
+                f"| `{r['id']}` | `{r['anatomy_class']}` | {r['n_stable']}/{r['n_req']} | {ps_s} | "
+                f"**{100.0 * r['raw_overall']:.2f}%** | "
+                f"{100.0 * ax['reasoning']:.1f} / {100.0 * ax['memory']:.1f} / {100.0 * ax['adaptability']:.1f} | "
+                f"{100.0 * ax['evo5_new_mean']:.1f}% | {sw_s} | {r['tokens_per_second'] / 1e3:.0f}k |"
+            )
         lines.append("")
+        if ft_prov:
+            lines.append(f"### Provisional / Incomplete Final TEST Entries ({len(ft_prov)} partial or failed-seed entries — excluded from confirmed TEST)")
+            lines.append("| Model | Anatomy | Seeds OK / Fail / Req | Partial Raw |")
+            lines.append("|---|---|---|---:|")
+            for r in ft_prov:
+                lines.append(f"| `{r['id']}` | `{r['anatomy_class']}` | {r['n_stable']} / {r['n_failed']} / {r['n_req']} | {100.0 * r['raw_overall']:.2f}% |")
+            lines.append("")
 
     # 7. Top Rung-1 Survivors + Cutoff Audit
     if r1_stable:

@@ -236,16 +236,16 @@ def _enforce_arity_and_canonicalize(nodes: list[NodeGene], edges: list[EdgeGene]
     out: list[EdgeGene] = []
     for dst in sorted(by_dst.keys()):
         elist = by_dst[dst]
-        # Deduplicate identical (src, dst, delay, port) keeping first deterministic occurrence
-        seen_k: set[tuple[int, int, int]] = set()
+        op = nodes[dst].op
+        # Include explicit port in deduplication key for ordered operators (preserves distinct adapters on ports 0 & 1!)
+        seen_k: set[tuple[int, int, int, int]] = set()
         dedup: list[EdgeGene] = []
         for e in elist:
-            k = (e.src, e.dst, e.delay)
+            k = (e.src, e.dst, e.delay, e.port if op in ORDERED_PORT_OPS_V7 else 0)
             if k not in seen_k:
                 seen_k.add(k)
                 dedup.append(e)
 
-        op = nodes[dst].op
         if op in BINARY_OPS_V7 and len(dedup) > 2:
             # Keep at most 1 edge in port 0 and 1 edge in port 1 (preserving port choice, NEVER ignoring executed edges!)
             p0 = [e for e in dedup if e.port == 0]
@@ -472,16 +472,32 @@ def partition_graph_v7(g: GenesisGraphV7) -> dict:
 
 
 def analyze_anatomy_v7(g: GenesisGraphV7) -> dict:
-    """Honest, separated structural anatomy & emergent-motif analyzer (Astra's Bug 2 fix!)."""
+    """Honest, separated structural anatomy & emergent-motif analyzer (Astra v2 audit fixes!):
+    - Counts feedback storage strictly from within-SCC feedback edges (excludes output delay taps!)
+    - Reports `is_strict_single_vector` (1 feedback source, 1 total delayed slot, 0 extra FIR buffers!)
+    - Counts multiply/complex_mul/bilinear/dot_proj ONLY when arity >= 2 (excludes 1-input identity/rotation!)
+    """
     part = partition_graph_v7(g)
     cyc = part["cycle_nodes"]
     cyclic_sccs = part["cyclic_sccs"]
+    scc_id: dict[int, int] = {}
+    for cid, comp in enumerate(cyclic_sccs):
+        for u in comp:
+            scc_id[u] = cid
+
     md = g.delayed_node_max_delay
     delayed_edges = [e for e in g.edges if e.delay >= 1]
+    in_deg = defaultdict(int)
+    for e in g.edges:
+        in_deg[e.dst] += 1
 
-    # Separate delayed sources strictly INSIDE recurrent cycles from non-cyclic FIR delay sources!
-    cycle_delayed_edges = [e for e in delayed_edges if (e.src in cyc and e.dst in cyc)]
-    cycle_delayed_sources = sorted({e.src for e in cycle_delayed_edges})
+    # Strictly within-SCC feedback edges & feedback delay budget (excludes output/cross-SCC delay taps!)
+    fb_max_delay: dict[int, int] = {}
+    for e in delayed_edges:
+        if e.src in scc_id and e.dst in scc_id and scc_id[e.src] == scc_id[e.dst]:
+            fb_max_delay[e.src] = max(fb_max_delay.get(e.src, 0), e.delay)
+
+    cycle_delayed_sources = sorted(fb_max_delay.keys())
     n_cycle_vecs = len(cycle_delayed_sources)
 
     if not delayed_edges:
@@ -495,34 +511,43 @@ def analyze_anatomy_v7(g: GenesisGraphV7) -> dict:
     else:
         acls = "multi_vector_recurrent"
 
-    # Compute cyclic state concentration strictly over cyclic persistent vectors (0.0 for non-recurrent!)
-    cyc_state_by_node = {u: md[u] * g.nodes[u].dim for u in cycle_delayed_sources}
+    # Strict Single Vector (pure HilbertDelta memory structure: 1 recurrent source, 1 total delayed slot, 0 extra buffers!)
+    tot_delay_slots = sum(md.values())
+    is_strict_single_vec = bool(
+        (acls == "single_vector_recurrent")
+        and (n_cycle_vecs == 1)
+        and (len(md) == 1)
+        and (tot_delay_slots == 1)
+    )
+
+    # Cyclic feedback state strictly from within-SCC feedback delays (separate from total allocated state!)
+    cyc_state_by_node = {u: fb_max_delay[u] * g.nodes[u].dim for u in cycle_delayed_sources}
     cyc_state_tot = sum(cyc_state_by_node.values())
     if cyc_state_tot > 0:
         state_conc_rec = float(max(cyc_state_by_node.values())) / float(cyc_state_tot)
     else:
         state_conc_rec = 0.0
 
-    # Split multiplicative & subtractive ops strictly into IN-CYCLE (update path) vs READOUT-ONLY!
+    # Multiply/sub ops strictly require arity >= 2 to count as genuine multi-signal interaction!
     mul_ops = {"mul", "complex_mul", "bilinear", "dot_proj"}
-    has_mul_in_cycle = any(g.nodes[u].op in mul_ops for u in cyc)
+    has_mul_in_cycle = any(g.nodes[u].op in mul_ops and in_deg[u] >= 2 for u in cyc)
     has_mul_readout = any(
-        (e.src in cyc) and (e.dst not in cyc) and (g.nodes[e.dst].op in mul_ops)
+        (e.src in cyc) and (e.dst not in cyc) and (g.nodes[e.dst].op in mul_ops) and (in_deg[e.dst] >= 2)
         for e in g.edges
     )
-    has_sub_in_cycle = any(g.nodes[u].op == "sub" for u in cyc)
+    has_sub_in_cycle = any(g.nodes[u].op == "sub" and in_deg[u] >= 2 for u in cyc)
     has_sub_readout = any(
-        (e.src in cyc) and (e.dst not in cyc) and (g.nodes[e.dst].op == "sub")
+        (e.src in cyc) and (e.dst not in cyc) and (g.nodes[e.dst].op == "sub") and (in_deg[e.dst] >= 2)
         for e in g.edges
     )
     has_direct_rec_to_out = any((e.src in cyc) and (e.dst == len(g.nodes) - 1) for e in g.edges)
     has_multi_hop_fb = any(len(comp) > 1 for comp in cyclic_sccs)
     max_delay = max((e.delay for e in g.edges), default=0)
-    tot_delay_slots = sum(md.values())
     non_zero_inits = sorted({g.nodes[u].init_mode for u in md.keys() if g.nodes[u].init_mode != "zeros"})
 
     return {
         "anatomy_class": acls,
+        "is_strict_single_vector": is_strict_single_vec,
         "is_recurrent": bool(len(cyc) > 0),
         "n_nodes": len(g.nodes),
         "n_edges": len(g.edges),
@@ -543,7 +568,6 @@ def analyze_anatomy_v7(g: GenesisGraphV7) -> dict:
         "has_mul_readout": bool(has_mul_readout),
         "has_sub_in_cycle": bool(has_sub_in_cycle),
         "has_sub_readout": bool(has_sub_readout),
-        # Backward-compatible aliases strictly tied to in-cycle semantics
         "has_mul_on_recurrent": bool(has_mul_in_cycle),
         "has_sub_on_recurrent": bool(has_sub_in_cycle),
         "has_direct_rec_to_out": bool(has_direct_rec_to_out),
@@ -1219,22 +1243,26 @@ def mutate_genesis_v7(parent: GenesisGraphV7, rng: random.Random, n_muts: int = 
             ins_e = [e for e in edges if e.dst == rm and e.src != rm]
             outs_e = [e for e in edges if e.src == rm and e.dst != rm]
             rem_e = [e for e in edges if e.src != rm and e.dst != rm]
-            # Bypass rm preserving exact delay SUM (dl1 + dl2) snapped cleanly to valid delays!
+            # Exact delay-sum preservation: reject unsupported sums (e.g. 5, 7, 16) instead of silently rounding!
+            exact_ok = True
             for ie in ins_e[:3]:
                 for oe in outs_e[:3]:
                     s, d = ie.src, oe.dst
                     dl_sum = ie.delay + oe.delay
-                    dl = _snap_delay(dl_sum) if dl_sum > 0 else 0
-                    if dl == 0 and s >= d:
-                        dl = 1
-                    rem_e.append(EdgeGene(s, d, dl, ie.etype, oe.port))
-            new_nodes = nodes[:rm] + nodes[rm + 1 :]
-            new_edges = [
-                EdgeGene(e.src - (1 if e.src > rm else 0), e.dst - (1 if e.dst > rm else 0), e.delay, e.etype, e.port)
-                for e in rem_e
-            ]
-            if GenesisGraphV7(tuple(new_nodes), tuple(new_edges)).is_connected:
-                nodes, edges = new_nodes, new_edges
+                    if dl_sum not in DELAY_CHOICES_V7 or (dl_sum == 0 and s >= d):
+                        exact_ok = False
+                        break
+                    rem_e.append(EdgeGene(s, d, dl_sum, ie.etype, oe.port))
+                if not exact_ok:
+                    break
+            if exact_ok:
+                new_nodes = nodes[:rm] + nodes[rm + 1 :]
+                new_edges = [
+                    EdgeGene(e.src - (1 if e.src > rm else 0), e.dst - (1 if e.dst > rm else 0), e.delay, e.etype, e.port)
+                    for e in rem_e
+                ]
+                if GenesisGraphV7(tuple(new_nodes), tuple(new_edges)).is_connected:
+                    nodes, edges = new_nodes, new_edges
 
         cand = GenesisGraphV7(tuple(nodes), tuple(edges))
         if cand.is_connected and cand.total_state_floats <= max_state:
