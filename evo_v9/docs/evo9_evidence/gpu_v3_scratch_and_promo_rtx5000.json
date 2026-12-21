@@ -1,0 +1,65 @@
+{
+  "device": "NVIDIA RTX 5000 Ada Generation Laptop GPU",
+  "scratch_runs": {
+    "init_closed_m0_6": {
+      "init_bias": -0.6000000238418579,
+      "final_bias": -0.6328,
+      "gate_weight_max_delta": 0.2349,
+      "step0_gate_grad_max": 0.00592,
+      "final_loss": 1.4642,
+      "eval_delayed_copy_acc": 0.5156,
+      "eval_scratch_writes_64x12": 25,
+      "full_vs_chunk_max_err": 0.0,
+      "delay_state_floats": 0,
+      "scratch_state_floats": 528,
+      "scratch_state_bytes": 2120
+    },
+    "init_open_p0_6": {
+      "init_bias": 0.6000000238418579,
+      "final_bias": 0.6933,
+      "gate_weight_max_delta": 0.10155,
+      "step0_gate_grad_max": 1e-06,
+      "final_loss": 0.0001,
+      "eval_delayed_copy_acc": 1.0,
+      "eval_scratch_writes_64x12": 64,
+      "full_vs_chunk_max_err": 0.0,
+      "delay_state_floats": 0,
+      "scratch_state_floats": 528,
+      "scratch_state_bytes": 2120
+    }
+  },
+  "launcher_r2_promo_k8": [
+    [
+      "top1",
+      "r2_top_r1"
+    ],
+    [
+      "top2",
+      "r2_top_r1"
+    ],
+    [
+      "top3",
+      "r2_top_r1"
+    ],
+    [
+      "top4",
+      "r2_top_r1"
+    ],
+    [
+      "reader",
+      "r2_top_reader"
+    ],
+    [
+      "sw",
+      "r2_top_switch"
+    ],
+    [
+      "feedback",
+      "r2_top_2pass"
+    ],
+    [
+      "rare",
+      "r2_cls_multi_ve"
+    ]
+  ]
+}

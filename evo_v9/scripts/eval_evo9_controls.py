@@ -280,7 +280,7 @@ def main() -> None:
     fb_results = [
         _train_and_eval("fb_1pass", g_1p, batches, wids, masks, tr_store, know_suite, know_store, swap_bench, device, args.steps),
         _train_and_eval("fb_2pass_enabled", g_2p, batches, wids, masks, tr_store, know_suite, know_store, swap_bench, device, args.steps),
-        _train_and_eval("fb_2pass_zero_ctrl", g_2p_ctrl, batches, wids, masks, tr_store, know_suite, know_store, swap_bench, device, args.steps),
+        _train_and_eval("fb_2pass_fwd_matched_zero_ctrl", g_2p_ctrl, batches, wids, masks, tr_store, know_suite, know_store, swap_bench, device, args.steps),
     ]
 
     # 4) Full 4.000 MiB (65,536 x 64 B, disjoint ROM/RAM) vs 512-slot Active-Cost & True Batch-1 Decode Timing!

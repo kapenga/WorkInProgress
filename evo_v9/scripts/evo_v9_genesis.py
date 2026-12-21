@@ -367,9 +367,34 @@ class GenesisGraphV9:
         return md
 
     @property
-    def total_state_floats(self) -> int:
+    def delay_state_floats(self) -> int:
+        """Persistent delay-history state floats (governed by `max_state`, e.g. 2,048 floats)."""
         md = self.delayed_node_max_delay
         return sum(self.nodes[u].dim * d for u, d in md.items())
+
+    @property
+    def total_state_floats(self) -> int:
+        """Alias for `delay_state_floats` (delay-history budget; scratch buffer is tracked separately!)."""
+        return self.delay_state_floats
+
+    @property
+    def has_reg_writer(self) -> bool:
+        return any(nd.op == "reg_write" for nd in self.nodes)
+
+    @property
+    def scratch_state_floats(self) -> int:
+        """Per-episode writable scratch FP32 elements (`16 * (16 + 16 + 1) = 528` floats) when `reg_write` is present."""
+        return SCRATCH_ACTIVE_SLOTS * (REG_KEY_DIM + REG_VAL_DIM + 1) if self.has_reg_writer else 0
+
+    @property
+    def scratch_state_bytes(self) -> int:
+        """Exact live bytes of per-episode scratch state (`528 * 4 B + 1 int64 cursor = 2,120 B`)."""
+        return (self.scratch_state_floats * 4 + 8) if self.has_reg_writer else 0
+
+    @property
+    def combined_live_state_bytes(self) -> int:
+        """Combined live recurrent bytes per row: FP32 delay histories + per-episode scratch + int64 cursor."""
+        return self.delay_state_floats * 4 + self.scratch_state_bytes
 
     @property
     def uses_register(self) -> bool:
@@ -811,20 +836,30 @@ class SparseRegisterReadV9(nn.Module):
             # Merge causal per-episode writable scratch (`t' < t`) if provided (overrides ROM on strong key match!)
             out_val = rom_val
             out_conf = rom_conf
-            has_scratch_any = torch.zeros((B, T), device=device, dtype=torch.bool)
+            has_scratch_hard = torch.zeros((B, T), device=device, dtype=torch.bool)
             if scratch_k is not None and scratch_v is not None and scratch_valid is not None:
                 # scratch_k: [B, K_s, 16], scratch_v: [B, K_s, 16], scratch_valid: [B, K_s]
-                has_valid_row = (scratch_valid.sum(dim=-1, keepdim=True) > 0.5)  # [B, 1]
-                has_scratch_any = has_valid_row.expand(B, T)
+                vld_f = scratch_valid.float()  # exact {0.0, 1.0} in forward; carries straight-through d(wg) in backward!
+                has_valid_row = (vld_f.sum(dim=-1, keepdim=True) > 0.5)  # [B, 1]
+                has_scratch_hard = has_valid_row.expand(B, T)
                 if bool(has_valid_row.any().item()):
                     sk_sim = torch.einsum("btd,bkd->btk", q_key, scratch_k.float())
-                    sk_sim = sk_sim.masked_fill(scratch_valid.unsqueeze(1) <= 0.5, -1e4)
-                    sk_w = F.softmax(sk_sim * 10.0, dim=-1) * (scratch_valid.unsqueeze(1) > 0.5).float()
-                    sk_best = sk_sim.amax(dim=-1, keepdim=True)
-                    sk_conf = torch.sigmoid((sk_best - 0.65) * 10.0) * has_valid_row.unsqueeze(1).float()
+                    sk_shift = (sk_sim - sk_sim.amax(dim=-1, keepdim=True)) * 10.0
+                    sk_exp = torch.exp(sk_shift) * vld_f.unsqueeze(1)
+                    sk_w = sk_exp / sk_exp.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+                    sk_sim_m = sk_sim.masked_fill(vld_f.unsqueeze(1) <= 0.5, -1.0)
+                    sk_best = sk_sim_m.amax(dim=-1, keepdim=True)
+                    has_mass = vld_f.sum(dim=-1, keepdim=True).clamp(0.0, 1.0).unsqueeze(1)
+                    sk_conf = torch.sigmoid((sk_best - 0.65) * 10.0) * has_mass * has_valid_row.unsqueeze(1).float()
                     sk_val = torch.einsum("btk,bkd->btd", sk_w, scratch_v.float())
                     out_val = (1.0 - sk_conf) * out_val + sk_conf * sk_val
                     out_conf = torch.maximum(out_conf, sk_conf)
+                if self.training and scratch_v.requires_grad:
+                    # Exact 0.0 in forward (invalid slots have sv == 0.0), first-order nonzero d/d(wg) in backward
+                    # so closed scratch gates (`wg < 0.5`) on empty slots receive credit from later reads!
+                    inv_mask = (1.0 - vld_f.detach()).unsqueeze(-1)  # [B, K_s, 1]
+                    closed_st_val = (scratch_v.float() * inv_mask).sum(dim=1, keepdim=True) / float(max(1, scratch_v.shape[1]))
+                    out_val = out_val + closed_st_val
 
             if stats_acc is not None and not capturing:
                 stats_acc["total_read_sites"] = stats_acc.get("total_read_sites", 0) + M
@@ -837,14 +872,18 @@ class SparseRegisterReadV9(nn.Module):
                     n_vg = int((phys_mask & (vg_mean < 0.25)).sum().item())
                     stats_acc["value_gated_reads"] = stats_acc.get("value_gated_reads", 0) + n_vg
 
-            # Strictly zero out inactive/legacy rows (zero bias leak -> exact 0.0 parity with store=None!)
-            active_any = (phys_mask | has_scratch_any).unsqueeze(-1).float()
+            # Strictly zero out bias on inactive/legacy rows (exact 0.0 parity with store=None!),
+            # while preserving the linear gradient path `F.linear(feat, W, None)` for closed-gate straight-through!
+            active_any_hard = (phys_mask | has_scratch_hard).unsqueeze(-1).float()
             found_flag = (out_conf > 0.5).float()
             bus_dec = torch.einsum("btd,vd->btv", out_val, self.pub_val_basis)
             feat = torch.cat((out_val, bus_dec, out_conf, found_flag), dim=-1)
-            y = self.out_proj(feat) * v_gate * active_any
+            y = F.linear(feat, self.out_proj.weight, None)
+            if self.out_proj.bias is not None:
+                y = y + self.out_proj.bias * active_any_hard
+            y = y * v_gate
             if self.bound == "rmsnorm" and self.norm is not None:
-                y = self.norm(y) * active_any
+                y = torch.where(active_any_hard > 0.5, self.norm(y), y)
             elif self.bound == "tanh_clamp":
                 y = 4.0 * torch.tanh(y / 4.0)
             y = y.to(dt)
@@ -1078,12 +1117,11 @@ class CompiledGenesisV9(nn.Module):
         self.max_delay = g.delayed_node_max_delay
         self.delayed_nodes = sorted(self.max_delay.keys())
         self.state_slices: list[tuple[int, int, int]] = [(u, self.max_delay[u], g.nodes[u].dim) for u in self.delayed_nodes]
+        self.delay_state_floats = g.delay_state_floats
         self.total_state_floats = g.total_state_floats
-        self.scratch_state_floats = (
-            SCRATCH_ACTIVE_SLOTS * (REG_KEY_DIM + REG_VAL_DIM + 1) + 1
-            if any(nd.op == "reg_write" for nd in g.nodes)
-            else 0
-        )
+        self.scratch_state_floats = g.scratch_state_floats
+        self.scratch_state_bytes = g.scratch_state_bytes
+        self.combined_live_state_bytes = g.combined_live_state_bytes
         self.uses_register = g.uses_register
         self.has_switchboard = g.has_switchboard
         self.has_2pass_feedback = g.has_2pass_feedback
@@ -1278,9 +1316,6 @@ class CompiledGenesisV9(nn.Module):
         # Per-episode tiny causal scratch buffer carried cleanly across streaming chunks (`init_state[1]`),
         # cloned on unpack so branched replays never alias parent state, and reset on fresh episodes (`init_state=None`)!
         has_writer = len(self.reg_write_mods) > 0
-        self.scratch_state_floats = (
-            SCRATCH_ACTIVE_SLOTS * (REG_KEY_DIM + REG_VAL_DIM + 1) + 1 if has_writer else 0
-        )
         if has_writer:
             prev_sc = init_state[1] if (init_state is not None and len(init_state) > 1 and isinstance(init_state[1], dict)) else None
             if prev_sc is not None:
@@ -1373,7 +1408,8 @@ class CompiledGenesisV9(nn.Module):
 
                         src_act = cur_t[self.fb_gene.src_node]
                         dst_prev = cur_t[self.fb_gene.dst_node]
-                        # Always execute fb_proj (+ fb_gate) so `fb_zero_ctrl` is tightly compute-matched!
+                        # Forward-matched zero-feedback control: computes both fb_proj and fb_gate in forward
+                        # before detaching and zeroing (saves backward work through fb_proj/fb_gate).
                         fb_raw = self.fb_proj(src_act)
                         if self.fb_gate is not None:
                             g_fb = torch.sigmoid(self.fb_gate(torch.cat((src_act, dst_prev), dim=-1)))
@@ -1415,20 +1451,26 @@ class CompiledGenesisV9(nn.Module):
                     if has_writer and pending_writes and sk is not None and sv is not None and svld is not None and s_ptr is not None:
                         b_ar = torch.arange(B, device=device)
                         for wk, wv, wg in pending_writes:
-                            # Closed-gate semantics (`wg < 0.5`): skip write cleanly — NEVER advance cursor or invalidate slots!
+                            # Exact hard forward decision `do_w = (wg >= 0.5)` + causal cursor `s_ptr`.
+                            # Differentiable straight-through `w_st` has exact value in {0.0, 1.0} in forward
+                            # and exact gradient `d(w_st)/d(wg) = 1.0` in backward for BOTH open AND closed gates
+                            # (including skipping a destructive overwrite on rollover!).
                             do_w = (wg >= 0.5)  # [B] bool
-                            if bool(do_w.any().item()):
+                            if self.training or bool(do_w.any().item()):
                                 slot_idx = s_ptr % SCRATCH_ACTIVE_SLOTS  # [B] per-row isolated cursor!
                                 sk = sk.clone()
                                 sv = sv.clone()
                                 svld = svld.clone()
-                                w_mask = do_w.unsqueeze(-1).float()
-                                st_valid = do_w.float() + (wg - wg.detach()) * do_w.float()
-                                sk[b_ar, slot_idx] = w_mask * wk + (1.0 - w_mask) * sk[b_ar, slot_idx]
-                                sv[b_ar, slot_idx] = w_mask * wv + (1.0 - w_mask) * sv[b_ar, slot_idx]
-                                svld[b_ar, slot_idx] = do_w.float() * st_valid + (1.0 - do_w.float()) * svld[b_ar, slot_idx]
+                                w_st = do_w.float() + (wg - wg.detach())  # [B] exact {0,1} fwd, grad = d(wg)
+                                w_st_v = w_st.unsqueeze(-1)               # [B, 1]
+                                old_k = sk[b_ar, slot_idx]
+                                old_v = sv[b_ar, slot_idx]
+                                old_vld = svld[b_ar, slot_idx]
+                                sk[b_ar, slot_idx] = w_st_v * wk + (1.0 - w_st_v) * old_k
+                                sv[b_ar, slot_idx] = w_st_v * wv + (1.0 - w_st_v) * old_v
+                                svld[b_ar, slot_idx] = w_st + (1.0 - w_st) * old_vld
                                 s_ptr = (s_ptr + do_w.long()) % SCRATCH_ACTIVE_SLOTS
-                                if stats_acc is not None:
+                                if stats_acc is not None and bool(do_w.any().item()):
                                     stats_acc["scratch_writes"] = stats_acc.get("scratch_writes", 0) + int(do_w.sum().item())
 
                 for u in self.core_order:

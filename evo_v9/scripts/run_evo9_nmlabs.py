@@ -425,15 +425,23 @@ def aggregate_complete_r2_v9(rows: list[dict], req_seeds: list[int], require_fin
         ws_rows = [r.get("world_swap_probe") for r in stable_grp if isinstance(r.get("world_swap_probe"), dict) and r["world_swap_probe"]]
         ws_agg = {}
         if ws_rows:
-            for wk in ("world_a_acc", "world_b_acc", "both_correct_frac", "answer_followed_swap_frac", "unchanged_stability", "disabled_reads_acc", "empty_store_acc", "shuffled_store_acc", "oracle_world_a_acc", "oracle_world_b_acc"):
+            for wk in (
+                "world_a_acc", "world_b_acc", "both_correct_frac", "answer_followed_swap_frac",
+                "unchanged_acc_a", "unchanged_acc_b", "unchanged_stability",
+                "disabled_reads_acc", "empty_store_acc", "shuffled_store_acc",
+                "oracle_world_a_acc", "oracle_world_b_acc",
+            ):
                 ws_agg[wk] = float(statistics.mean(float(w.get(wk, 0.0)) for w in ws_rows))
+            ws_agg["enabled_a_minus_disabled_a"] = round(ws_agg["world_a_acc"] - ws_agg["disabled_reads_acc"], 4)
 
         rt_rows = [r.get("reg_telemetry") for r in stable_grp if isinstance(r.get("reg_telemetry"), dict) and r["reg_telemetry"]]
         rt_agg = {}
         if rt_rows:
             for rk in (
                 "physical_read_frac", "skipped_read_frac", "value_gated_frac",
-                "bytes_read_per_tok", "materialized_gather_bytes_per_tok",
+                "reads_per_eval_pos", "bytes_read_per_tok", "materialized_gather_bytes_per_tok",
+                "bytes_read_per_site", "materialized_gather_bytes_per_site",
+                "pre_answer_bytes_per_pos", "post_answer_pad_bytes_per_pos",
                 "scratch_writes", "sw_bypass_frac",
                 "batch1_latency_ms", "batch1_decode_ms_per_tok", "prefill_16tok_ms_per_tok",
             ):
@@ -442,8 +450,14 @@ def aggregate_complete_r2_v9(rows: list[dict], req_seeds: list[int], require_fin
         mp_rows = [r.get("memory_probe") for r in stable_grp if isinstance(r.get("memory_probe"), dict) and r["memory_probe"]]
         mp_agg = {}
         if mp_rows:
-            for mk in ("swap_drop", "zero_drop", "persist_d9_32_swap_drop"):
-                mp_agg[mk] = float(statistics.mean(float(m.get(mk, 0.0)) for m in mp_rows))
+            for mk in (
+                "swap_drop", "zero_drop", "persist_d9_32_swap_drop",
+                "delay_swap_drop", "delay_zero_drop",
+                "scratch_swap_drop", "scratch_zero_drop",
+                "joint_swap_drop", "joint_zero_drop",
+            ):
+                if any(mk in m for m in mp_rows):
+                    mp_agg[mk] = float(statistics.mean(float(m.get(mk, 0.0)) for m in mp_rows))
 
         rec = {
             "id": cid,
@@ -483,6 +497,10 @@ def aggregate_complete_r2_v9(rows: list[dict], req_seeds: list[int], require_fin
             "parameters": int(rep.get("parameters", 0)),
             "active_parameters": int(rep.get("active_parameters", rep.get("parameters", 0))),
             "total_state_floats": int(rep.get("total_state_floats", g.total_state_floats)),
+            "delay_state_floats": int(rep.get("delay_state_floats", g.delay_state_floats)),
+            "scratch_state_floats": int(rep.get("scratch_state_floats", g.scratch_state_floats)),
+            "scratch_state_bytes": int(rep.get("scratch_state_bytes", g.scratch_state_bytes)),
+            "combined_live_state_bytes": int(rep.get("combined_live_state_bytes", g.combined_live_state_bytes)),
             "axes": axes,
             "world_swap_probe": ws_agg,
             "reg_telemetry": rt_agg,
@@ -682,9 +700,14 @@ def select_r2_promotions_v9(
     k_total: int = 8,
     max_per_root: int = 2,
 ) -> list[tuple[dict, str]]:
-    """Deficit-fair R1 -> R2 merit promotion using single-mix R1 score (`0.75 legacy + 0.25 know`) and protecting read-capable, zero-register, switchboard, 2-pass, and anatomy classes."""
+    """Coverage-aware, deficit-fair R1 -> R2 promotion (`0.75 legacy + 0.25 know`).
+
+    Counts specialist categories ALREADY covered by top merit picks and explicitly reserves slots
+    for all remaining uncovered specialist categories (`reader`, `knowledge`, `zero_register`,
+    `switchboard`, `2pass_feedback`) before filling remaining budget with merit & anatomy-deficit picks!
+    """
     pool = [r for r in r1_rows if r.get("stable") and r.get("kind") == "genesis_v9" and not r.get("audit_panel") and r["id"] not in already_r2]
-    if not pool:
+    if not pool or k_total <= 0:
         return []
     out: list[tuple[dict, str]] = []
     picked: set[str] = set()
@@ -702,31 +725,82 @@ def select_r2_promotions_v9(
             root_uses[rf] += 1
         out.append((r, role))
 
-    # 1) Top single-mix R1 score (`0.75 * legacy + 0.25 * know`)
     by_comb = sorted(pool, key=lambda r: (-_r1_combined_score(r), r["id"]))
+    best_know_val = max(float(r.get("rung1_know_mean", 0.0)) for r in pool)
+
+    # Specialist category definitions: (role_label, coverage_predicate, ranked_candidates)
+    spec_defs = [
+        (
+            "r2_top_reader",
+            lambda r: _is_read_capable(r),
+            sorted([r for r in pool if _is_read_capable(r)], key=lambda r: (-float(r.get("rung1_know_mean", 0.0)), -_r1_combined_score(r), r["id"])),
+        ),
+        (
+            "r2_top_know",
+            lambda r: float(r.get("rung1_know_mean", 0.0)) >= best_know_val - 1e-12,
+            sorted(pool, key=lambda r: (-float(r.get("rung1_know_mean", 0.0)), -_r1_combined_score(r), r["id"])),
+        ),
+        (
+            "r2_top_noreg",
+            lambda r: not r.get("uses_register"),
+            sorted([r for r in pool if not r.get("uses_register")], key=lambda r: (-_r1_combined_score(r), r["id"])),
+        ),
+        (
+            "r2_top_switch",
+            lambda r: bool(r.get("has_switchboard")),
+            sorted([r for r in pool if r.get("has_switchboard")], key=lambda r: (-_r1_combined_score(r), r["id"])),
+        ),
+        (
+            "r2_top_2pass",
+            lambda r: bool(r.get("has_2pass_feedback")),
+            sorted([r for r in pool if r.get("has_2pass_feedback")], key=lambda r: (-_r1_combined_score(r), r["id"])),
+        ),
+    ]
+
+    def _uncovered_specs_needed() -> int:
+        """How many specialist categories still lack coverage AND have an eligible unpicked candidate?"""
+        cur_rows = [r for r, _ in out]
+        # Account for overlap among remaining specialists (e.g., an unpicked reader that ALSO achieves best_know)
+        needed = 0
+        sim_rows = list(cur_rows)
+        sim_picked = set(picked)
+        sim_roots = Counter(root_uses)
+        for _role, pred, cands in spec_defs:
+            if any(pred(x) for x in sim_rows):
+                continue
+            for c in cands:
+                roots = set(c.get("root_founders") or [c["id"]])
+                if c["id"] not in sim_picked and all(sim_roots[rf] < max_per_root for rf in roots):
+                    sim_rows.append(c)
+                    sim_picked.add(c["id"])
+                    for rf in roots:
+                        sim_roots[rf] += 1
+                    needed += 1
+                    break
+        return needed
+
+    # 1) Merit winners (`r2_top_r1`), dynamically reserving exact room for ALL uncovered specialist categories!
+    max_merit = max(1, k_total // 2)
     for r in by_comb:
-        if len(out) >= max(1, k_total // 2):
+        if len(out) >= max_merit:
+            break
+        if len(out) + _uncovered_specs_needed() >= k_total:
             break
         if _can(r):
             _pick(r, "r2_top_r1")
 
-    # 2) Guaranteed slots: best Read-Capable Knowledge R1, best Overall Knowledge R1, best Zero-Register R1, best Switchboard R1, best 2-Pass R1
-    specials = [
-        ("r2_top_reader", sorted([r for r in pool if _is_read_capable(r)], key=lambda r: (-float(r.get("rung1_know_mean", 0.0)), -_r1_combined_score(r), r["id"]))),
-        ("r2_top_know", sorted(pool, key=lambda r: (-float(r.get("rung1_know_mean", 0.0)), -_r1_combined_score(r), r["id"]))),
-        ("r2_top_noreg", sorted([r for r in pool if not r.get("uses_register")], key=lambda r: (-_r1_combined_score(r), r["id"]))),
-        ("r2_top_switch", sorted([r for r in pool if r.get("has_switchboard")], key=lambda r: (-_r1_combined_score(r), r["id"]))),
-        ("r2_top_2pass", sorted([r for r in pool if r.get("has_2pass_feedback")], key=lambda r: (-_r1_combined_score(r), r["id"]))),
-    ]
-    for role, sp in specials:
+    # 2) Fill every uncovered specialist category (skipping categories already covered by picked winners!)
+    for role, pred, cands in spec_defs:
         if len(out) >= k_total:
             break
-        for r in sp:
+        if any(pred(x) for x, _ in out):
+            continue
+        for r in cands:
             if _can(r):
                 _pick(r, role)
                 break
 
-    # 3) Fill remaining slots by anatomy deficit fairness
+    # 3) Fill remaining slots by anatomy deficit fairness, then any leftover merit picks
     by_cls: dict[str, list[dict]] = defaultdict(list)
     for r in by_comb:
         by_cls[r.get("anatomy_class", "?")].append(r)
@@ -747,6 +821,12 @@ def select_r2_promotions_v9(
                 break
         if not picked_any:
             break
+
+    for r in by_comb:
+        if len(out) >= k_total:
+            break
+        if _can(r):
+            _pick(r, "r2_top_r1")
 
     return out
 
@@ -1133,10 +1213,14 @@ def build_finalist_manifest_v9(
         for rf in set(r.get("root_founders") or [r["id"]]):
             root_uses[rf] += 1
         ws = r.get("world_swap_probe") or {}
-        demo_swap = bool(
-            _is_read_capable(r)
-            and float(ws.get("both_correct_frac", 0.0)) > float(ws.get("disabled_reads_acc", 0.0)) + 0.05
-        )
+        both = float(ws.get("both_correct_frac", 0.0))
+        wa = float(ws.get("world_a_acc", 0.0))
+        dis = float(ws.get("disabled_reads_acc", 0.0))
+        unch_a = float(ws.get("unchanged_acc_a", 0.0))
+        unch_b = float(ws.get("unchanged_acc_b", 0.0))
+        unch_stab = float(ws.get("unchanged_stability", 0.0))
+        lift_a = wa - dis  # Matched single-world lift (enabled A minus disabled A; never subtract single-world from BOTH!)
+        demo_swap = bool(_is_read_capable(r) and both >= 0.15 and lift_a >= 0.10)
         selected.append({
             "id": r["id"],
             "kind": "genesis_v9",
@@ -1148,6 +1232,10 @@ def build_finalist_manifest_v9(
             "uses_register": bool(r["uses_register"]),
             "n_reg_reads": int(r.get("anatomy", {}).get("n_reg_reads", 0)),
             "demonstrated_swap_reader": demo_swap,
+            "dev_swap_both": round(both, 4),
+            "dev_enabled_a_minus_disabled_a": round(lift_a, 4),
+            "dev_unchanged_acc": round(0.5 * (unch_a + unch_b), 4),
+            "dev_unchanged_stability": round(unch_stab, 4),
             "has_switchboard": bool(r["has_switchboard"]),
             "has_2pass_feedback": bool(r["has_2pass_feedback"]),
             "anatomy_class": r["anatomy_class"],
@@ -1162,9 +1250,13 @@ def build_finalist_manifest_v9(
     def _reader_rank_key(r: dict):
         ws = r.get("world_swap_probe") or {}
         both = float(ws.get("both_correct_frac", 0.0))
+        wa = float(ws.get("world_a_acc", 0.0))
         dis = float(ws.get("disabled_reads_acc", 0.0))
-        demo = 1 if (both > dis + 0.05) else 0
-        return (-demo, -(both - dis), -both, -r["quality_q"], r["id"])
+        unch_acc = 0.5 * (float(ws.get("unchanged_acc_a", 0.0)) + float(ws.get("unchanged_acc_b", 0.0)))
+        unch_stab = float(ws.get("unchanged_stability", 0.0))
+        lift_a = wa - dis
+        demo = 1 if (both >= 0.15 and lift_a >= 0.10) else 0
+        return (-demo, -both, -unch_acc, -unch_stab, -lift_a, -r["quality_q"], r["id"])
 
     # 1) Guaranteed diversity finalists (always represented if present in confirmed R2!)
     guaranteed = [
@@ -1222,8 +1314,8 @@ def main() -> None:
     ap.add_argument("--r0-seed", type=int, default=3101)
     ap.add_argument("--r1-seed", type=int, default=3101)
     ap.add_argument("--r2-seeds", type=int, nargs="+", default=[3201, 3202])
-    ap.add_argument("--confirm-seeds", type=int, nargs="+", default=[3601, 3602])
-    ap.add_argument("--test-seed-offset", type=int, default=120000)
+    ap.add_argument("--confirm-seeds", type=int, nargs="+", default=[3701, 3702])
+    ap.add_argument("--test-seed-offset", type=int, default=150000)
     ap.add_argument("--max-state", type=int, default=2048)
     ap.add_argument("--primitive-lib", type=str, default="evo9", choices=("evo9", "extended", "core"))
     ap.add_argument("--arena-mix", type=str, default="v5_reasoning")

@@ -961,8 +961,9 @@ def build_or_load_stream_v9(
         cache_dir, seed=seed, steps=steps, batch_size=batch_size, arena_mix=arena_mix
     )
 
-    # 2. Build disjoint training worlds (seed-isolated from dev 930k, test 960k, smoke 990k!)
-    train_base = 800_000 + (seed % 10_000) * 10
+    # 2. Build strictly disjoint 64-world blocks per training seed (`200k..840k`, 0 overlap between
+    # adjacent seeds like 3201/3202 and strictly isolated from train-eval 900k, dev 930k, test 960k+, smoke 990k!)
+    train_base = 200_000 + (seed % 10_000) * 64
     n_know_per_batch = max(1, int(round(batch_size * know_frac)))
     rng = random.Random(train_base + 55)
 
@@ -987,7 +988,7 @@ def build_or_load_stream_v9(
     )
 
     # Versioned cache key carrying tokens, world_ids, AND explicit knowledge loss masks!
-    tag = f"v92masked_s{seed}_st{steps}_b{batch_size}_kf{int(round(100*know_frac))}_w{n_train_worlds}_{arena_mix}"
+    tag = f"v93masked_s{seed}_st{steps}_b{batch_size}_kf{int(round(100*know_frac))}_w{n_train_worlds}_{arena_mix}"
     tok_p = cache_dir / f"{tag}_tok.npy"
     wid_p = cache_dir / f"{tag}_wid.npy"
     msk_p = cache_dir / f"{tag}_msk.npy"

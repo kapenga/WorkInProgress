@@ -49,7 +49,9 @@ from evo_v9_worker import (
     MAX_SAFE_STATE_V9,
     build_worker_optimizer_v9,
     compute_mixed_ce_loss_v9,
+    eval_memory_interventions_v9,
     eval_world_swap_test_v9,
+    evaluate_knowledge_suite_v9,
 )
 from evo_v9_worlds import (
     REG_RAM_SLOTS,
@@ -833,7 +835,11 @@ class Evo9NMLabsTests(unittest.TestCase):
             "rung1_legacy_mean": 0.30, "rung1_know_mean": 0.50, "rung1_mean": 0.75 * 0.30 + 0.25 * 0.50,
             "anatomy": {"n_reg_reads": 1, "n_reg_writes": 0, "anatomy_class": "single_vector_recurrent"},
             "root_founders": ["real_reader"], "quality_q": 0.32, "fitness": 0.32,
-            "world_swap_probe": {"both_correct_frac": 0.60, "disabled_reads_acc": 0.10},
+            "world_swap_probe": {
+                "world_a_acc": 0.65, "world_b_acc": 0.62, "both_correct_frac": 0.60,
+                "disabled_reads_acc": 0.10, "unchanged_acc_a": 0.55, "unchanged_acc_b": 0.55,
+                "unchanged_stability": 0.85,
+            },
         })
         self.assertFalse(_is_read_capable(r_wo))
         self.assertTrue(_is_read_capable(r_rd))
@@ -911,13 +917,14 @@ class Evo9NMLabsTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-        # 2) Smoke split uses strictly disjoint legacy & knowledge seeds from production dev and test!
+        # 2) Smoke split uses strictly disjoint legacy & knowledge seeds from dev and arbitrary test-only offset!
+        #    (Uses test-only arbitrary offset 2300456 so production holdout offset 150000 is NEVER instantiated in tests!)
         leg_smoke = build_eval_suite_v5(final=False, n_per_task=8, arena_mix="v5_reasoning", seed_offset=compute_legacy_eval_offset_v9("smoke", False, 0))
         leg_dev = build_eval_suite_v5(final=False, n_per_task=8, arena_mix="v5_reasoning", seed_offset=compute_legacy_eval_offset_v9("dev", False, 0))
-        leg_test = build_eval_suite_v5(final=True, n_per_task=8, arena_mix="v5_reasoning", seed_offset=compute_legacy_eval_offset_v9("test", True, 120000))
+        leg_test = build_eval_suite_v5(final=True, n_per_task=8, arena_mix="v5_reasoning", seed_offset=compute_legacy_eval_offset_v9("test", True, 2300456))
         know_smoke, _, _ = build_knowledge_suite_v9(split="smoke", n_per_task=8, seed_offset=0)
         know_dev, _, _ = build_knowledge_suite_v9(split="dev", n_per_task=8, seed_offset=0)
-        know_test, _, _ = build_knowledge_suite_v9(split="test", n_per_task=8, seed_offset=120000)
+        know_test, _, _ = build_knowledge_suite_v9(split="test", n_per_task=8, seed_offset=2300456)
         first_leg_k = next(iter(leg_smoke.keys()))
         self.assertFalse(bool((leg_smoke[first_leg_k]["tokens"] == leg_dev[first_leg_k]["tokens"]).all()))
         self.assertFalse(bool((leg_smoke[first_leg_k]["tokens"] == leg_test[first_leg_k]["tokens"]).all()))
@@ -925,6 +932,227 @@ class Evo9NMLabsTests(unittest.TestCase):
         self.assertFalse(bool((know_smoke["know_direct"]["tokens"] == know_dev["know_direct"]["tokens"]).all()))
         self.assertFalse(bool((know_smoke["know_direct"]["tokens"] == know_test["know_direct"]["tokens"]).all()))
         self.assertFalse(bool((know_dev["know_direct"]["tokens"] == know_test["know_direct"]["tokens"]).all()))
+
+    def test_scratch_gate_credit_assignment_rollover_and_routed_reader(self) -> None:
+        dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        # Pure memory-only writer: ZERO writer-to-output shortcut, fixed key, loss ONLY on later reads!
+        g_mem = GenesisGraphV9(
+            nodes=(
+                NodeGeneV8(64, "input", "none", "zeros"),
+                NodeGeneV8(64, "reg_write", "none", "zeros"),
+                NodeGeneV8(64, "reg_read", "none", "zeros"),
+                NodeGeneV8(64, "output", "none", "zeros"),
+            ),
+            edges=(
+                EdgeGeneV8(0, 1, 0, "linear", 0),
+                EdgeGeneV8(0, 1, 0, "scale", 1),
+                EdgeGeneV8(0, 1, 0, "direct", 2),
+                EdgeGeneV8(0, 2, 0, "linear", 0),
+                EdgeGeneV8(2, 3, 0, "linear", 0),
+            ),
+        )
+        self.assertEqual(g_mem.delay_state_floats, 0)
+        self.assertEqual(g_mem.scratch_state_floats, 528)
+        self.assertEqual(g_mem.scratch_state_bytes, 2120)
+        self.assertEqual(g_mem.combined_live_state_bytes, 2120)
+
+        for mode_name, bias_val, seq_len, exp_writes in [
+            ("open_fresh", 1.0, 8, 16),
+            ("closed_empty", -1.0, 8, 0),
+            ("open_rollover", 1.0, 20, 40),
+            ("closed_rollover", -1.0, 20, 0),
+        ]:
+            net = build_model_v9(g_mem, seed=11, device=dev)
+            wr = net.reg_write_mods["1"]
+            with torch.no_grad():
+                # Fixed key (non-trainable) so gate credit MUST come from retrieved value / validity!
+                wr.k_proj.weight.zero_()
+                wr.k_proj.bias.fill_(1.0)
+                wr.k_proj.weight.requires_grad_(False)
+                wr.k_proj.bias.requires_grad_(False)
+                wr.g_proj.weight.zero_()
+                wr.g_proj.bias.fill_(bias_val)
+            _, opt = build_worker_optimizer_v9(net, lr=1e-2, use_graph=False, device=dev)
+            toks = torch.arange(2 * seq_len, device=dev).view(2, seq_len) % 64
+            # Pre-seed an occupied slot for closed_rollover to test skipping an overwrite!
+            init_st = None
+            if mode_name == "closed_rollover":
+                with torch.no_grad():
+                    wr.g_proj.bias.fill_(2.0)
+                    _, init_st = net.forward_logits(toks[:, :16], return_final_state=True)
+                    wr.g_proj.bias.fill_(bias_val)
+
+            net.train()
+            opt.zero_grad(set_to_none=True)
+            logits, st_end, diag = net.forward_logits(toks, init_state=init_st, return_diag=True, return_final_state=True)
+            self.assertEqual(diag["reg_stats"].get("scratch_writes", 0), exp_writes, msg=mode_name)
+            # Loss ONLY on the final read position!
+            loss = F.cross_entropy(logits[:, -1], toks[:, -1])
+            loss.backward()
+            g_grad = wr.g_proj.weight.grad
+            self.assertIsNotNone(g_grad, msg=f"{mode_name}: gate grad is None")
+            self.assertTrue(bool(torch.isfinite(g_grad).all().item()), msg=mode_name)
+            self.assertGreater(float(g_grad.abs().max().item()), 1e-6, msg=mode_name)
+            w_before = wr.g_proj.weight.detach().clone()
+            opt.step()
+            self.assertGreater(float((wr.g_proj.weight.detach() - w_before).abs().max().item()), 1e-5, msg=mode_name)
+
+        # Composition with routed Switchboard reader + exact full vs chunked equality!
+        g_sw_rw = GenesisGraphV9(
+            nodes=(
+                NodeGeneV8(64, "input", "none", "zeros"),
+                NodeGeneV8(64, "reg_write", "none", "zeros"),
+                NodeGeneV8(64, "add", "none", "zeros"),
+                NodeGeneV8(64, "output", "none", "zeros"),
+            ),
+            edges=(
+                EdgeGeneV8(0, 1, 0, "linear", 0),
+                EdgeGeneV8(0, 1, 0, "scale", 1),
+                EdgeGeneV8(0, 1, 0, "direct", 2),
+                EdgeGeneV8(0, 2, 0, "linear", 0),
+                EdgeGeneV8(2, 3, 0, "linear", 0),
+            ),
+            switchboards=(SwitchboardGeneV9(2, ("identity", "reg_read"), 64),),
+        )
+        net_sw = build_model_v9(g_sw_rw, seed=17, device=dev)
+        wr_sw = net_sw.reg_write_mods["1"]
+        with torch.no_grad():
+            wr_sw.g_proj.weight.zero_()
+            wr_sw.g_proj.bias.fill_(1.0)
+        toks_sw = torch.arange(24, device=dev).view(2, 12) % 64
+        net_sw.train()
+        l_sw = net_sw.forward_logits(toks_sw, forced_branch=1)
+        F.cross_entropy(l_sw[:, -1], toks_sw[:, -1]).backward()
+        self.assertIsNotNone(wr_sw.g_proj.weight.grad)
+        self.assertGreater(float(wr_sw.g_proj.weight.grad.abs().max().item()), 1e-6)
+        with torch.no_grad():
+            net_sw.eval()
+            l_full = net_sw.forward_logits(toks_sw, forced_branch=1)
+            l_p1, st_p1 = net_sw.forward_logits(toks_sw[:, :6], forced_branch=1, return_final_state=True)
+            l_p2 = net_sw.forward_logits(toks_sw[:, 5:11], init_state=st_p1, forced_branch=1)
+            self.assertLess(float((l_full - torch.cat((l_p1, l_p2), dim=1)).abs().max().item()), 1e-5)
+
+    def test_r2_promotion_budget_disjoint_overlapping_and_root_caps(self) -> None:
+        from collections import Counter as _Ctr
+
+        # 1) Astra's exact 10-candidate pool at budget 8: BOTH feedback AND rare anatomy deficit MUST be selected!
+        pool_astra = []
+        for i, name in enumerate(["top1", "top2", "top3", "top4", "reader", "knowledge", "noreg", "sw", "feedback", "rare"]):
+            pool_astra.append({
+                "id": name, "stable": True, "kind": "genesis_v9",
+                "anatomy_class": "multi_vector_recurrent" if name == "rare" else "single_vector_recurrent",
+                "uses_register": name == "reader", "has_switchboard": name == "sw", "has_2pass_feedback": name == "feedback",
+                "anatomy": {"n_reg_reads": int(name == "reader")},
+                "rung1_know_mean": 0.25 if name in ("reader", "knowledge") else 0.10,
+                "rung1_legacy_mean": 0.90 - 0.06 * i,
+            })
+        picks8 = [r["id"] for r, _ in select_r2_promotions_v9(pool_astra, set(), _Ctr(), k_total=8)]
+        self.assertEqual(len(picks8), 8)
+        self.assertIn("feedback", picks8)
+        self.assertIn("reader", picks8)
+        self.assertIn("sw", picks8)
+        self.assertIn("rare", picks8)
+
+        # 2) Worst-case 100% disjoint specialists (top merit are write-only reg graphs): ALL 5 specialists fit in budget 8!
+        pool_disj = []
+        for i in range(4):
+            pool_disj.append({
+                "id": f"m{i}", "stable": True, "kind": "genesis_v9", "anatomy_class": "single_vector_recurrent",
+                "uses_register": True, "has_switchboard": False, "has_2pass_feedback": False,
+                "anatomy": {"n_reg_reads": 0}, "rung1_know_mean": 0.10, "rung1_legacy_mean": 0.90 - 0.02 * i,
+            })
+        for nm, ureg, nrd, sw, fb, kn in [
+            ("sp_reader", True, 1, False, False, 0.20),
+            ("sp_know", True, 0, False, False, 0.40),
+            ("sp_noreg", False, 0, False, False, 0.10),
+            ("sp_sw", True, 0, True, False, 0.10),
+            ("sp_fb", True, 0, False, True, 0.10),
+        ]:
+            pool_disj.append({
+                "id": nm, "stable": True, "kind": "genesis_v9", "anatomy_class": "single_vector_recurrent",
+                "uses_register": ureg, "has_switchboard": sw, "has_2pass_feedback": fb,
+                "anatomy": {"n_reg_reads": nrd}, "rung1_know_mean": kn, "rung1_legacy_mean": 0.30,
+            })
+        picks_disj = [r["id"] for r, _ in select_r2_promotions_v9(pool_disj, set(), _Ctr(), k_total=8)]
+        self.assertEqual(len(picks_disj), 8)
+        for req in ("sp_reader", "sp_know", "sp_noreg", "sp_sw", "sp_fb"):
+            self.assertIn(req, picks_disj)
+
+        # 3) Overlapping categories + shared-root cap (`max_per_root = 2`)!
+        pool_ov = [
+            {
+                "id": "star_all", "stable": True, "kind": "genesis_v9", "anatomy_class": "single_vector_recurrent",
+                "uses_register": True, "has_switchboard": True, "has_2pass_feedback": True,
+                "anatomy": {"n_reg_reads": 1}, "rung1_know_mean": 0.50, "rung1_legacy_mean": 0.95,
+                "root_founders": ["root_A"],
+            },
+        ]
+        for i in range(6):
+            pool_ov.append({
+                "id": f"famA_{i}", "stable": True, "kind": "genesis_v9", "anatomy_class": "single_vector_recurrent",
+                "uses_register": False, "has_switchboard": False, "has_2pass_feedback": False,
+                "anatomy": {"n_reg_reads": 0}, "rung1_know_mean": 0.10, "rung1_legacy_mean": 0.85 - 0.01 * i,
+                "root_founders": ["root_A"],
+            })
+        for i in range(4):
+            pool_ov.append({
+                "id": f"famB_{i}", "stable": True, "kind": "genesis_v9", "anatomy_class": "dual_vector_recurrent",
+                "uses_register": False, "has_switchboard": False, "has_2pass_feedback": False,
+                "anatomy": {"n_reg_reads": 0}, "rung1_know_mean": 0.10, "rung1_legacy_mean": 0.50 - 0.01 * i,
+                "root_founders": [f"root_B{i}"],
+            })
+        picks_ov = select_r2_promotions_v9(pool_ov, set(), _Ctr(), k_total=6, max_per_root=2)
+        root_counts = _Ctr(rf for r, _ in picks_ov for rf in (r.get("root_founders") or [r["id"]]))
+        self.assertLessEqual(root_counts["root_A"], 2)
+        self.assertEqual(len(picks_ov), 6)
+
+    def test_register_cost_denominator_memory_interventions_and_disjoint_train_worlds(self) -> None:
+        # 1) Register bytes/tok denominator uses total evaluated positions (scales 2x for 2 heads; per-site stays 1x;
+        #    pre-answer cost separated from trailing PAD cost)!
+        suite, pack, _ = build_knowledge_suite_v9(split="smoke", n_per_task=4)
+        dev_pack = pack.to_device(torch.device("cpu"))
+        tels = []
+        for count in (1, 2):
+            ns = tuple(NodeGeneV8(64, op, "none", "zeros") for op in ["input"] + ["reg_read"] * count + ["output"])
+            es = tuple(e for u in range(1, count + 1) for e in (EdgeGeneV8(0, u, 0, "linear", 0), EdgeGeneV8(u, count + 1, 0, "linear", 0)))
+            net = build_model_v9(GenesisGraphV9(ns, es), seed=44, device=torch.device("cpu"))
+            _, tel = evaluate_knowledge_suite_v9(net, suite, dev_pack, torch.device("cpu"), tasks=("know_direct",))
+            tels.append(tel)
+        n_pos = suite["know_direct"]["tokens"].size
+        self.assertAlmostEqual(tels[0]["bytes_read_per_tok"], tels[0]["bytes_read"] / n_pos, places=1)
+        self.assertAlmostEqual(tels[1]["bytes_read_per_tok"], tels[1]["bytes_read"] / n_pos, places=1)
+        self.assertAlmostEqual(tels[1]["bytes_read_per_tok"], 2.0 * tels[0]["bytes_read_per_tok"], places=1)
+        self.assertAlmostEqual(tels[1]["bytes_read_per_site"], tels[0]["bytes_read_per_site"], places=1)
+        self.assertGreater(tels[0]["post_answer_pad_positions"], 0)
+        self.assertLess(tels[0]["pre_answer_bytes_read"], tels[0]["bytes_read"])
+
+        # 2) Separate delay-only, scratch-only, and joint memory interventions execute cleanly on scratch-only graph!
+        from evo_v5_reasoning_domains import build_eval_suite_v5
+        leg_sm = build_eval_suite_v5(final=False, n_per_task=4, arena_mix="v5_reasoning", seed_offset=700000)
+        g_scr = GenesisGraphV9(
+            nodes=(NodeGeneV8(64, "input"), NodeGeneV8(64, "reg_write"), NodeGeneV8(64, "reg_read"), NodeGeneV8(64, "output")),
+            edges=(EdgeGeneV8(0, 1, 0, "linear", 0), EdgeGeneV8(0, 1, 0, "scale", 1), EdgeGeneV8(0, 1, 0, "direct", 2), EdgeGeneV8(0, 2, 0, "linear", 0), EdgeGeneV8(2, 3, 0, "linear", 0)),
+        )
+        net_scr = build_model_v9(g_scr, seed=11, device=torch.device("cpu"))
+        mp = eval_memory_interventions_v9(net_scr, leg_sm, torch.device("cpu"), max_rows=4)
+        self.assertEqual(mp["intervention_scope"], "delay_only_plus_scratch_and_joint")
+        for k_m in ("delay_swap_drop", "scratch_swap_drop", "joint_swap_drop", "delay_zero_drop", "scratch_zero_drop", "joint_zero_drop"):
+            self.assertIn(k_m, mp)
+
+        # 3) Adjacent training seeds (3201 vs 3202) use strictly disjoint 32-world seed blocks!
+        tmp = Path(tempfile.mkdtemp(prefix="evo9_disj_tr_"))
+        try:
+            _, _, _, pk1, _ = build_or_load_stream_v9(tmp, seed=3201, steps=1, batch_size=32)
+            _, _, _, pk2, _ = build_or_load_stream_v9(tmp, seed=3202, steps=1, batch_size=32)
+            # Zero identical world key tensors across the 32 worlds of seed 3201 vs seed 3202!
+            same_worlds = 0
+            for i in range(pk1.keys.shape[0]):
+                for j in range(pk2.keys.shape[0]):
+                    if bool((pk1.keys[i] == pk2.keys[j]).all()):
+                        same_worlds += 1
+            self.assertEqual(same_worlds, 0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

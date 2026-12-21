@@ -125,6 +125,10 @@ def _build_organism_v9(job: dict, seed: int, device: torch.device):
             },
             "diagram": str(job.get("diagram", g6.short_summary())),
             "total_state_floats": int(g6.total_state_floats),
+            "delay_state_floats": int(g6.total_state_floats),
+            "scratch_state_floats": 0,
+            "scratch_state_bytes": 0,
+            "combined_live_state_bytes": int(g6.total_state_floats) * 4,
             "eval_genome": g6,
         }
         return net, meta
@@ -144,6 +148,10 @@ def _build_organism_v9(job: dict, seed: int, device: torch.device):
         "anatomy": an,
         "diagram": graph_diagram_v9(g9),
         "total_state_floats": int(g9.total_state_floats),
+        "delay_state_floats": int(g9.delay_state_floats),
+        "scratch_state_floats": int(g9.scratch_state_floats),
+        "scratch_state_bytes": int(g9.scratch_state_bytes),
+        "combined_live_state_bytes": int(g9.combined_live_state_bytes),
         "eval_genome": g9,
     }
     return net, meta
@@ -211,6 +219,10 @@ def _abort_row_v9(
         "parameters": int(param_count),
         "active_parameters": int(meta.get("active_params", param_count)),
         "total_state_floats": int(meta["total_state_floats"]),
+        "delay_state_floats": int(meta.get("delay_state_floats", meta["total_state_floats"])),
+        "scratch_state_floats": int(meta.get("scratch_state_floats", 0)),
+        "scratch_state_bytes": int(meta.get("scratch_state_bytes", 0)),
+        "combined_live_state_bytes": int(meta.get("combined_live_state_bytes", int(meta["total_state_floats"]) * 4)),
         "stream_hash": stream_hash,
         "seconds": float(seconds),
         "wave_slots": int(max(1, wave_slots)),
@@ -268,9 +280,12 @@ def evaluate_knowledge_suite_v9(
     nonfin = False
     first_bad: str | None = None
     agg_reg: dict[str, float] = defaultdict(float)
+    pre_reg: dict[str, float] = defaultdict(float)
     sw_counts_sum: list[int] | None = None
     tot_bpt_nats = 0.0
     tot_bpt_n = 0
+    total_eval_positions = 0
+    pre_answer_positions = 0
 
     for name in tasks:
         item = know_suite.get(name)
@@ -290,6 +305,7 @@ def evaluate_knowledge_suite_v9(
             bt = torch.as_tensor(toks_np[s:e], device=device, dtype=torch.long)
             bm = torch.as_tensor(mask_np[s:e], device=device, dtype=torch.bool)
             bw = torch.as_tensor(wids_np[s:e], device=device, dtype=torch.long)
+            total_eval_positions += int(bt.numel())
             logits, diag = _call_forward_v9(
                 net, bt, world_store, bw, return_diag=True,
                 disable_reads=disable_reads, disable_feedback=disable_feedback,
@@ -303,7 +319,7 @@ def evaluate_knowledge_suite_v9(
             elif math.isfinite(max_psi):
                 max_psi = max(max_psi, cur_psi)
 
-            # Aggregate register & switchboard telemetry
+            # Aggregate register & switchboard telemetry (full 64-tok evaluated sequences)
             rstat = diag.get("reg_stats", {})
             for rk, rv in rstat.items():
                 if rk == "sw_branch_counts" and isinstance(rv, list):
@@ -313,6 +329,25 @@ def evaluate_knowledge_suite_v9(
                         sw_counts_sum = [a + b for a, b in zip(sw_counts_sum, rv)]
                 elif isinstance(rv, (int, float)):
                     agg_reg[rk] += float(rv)
+
+            # Separate pre-answer work from trailing PAD work (exact causal prefix up through answer token!)
+            nz_pos = bm.nonzero(as_tuple=False)
+            if nz_pos.numel() > 0:
+                ans_cut = int(nz_pos[:, 1].max().item()) + 1
+                pre_answer_positions += int(bt.shape[0] * ans_cut)
+                if getattr(net, "uses_register", False) and ans_cut < bt.shape[1]:
+                    _, pre_diag = _call_forward_v9(
+                        net, bt[:, :ans_cut], world_store, bw, return_diag=True,
+                        disable_reads=disable_reads, disable_feedback=disable_feedback,
+                    )
+                    pr = pre_diag.get("reg_stats", {})
+                    for rk in ("physical_reads", "bytes_read", "materialized_gather_bytes", "total_read_sites"):
+                        if isinstance(pr.get(rk), (int, float)):
+                            pre_reg[rk] += float(pr[rk])
+                else:
+                    for rk in ("physical_reads", "bytes_read", "materialized_gather_bytes", "total_read_sites"):
+                        if isinstance(rstat.get(rk), (int, float)):
+                            pre_reg[rk] += float(rstat[rk])
 
             # Restricted-token accuracy & full-vocab NLL on target mask
             flat_l = logits.reshape(-1, logits.shape[-1])
@@ -331,24 +366,44 @@ def evaluate_knowledge_suite_v9(
 
         task_acc[name] = float(hits / max(1, cnt))
 
+    tot_pos = max(1.0, float(total_eval_positions))
+    pre_pos = max(1.0, float(pre_answer_positions))
+    pad_pos = max(1.0, float(max(0, total_eval_positions - pre_answer_positions)))
     tot_sites = max(1.0, agg_reg.get("total_read_sites", 0.0))
     phys = agg_reg.get("physical_reads", 0.0)
+    tot_bytes = agg_reg.get("bytes_read", 0.0)
+    tot_mat = agg_reg.get("materialized_gather_bytes", 0.0)
+    pre_bytes = pre_reg.get("bytes_read", 0.0)
+    pad_bytes = max(0.0, tot_bytes - pre_bytes)
     reg_telem = {
         "max_abs_psi": max_psi,
         "nonfinite": nonfin,
         "first_bad_task": first_bad,
         "know_bpt": float(tot_bpt_nats / (max(1, tot_bpt_n) * math.log(2.0))),
+        "total_eval_positions": int(total_eval_positions),
+        "pre_answer_positions": int(pre_answer_positions),
+        "post_answer_pad_positions": int(max(0, total_eval_positions - pre_answer_positions)),
+        "total_read_sites": int(agg_reg.get("total_read_sites", 0.0)),
         "physical_reads": int(phys),
         "skipped_reads": int(agg_reg.get("skipped_reads", 0.0)),
         "value_gated_reads": int(agg_reg.get("value_gated_reads", 0.0)),
-        "bytes_read": int(agg_reg.get("bytes_read", 0.0)),
-        "materialized_gather_bytes": int(agg_reg.get("materialized_gather_bytes", 0.0)),
+        "bytes_read": int(tot_bytes),
+        "materialized_gather_bytes": int(tot_mat),
+        "pre_answer_bytes_read": int(pre_bytes),
+        "post_answer_pad_bytes_read": int(pad_bytes),
         "scratch_writes": int(agg_reg.get("scratch_writes", 0.0)),
         "physical_read_frac": round(float(phys / tot_sites), 4) if agg_reg.get("total_read_sites", 0.0) > 0 else 0.0,
+        "reads_per_eval_pos": round(float(phys / tot_pos), 4) if total_eval_positions > 0 else 0.0,
         "skipped_read_frac": round(float(agg_reg.get("skipped_reads", 0.0) / tot_sites), 4) if agg_reg.get("total_read_sites", 0.0) > 0 else 0.0,
         "value_gated_frac": round(float(agg_reg.get("value_gated_reads", 0.0) / max(1.0, phys)), 4) if phys > 0 else 0.0,
-        "bytes_read_per_tok": round(float(agg_reg.get("bytes_read", 0.0) / tot_sites), 1) if agg_reg.get("total_read_sites", 0.0) > 0 else 0.0,
-        "materialized_gather_bytes_per_tok": round(float(agg_reg.get("materialized_gather_bytes", 0.0) / tot_sites), 1) if agg_reg.get("total_read_sites", 0.0) > 0 else 0.0,
+        # Exact per-evaluated-position costs (scales properly with multiple read heads, 2-pass feedback & bypasses!)
+        "bytes_read_per_tok": round(float(tot_bytes / tot_pos), 1) if total_eval_positions > 0 else 0.0,
+        "materialized_gather_bytes_per_tok": round(float(tot_mat / tot_pos), 1) if total_eval_positions > 0 else 0.0,
+        "pre_answer_bytes_per_pos": round(float(pre_bytes / pre_pos), 1) if pre_answer_positions > 0 else 0.0,
+        "post_answer_pad_bytes_per_pos": round(float(pad_bytes / pad_pos), 1) if total_eval_positions > pre_answer_positions else 0.0,
+        # Per-invocation-site costs preserved separately!
+        "bytes_read_per_site": round(float(tot_bytes / tot_sites), 1) if agg_reg.get("total_read_sites", 0.0) > 0 else 0.0,
+        "materialized_gather_bytes_per_site": round(float(tot_mat / tot_sites), 1) if agg_reg.get("total_read_sites", 0.0) > 0 else 0.0,
         "store_logical_bytes": int(world_store.logical_bytes),
         "store_active_bytes": int(world_store.active_bytes),
         "store_index_bytes": int(world_store.index_bytes),
@@ -430,9 +485,98 @@ def eval_world_swap_test_v9(
         "empty_store_acc": round(float((p_empty == tgt_a).float().mean().item()), 4),
         "shuffled_store_acc": round(float((p_shuf == tgt_a).float().mean().item()), 4),
         "disabled_reads_acc": round(float((p_dis == tgt_a).float().mean().item()), 4),
+        "enabled_a_minus_disabled_a": round(float((pa == tgt_a).float().mean().item() - (p_dis == tgt_a).float().mean().item()), 4),
         "oracle_world_a_acc": round(float(swap_bench["oracle_world_a_acc"]), 4),
         "oracle_world_b_acc": round(float(swap_bench["oracle_world_b_acc"]), 4),
     }
+
+
+@torch.no_grad()
+def eval_memory_interventions_v9(
+    net: torch.nn.Module,
+    eval_suite: dict[str, dict],
+    device: torch.device,
+    max_rows: int = 64,
+) -> dict:
+    """Separate delay-only, scratch-only, and joint-all-state causal memory interventions!"""
+    base = dict(eval_functional_memory_probes_v7(net, eval_suite, device=device, max_rows=max_rows))
+    delay_swap = float(base.get("swap_drop", 0.0))
+    delay_zero = float(base.get("zero_drop", 0.0))
+    base["intervention_scope"] = "delay_only_plus_scratch_and_joint"
+    base["delay_swap_drop"] = delay_swap
+    base["delay_zero_drop"] = delay_zero
+
+    has_scratch = int(getattr(net, "scratch_state_floats", 0)) > 0
+    if not has_scratch:
+        base["scratch_swap_drop"] = 0.0
+        base["scratch_zero_drop"] = 0.0
+        base["joint_swap_drop"] = delay_swap
+        base["joint_zero_drop"] = delay_zero
+        return base
+
+    probe_tasks = [k for k in ("entity_reassign", "bracket_depth", "counterfactual", "bool_xor_unseen") if k in eval_suite]
+    tot_n = 0.0
+    real_sum = scr_z_sum = scr_s_sum = jnt_z_sum = jnt_s_sum = 0.0
+
+    def _zero_aux(aux):
+        if isinstance(aux, dict):
+            return {k: torch.zeros_like(v) for k, v in aux.items()}
+        return torch.zeros_like(aux) if aux is not None else None
+
+    def _roll_aux(aux, shift: int):
+        if isinstance(aux, dict):
+            return {k: torch.roll(v, shifts=shift, dims=0) for k, v in aux.items()}
+        return torch.roll(aux, shifts=shift, dims=0) if aux is not None else None
+
+    net.eval()
+    for name in probe_tasks:
+        item = eval_suite[name]
+        lo, hi = item["valid_slice"]
+        n = min(max_rows, item["tokens"].shape[0])
+        if n < 2:
+            continue
+        toks = torch.as_tensor(item["tokens"][:n], device=device, dtype=torch.long)
+        mask = torch.as_tensor(item["mask"][:n], device=device, dtype=torch.bool)
+        suf_in, suf_tgt, suf_mask = toks[:, 31:63], toks[:, 32:64], mask[:, 32:64]
+        mc = float(suf_mask.sum().item())
+        if mc <= 0:
+            continue
+        _, (st_real, aux_real) = net.forward_logits(toks[:, :32], return_final_state=True)
+
+        def _hits(st_t, aux_t) -> float:
+            lg = net.forward_logits(suf_in, init_state=(st_t, aux_t))
+            pred = lg[:, :, lo:hi].argmax(dim=-1) + lo
+            return float(((pred == suf_tgt) & suf_mask).float().sum().item())
+
+        sh2 = max(1, n // 2) if n > 2 else 1
+        h_r = _hits(st_real, aux_real)
+        h_sz = _hits(st_real, _zero_aux(aux_real))
+        h_ss = 0.5 * (_hits(st_real, _roll_aux(aux_real, 1)) + _hits(st_real, _roll_aux(aux_real, sh2)))
+        st_z = torch.zeros_like(st_real) if st_real.numel() > 0 else st_real
+        st_s1 = torch.roll(st_real, shifts=1, dims=0) if st_real.numel() > 0 else st_real
+        st_s2 = torch.roll(st_real, shifts=sh2, dims=0) if st_real.numel() > 0 else st_real
+        h_jz = _hits(st_z, _zero_aux(aux_real))
+        h_js = 0.5 * (_hits(st_s1, _roll_aux(aux_real, 1)) + _hits(st_s2, _roll_aux(aux_real, sh2)))
+
+        tot_n += mc
+        real_sum += h_r
+        scr_z_sum += h_sz
+        scr_s_sum += h_ss
+        jnt_z_sum += h_jz
+        jnt_s_sum += h_js
+
+    if tot_n > 0:
+        r_m = real_sum / tot_n
+        base["scratch_zero_drop"] = round(r_m - scr_z_sum / tot_n, 4)
+        base["scratch_swap_drop"] = round(r_m - scr_s_sum / tot_n, 4)
+        base["joint_zero_drop"] = round(r_m - jnt_z_sum / tot_n, 4)
+        base["joint_swap_drop"] = round(r_m - jnt_s_sum / tot_n, 4)
+    else:
+        base["scratch_zero_drop"] = 0.0
+        base["scratch_swap_drop"] = 0.0
+        base["joint_zero_drop"] = delay_zero
+        base["joint_swap_drop"] = delay_swap
+    return base
 
 
 def compute_mixed_ce_loss_v9(
@@ -668,9 +812,9 @@ def _evaluate_and_validate_v9(
         cp.parent.mkdir(parents=True, exist_ok=True)
         torch.save({"kind": meta["kind"], "genome": job["genome"], "state_dict": net.state_dict()}, cp)
 
-    # 3. Decisive Paired World-Swap Test + Evo8 Distance-Resolved Recurrent State Probes!
+    # 3. Decisive Paired World-Swap Test + Separate Delay/Scratch/Joint Causal Memory Interventions!
     swap_probe = eval_world_swap_test_v9(net, swap_bench, device=device)
-    mem_probe = eval_functional_memory_probes_v7(net, legacy_suite, device=device)
+    mem_probe = eval_memory_interventions_v9(net, legacy_suite, device=device)
     if job.get("final", False) or meta["has_switchboard"] or meta["uses_register"] or str(meta["kind"]).startswith("yardstick"):
         lat_d = _measure_batch1_latency_ms(net, know_store_dev, device)
         k_tel["batch1_decode_ms_per_tok"] = lat_d["batch1_decode_ms_per_tok"]
@@ -1040,6 +1184,10 @@ def run_wave_gpu_v9(
                     "parameters": s.param_count,
                     "active_parameters": int(s.meta["active_params"]),
                     "total_state_floats": s.meta["total_state_floats"],
+                    "delay_state_floats": int(s.meta.get("delay_state_floats", s.meta["total_state_floats"])),
+                    "scratch_state_floats": int(s.meta.get("scratch_state_floats", 0)),
+                    "scratch_state_bytes": int(s.meta.get("scratch_state_bytes", 0)),
+                    "combined_live_state_bytes": int(s.meta.get("combined_live_state_bytes", int(s.meta["total_state_floats"]) * 4)),
                     "stream_hash": s.stream_hash,
                     "seconds": float(wave_elapsed),
                     "wave_slots": wave_n,
@@ -1180,6 +1328,10 @@ def run_job_seq_v9(
         "parameters": param_count,
         "active_parameters": int(meta["active_params"]),
         "total_state_floats": meta["total_state_floats"],
+        "delay_state_floats": int(meta.get("delay_state_floats", meta["total_state_floats"])),
+        "scratch_state_floats": int(meta.get("scratch_state_floats", 0)),
+        "scratch_state_bytes": int(meta.get("scratch_state_bytes", 0)),
+        "combined_live_state_bytes": int(meta.get("combined_live_state_bytes", int(meta["total_state_floats"]) * 4)),
         "stream_hash": stream_hash,
         "seconds": elapsed,
         "wave_slots": 1,

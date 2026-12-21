@@ -92,3 +92,26 @@ All findings from Astra's independent pre-launch review (`docs/evo9_review.md`) 
    - `docs/evo9_evidence/check_evo9_review_v2_after.txt` — exact output of Astra's unchanged `check_evo9_review.py` on standalone `WorkInProgress/evo_v9`.
    - `docs/evo9_evidence/gpu_controls_v2_rtx5000.json` — RTX 5000 Ada 150/550/1,800-step mixed-stream retrieval curve, Switchboard/Feedback controls, and 4.000 MiB vs 512-slot gather & decode benchmarks.
    - `docs/evo9_evidence/gpu_smoke_v2_LIVE_EVO9.md` — RTX 5000 Ada `gpu_smoke_v9_v2` live report (`0` errors, `0` restarts, verified stage-boundary & 0-job restart).
+
+## 5. Evo9 v3 Final Pre-Launch Review Corrections (Addressing Astra's `evo9_v2_review.md`)
+
+All follow-up findings in `docs/evo9_v2_review.md` were reproduced with Astra's unchanged `scripts/check_evo9_v2_review.py` and resolved while keeping the agreed `Q`, speed target, 3-tier Markov mixture, and open graph freedom unchanged:
+
+1. **Differentiable Scratch-Write Gate Credit Assignment (`evo_v9_genesis.py`):**
+   - Preserves exact hard forward decisions (`do_w = (wg >= 0.5)`) and exact per-row causal cursor `s_ptr` (`0.0` full-vs-chunked error; `128/128` random replay match), while routing straight-through `w_st = do_w.float() + (wg - wg.detach())` into `(sk, sv, svld)` AND adding an exact-0.0-forward closed-slot surrogate `closed_st_val` + bias-free linear read path `F.linear(feat, W, None)` for inactive rows.
+   - Both **open** writes (including rollover overwrites) and **closed** writes (including skipping an overwrite and opening from an empty buffer) receive finite nonzero gradients on `g_proj.weight.grad` even with fixed keys and no writer-to-output shortcut (`g_proj.weight.grad = 6.74e-4` in Astra's probe; exact `0.023018` open/closed logit delta preserved).
+   - **RTX 5000 Ada GPU learning proof (`docs/evo9_evidence/gpu_v3_scratch_and_promo_rtx5000.json`):** On a pure memory-only delayed-copy task (`delay_state_floats = 0`, fixed non-trainable key, loss ONLY at token 11):
+     - Starting **open** (`bias = +0.6`): learned to close its gate on all `11/12` redundant tokens and write **only once per episode** (`64` writes across `64 × 12` tokens), reaching **`100.0%` accuracy (`loss = 0.0001`)** with `full_vs_chunk_max_err = 0.0`.
+     - Starting **closed** (`bias = -0.6`, `0` writes initially): received `step0_gate_grad_max = 0.00592`, learned to open selectively (`25` writes), and jumped from `6.25%` chance to **`51.56%`** in 120 steps (`full_vs_chunk_max_err = 0.0`).
+
+2. **Coverage-Aware 8-Slot R2 Promotion Budget (`run_evo9_nmlabs.py`):**
+   - `select_r2_promotions_v9` counts specialist predicates (`reader`, `knowledge`, `zero_register`, `switchboard`, `2pass_feedback`) already covered by picked winners and dynamically reserves slots for all remaining uncovered specialists before filling remaining budget with anatomy deficit & merit picks.
+   - At production budget `k_total = 8`, Astra's 10-candidate pool now promotes **both `feedback` AND `rare` anatomy deficit** alongside `top1..top4`, `reader`, and `sw`; worst-case 100% disjoint specialists still fit all 5 specialists inside budget `8`, and shared-root caps (`max_per_root = 2`) are strictly enforced.
+
+3. **Measurement, State Accounting, Swap Ranking & Holdout Hygiene (`evo_v9_worker.py`, `evo_v9_worlds.py`, `watch_evo_v9.py`, `eval_evo9_controls.py`):**
+   - **Register cost denominator:** `bytes_read_per_tok` and `materialized_gather_bytes_per_tok` now divide by `total_eval_positions` (`1` head = `8,832 B/tok`, `2` heads = `17,664 B/tok`), keeping `bytes_read_per_site` separately and explicitly separating pre-answer active cost (`pre_answer_bytes_per_pos`) from post-answer trailing PAD cost (`post_answer_pad_bytes_per_pos`).
+   - **Separate scratch & delay state + interventions:** Logs `delay_state_floats` (`max_state = 2048` delay-history budget), `scratch_state_floats` (`528` FP32 elements), `scratch_state_bytes` (`2,120 B` incl. int64 cursor), and `combined_live_state_bytes`. Adds `eval_memory_interventions_v9` reporting separate `delay_swap_drop`, `scratch_swap_drop`, and `joint_swap_drop` (plus zero-drops).
+   - **Swap comparisons & `unchanged_acc_a/b`:** Preserves `unchanged_acc_a/b` through aggregation, reports matched `enabled_a_minus_disabled_a` separately from paired `both_correct_frac`, and ranks readers on `BOTH`, `unchanged_acc`, `unchanged_stability`, and matched `ΔA`.
+   - **Forward-matched feedback control:** Explicitly labelled `fb_2pass_fwd_matched_zero_ctrl` (computes forward `fb_proj` + `fb_gate` before `.detach() * 0.0`, saving backward work).
+   - **Holdout hygiene & disjoint training worlds:** Unit tests now use arbitrary test-only offset `2300456`; fresh never-instantiated production holdout rotated to `--confirm-seeds 3701 3702 --test-seed-offset 150000`; training stream world seeds use disjoint 64-world blocks (`200_000 + (seed % 10_000) * 64`, `0/32` overlap across adjacent seeds `3201`/`3202`, cache tag `v93masked_...`).
+   - **Evidence artifacts (`docs/evo9_evidence/`):** `check_evo9_review_v3_after.txt`, `check_evo9_v2_review_v3_after.txt`, `gpu_v3_scratch_and_promo_rtx5000.json`.

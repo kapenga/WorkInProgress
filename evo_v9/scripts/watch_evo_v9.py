@@ -190,14 +190,19 @@ def _agg_any_complete(rows: list[dict], req_seeds: list[int], allowed_ids: set[s
         ws_rows = [r.get("world_swap_probe") for r in stable_grp if isinstance(r.get("world_swap_probe"), dict) and r["world_swap_probe"]]
         ws = {
             k: (float(statistics.mean(float(w.get(k, 0.0)) for w in ws_rows)) if ws_rows else 0.0)
-            for k in ("world_a_acc", "world_b_acc", "both_correct_frac", "unchanged_stability", "disabled_reads_acc", "oracle_world_a_acc")
+            for k in (
+                "world_a_acc", "world_b_acc", "both_correct_frac",
+                "unchanged_acc_a", "unchanged_acc_b", "unchanged_stability",
+                "disabled_reads_acc", "enabled_a_minus_disabled_a", "oracle_world_a_acc",
+            )
         }
         rt_rows = [r.get("reg_telemetry") for r in stable_grp if isinstance(r.get("reg_telemetry"), dict) and r["reg_telemetry"]]
         rt = {
             k: (float(statistics.mean(float(w.get(k, 0.0)) for w in rt_rows)) if rt_rows else 0.0)
             for k in (
                 "physical_read_frac", "skipped_read_frac", "value_gated_frac",
-                "bytes_read_per_tok", "materialized_gather_bytes_per_tok",
+                "reads_per_eval_pos", "bytes_read_per_tok", "materialized_gather_bytes_per_tok",
+                "bytes_read_per_site", "pre_answer_bytes_per_pos",
                 "sw_bypass_frac", "batch1_latency_ms", "batch1_decode_ms_per_tok", "prefill_16tok_ms_per_tok",
             )
         }
@@ -230,6 +235,8 @@ def _agg_any_complete(rows: list[dict], req_seeds: list[int], allowed_ids: set[s
             "parameters": int(rep.get("parameters", 0)),
             "active_parameters": int(rep.get("active_parameters", rep.get("parameters", 0))),
             "total_state_floats": int(rep.get("total_state_floats", 0)),
+            "scratch_state_floats": int(rep.get("scratch_state_floats", 0)),
+            "combined_live_state_bytes": int(rep.get("combined_live_state_bytes", int(rep.get("total_state_floats", 0)) * 4)),
             "axes": axes,
             "world_swap_probe": ws,
             "reg_telemetry": rt,
@@ -409,21 +416,25 @@ def render_report_v9(run_dir: Path) -> str:
 
     # 5) Confirmed Rung-2 Leaderboard (Side-by-Side Q, Fitness, Evo8 Legacy, World-Swap & Register Telemetry!)
     lines.append("## Top 15 Confirmed Rung-2 Architectures (Complete Seed Sets — Ranked by Quality `Q`)")
-    lines.append("| # | ID | Src | Flags | Q | Fit | Evo8 Leg | Know | Swap Both/Unch/Dis | Reg Rd/Skip/LogB(MatB) | Mem d9-32 | P(Act/Tot) / S / tok/s (useful) |")
+    lines.append("| # | ID | Src | Flags | Q | Fit | Evo8 Leg | Know | Swap Both/UnchAcc/Stab/ΔA | Reg RdPos/LogB(MatB)/PreB | Mem d9-32(Jnt) | P(Act/Tot) / S(del+scr) / tok/s (useful) |")
     lines.append("|---:|---|---|---|---:|---:|---:|---:|---|---|---|---|")
     for idx, r in enumerate(conf_r2[:15], 1):
         fl = ("R" if r["uses_register"] else "-") + ("S" if r["has_switchboard"] else "-") + ("F" if r["has_2pass_feedback"] else "-")
         ws = r.get("world_swap_probe", {})
-        sw_s = f"{100*ws.get('both_correct_frac',0):.0f}%/{100*ws.get('unchanged_stability',0):.0f}%/{100*ws.get('disabled_reads_acc',0):.0f}%" if ws else "—"
+        unch_acc = 0.5 * (ws.get("unchanged_acc_a", 0.0) + ws.get("unchanged_acc_b", 0.0))
+        d_a = ws.get("world_a_acc", 0.0) - ws.get("disabled_reads_acc", 0.0)
+        sw_s = f"{100*ws.get('both_correct_frac',0):.0f}%/{100*unch_acc:.0f}%/{100*ws.get('unchanged_stability',0):.0f}%/{100*d_a:+.0f}" if ws else "—"
         rt = r.get("reg_telemetry", {})
         rt_s = (
-            f"{100*rt.get('physical_read_frac',0):.0f}%/{100*rt.get('skipped_read_frac',0):.0f}%/"
-            f"{rt.get('bytes_read_per_tok',0):.0f}({rt.get('materialized_gather_bytes_per_tok',0):.0f})B"
+            f"{rt.get('reads_per_eval_pos',0):.2f}/"
+            f"{rt.get('bytes_read_per_tok',0):.0f}({rt.get('materialized_gather_bytes_per_tok',0):.0f})B/"
+            f"{rt.get('pre_answer_bytes_per_pos',0):.0f}B"
         ) if r["uses_register"] else "no-reg"
         mp = r.get("memory_probe", {})
-        mp_s = f"{100*mp.get('persist_d9_32_swap_drop',0):+.1f}" if mp else "—"
+        mp_s = f"{100*mp.get('persist_d9_32_swap_drop',0):+.1f}({100*mp.get('joint_swap_drop', mp.get('swap_drop', 0)):+.1f})" if mp else "—"
         u_tps = r.get("useful_tokens_per_second", r["tokens_per_second"])
-        p_str = f"{r['active_parameters']/1e6:.2f}/{r['parameters']/1e6:.2f}M / {r['total_state_floats']} / {r['tokens_per_second']/1e3:.0f}k ({u_tps/1e3:.0f}k)"
+        s_str = f"{r['total_state_floats']}+{r.get('scratch_state_floats',0)}s" if r.get("scratch_state_floats", 0) > 0 else f"{r['total_state_floats']}"
+        p_str = f"{r['active_parameters']/1e6:.2f}/{r['parameters']/1e6:.2f}M / {s_str} / {r['tokens_per_second']/1e3:.0f}k ({u_tps/1e3:.0f}k)"
         lines.append(
             f"| {idx} | `{r['id']}` | `{r['proposal_source'][:10]}` | `{fl}` | **{100.0*r['quality_q']:.2f}%** | "
             f"{100.0*r['fitness']:.2f}% | {100.0*r['evo8_legacy_overall']:.2f}% | {100.0*r['knowledge_mean']:.1f}% | "

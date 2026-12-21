@@ -5,7 +5,7 @@
 #   - Stage 1 (Initial Soup):     40 waves x 48 = 1,920 blank-slate open graphs (~65% reg-capable, ~35% zero-reg)
 #   - Stage 2 (Continuous Mixed): 60 gens x 48 (16 3-tier Markov / 8 random / 8 crossover / 8 local / 4 struct / 4 novelty)
 #                                 + matched 3-arm audit panels (Learned Markov vs Shuffled Ctrl vs Random Ctrl)
-#   - Stage 3 (Untouched TEST):   Frozen diverse final_manifest.json on disjoint final=True test split (offset=120000)
+#   - Stage 3 (Untouched TEST):   Frozen diverse final_manifest.json on disjoint final=True test split (offset=150000)
 set -euo pipefail
 
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-4,5,6,7}"
@@ -35,11 +35,14 @@ STREAMS="${6:-8}"
 
 echo "[EVO-V9] PY=$PY_BIN | GPUs=$CUDA_VISIBLE_DEVICES | out=$OUT_DIR | hours=$HOURS | soup=$SOUP_WAVES | mixed=$MIXED_GENS | lib=$PRIM_LIB | streams=$STREAMS"
 
-# Fast preflight sanity checks (world integrity, O(1) sparse gather, causal scratch, late expert optimizer, Markov ties, parity)
+# Fast preflight sanity checks (world integrity, O(1) sparse gather, scratch gate credit, promo budget, late expert, Markov ties, parity)
 "$PY_BIN" -m unittest \
   tests.test_hilbert_evolution_v9.Evo9NMLabsTests.test_knowledge_world_integrity_disjoint_rom_ram_and_masked_loss \
   tests.test_hilbert_evolution_v9.Evo9NMLabsTests.test_true_o1_sparse_gather_audit_and_exact_legacy_parity \
   tests.test_hilbert_evolution_v9.Evo9NMLabsTests.test_persistent_causal_scratch_gating_wraparound_and_isolation \
+  tests.test_hilbert_evolution_v9.Evo9NMLabsTests.test_scratch_gate_credit_assignment_rollover_and_routed_reader \
+  tests.test_hilbert_evolution_v9.Evo9NMLabsTests.test_r2_promotion_budget_disjoint_overlapping_and_root_caps \
+  tests.test_hilbert_evolution_v9.Evo9NMLabsTests.test_register_cost_denominator_memory_interventions_and_disjoint_train_worlds \
   tests.test_hilbert_evolution_v9.Evo9NMLabsTests.test_late_activating_expert_updates_under_worker_optimizer_and_exact_evo8_ref \
   tests.test_hilbert_evolution_v9.Evo9NMLabsTests.test_markov_midrank_tie_invariance_and_read_capable_routing \
   tests.test_hilbert_evolution_v9.Evo9NMLabsTests.test_switchboard_sparse_dense_parity_router_grad_and_edge_cases \
@@ -60,8 +63,8 @@ echo "[EVO-V9] PY=$PY_BIN | GPUs=$CUDA_VISIBLE_DEVICES | out=$OUT_DIR | hours=$H
   --r0-seed 3101 \
   --r1-seed 3101 \
   --r2-seeds 3201 3202 \
-  --confirm-seeds 3601 3602 \
-  --test-seed-offset 120000 \
+  --confirm-seeds 3701 3702 \
+  --test-seed-offset 150000 \
   --max-state 2048 \
   --primitive-lib "$PRIM_LIB" \
   --arena-mix v5_reasoning \
