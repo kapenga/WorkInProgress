@@ -103,14 +103,15 @@ def eval_rung0_probe(net, probe_toks: torch.Tensor, probe_mask: torch.Tensor) ->
     """Single batched forward pass (~12 ms on H200!): returns (val_bpt, val_raw64_acc, max_abs_psi)."""
     net.eval()
     logits, diag = net.forward_logits(probe_toks, return_diag=True)
+    logits_ok = bool(torch.isfinite(logits).all().item())
     flat_l = logits.reshape(-1, logits.shape[-1])
     flat_t = probe_toks.reshape(-1)
     flat_m = probe_mask.reshape(-1)
     m_f = flat_m.float()
     denom = max(1.0, float(m_f.sum().item()))
     ce = F.cross_entropy(flat_l, flat_t, reduction="none")
-    val_bpt = float((ce * m_f).sum().item() / (denom * math.log(2.0)))
-    val_acc = float(((flat_l.argmax(dim=-1) == flat_t) & flat_m).sum().item() / denom)
+    val_bpt = float((ce * m_f).sum().item() / (denom * math.log(2.0))) if logits_ok else float("nan")
+    val_acc = float(((flat_l.argmax(dim=-1) == flat_t) & flat_m).sum().item() / denom) if logits_ok else 0.0
     max_psi = float(diag["max_abs_psi"].item())
     return val_bpt, val_acc, max_psi
 
@@ -118,10 +119,12 @@ def eval_rung0_probe(net, probe_toks: torch.Tensor, probe_mask: torch.Tensor) ->
 @torch.no_grad()
 def eval_rung1_fast(net, eval_suite: dict[str, dict], probe_toks: torch.Tensor, probe_mask: torch.Tensor, device: torch.device, batch_size: int = 128) -> dict:
     """Fast 6-task cognitive screen (~0.3s) + held-out BPT compression."""
-    val_bpt, val_acc, max_psi = eval_rung0_probe(net, probe_toks, probe_mask)
+    val_bpt, val_acc, max_psi_p = eval_rung0_probe(net, probe_toks, probe_mask)
     sub_suite = {k: eval_suite[k] for k in RUNG1_FAST_TASKS if k in eval_suite}
     metrics, telemetry = evaluate_arena_v4(net, sub_suite, device=device, batch_size=batch_size)
-    max_psi = max(max_psi, float(telemetry["max_abs_psi"]))
+    t_psi = float(telemetry["max_abs_psi"])
+    nonfin = bool(telemetry.get("nonfinite", False)) or (not math.isfinite(max_psi_p)) or (not math.isfinite(t_psi))
+    max_psi = float("nan") if nonfin else max(max_psi_p, t_psi)
     task_acc = {k: float(metrics[k]["accuracy"]) for k in sub_suite}
     r1_mean = float(np.mean(list(task_acc.values()))) if task_acc else 0.0
     return {
@@ -130,6 +133,9 @@ def eval_rung1_fast(net, eval_suite: dict[str, dict], probe_toks: torch.Tensor, 
         "rung1_mean": r1_mean,
         "task_accuracy": task_acc,
         "max_abs_psi": max_psi,
+        "nonfinite": nonfin,
+        "peak_task": telemetry.get("first_bad_task") or telemetry.get("peak_task"),
+        "peak_batch_start": int(telemetry.get("first_bad_batch_start", telemetry.get("peak_batch_start", 0))),
         "telemetry": telemetry,
     }
 

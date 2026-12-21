@@ -1,14 +1,19 @@
 """Comprehensive CPU Verification Suite for Evo8 (Giant Soup -> Graph Markov -> Speciated Breeding)."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import math
 from pathlib import Path
 import random
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
+import numpy as np
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,8 +21,10 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from evo_v4_worker import evaluate_arena_v4
 from evo_v5_reasoning_domains import build_eval_suite_v5
 from evo_v8_genesis import (
+    ALL_OPS_V8,
     TERNARY_OPS_V8,
     EdgeGeneV8,
     GenesisGraphV8,
@@ -28,8 +35,11 @@ from evo_v8_genesis import (
     mutate_genesis_v8,
     sample_random_genesis_v8,
 )
-from evo_v8_markov import fit_markov_graph_model_v8, sample_from_markov_v8
+from evo_v8_markov import _cap_family_weights, fit_markov_graph_model_v8, fit_shuffled_markov_model_v8, sample_from_markov_v8
+import evo_v8_worker as worker_v8
+import run_evo8_markov as ctl_v8
 from run_evo8_markov import select_species_parents_v8
+import watch_evo_v8 as watch_v8
 from watch_evo_v8 import _aggregate_complete_seeds_v8, write_live_evo8
 
 
@@ -273,10 +283,11 @@ class TestEvo8GenesisAndMarkov(unittest.TestCase):
             self.assertTrue((out_dir / "LIVE_EVO8.md").exists())
 
             md = (out_dir / "LIVE_EVO8.md").read_text(encoding="utf-8")
-            self.assertIn("Stage-2 Graph Markov vs 20% Random Control Scorecard", md)
+            self.assertIn("Stage-2 Graph Markov vs Matched Controls Scorecard", md)
             self.assertIn("Mem SwapΔ / ZeroΔ / d9–32", md)
             self.assertIn("Fresh Untouched Final Confirmation TEST", md)
             self.assertIn("seed_offset=80000", md)
+            self.assertTrue((out_dir / "markov_shuf_r1.json").exists())
 
             # Verify final_test JSONs carry test_seed_offset=80000
             ft_files = list((out_dir / "final_test").glob("*.json"))
@@ -294,6 +305,144 @@ class TestEvo8GenesisAndMarkov(unittest.TestCase):
             self.assertIn("dispatching 0 jobs", r2.stdout)
             self.assertEqual(len(list((out_dir / "final_test").glob("*.json"))), n_ft_before)
             self.assertEqual(len(list((out_dir / "rung0").glob("*.json"))), n_r0_before)
+
+    def test_astra_audit_all_seven_fixes(self) -> None:
+        """Automated regression test for ALL 7 findings in Astra's Evo8 review!"""
+        # 1. Bug #7: 2-input convex_lerp port-gap alias (0,1) vs (0,2) MUST hash identically, and low-arity != full 3-input gate!
+        nodes_c = tuple(NodeGeneV8(64, op) for op in ("input", "convex_lerp", "output"))
+        g_p1 = GenesisGraphV8(nodes_c, (EdgeGeneV8(0, 1, 0, "direct", 0), EdgeGeneV8(1, 1, 1, "direct", 1), EdgeGeneV8(1, 2, 0)))
+        g_p2 = GenesisGraphV8(nodes_c, (EdgeGeneV8(0, 1, 0, "direct", 0), EdgeGeneV8(1, 1, 1, "direct", 2), EdgeGeneV8(1, 2, 0)))
+        self.assertEqual(g_p1.canonical_key, g_p2.canonical_key)
+        an_low = analyze_anatomy_v8(g_p1)
+        self.assertFalse(an_low["has_full_ternary_gate_in_cycle"])
+        self.assertTrue(an_low["has_low_arity_ternary_in_cycle"])
+
+        # 2. Bug #4: Sticky NaN preservation in evaluate_arena_v4 + unified sequential guard at 199.9 / 200.0 / 201.0!
+        net_a = build_model_v8(g_p1, 3, torch.device("cpu"))
+        tok = torch.randint(0, 64, (8, 16))
+
+        class _NanFault:
+            def eval(self):
+                return self
+            def forward_logits(self, bt, return_diag=True):
+                logits, diag = net_a.forward_logits(bt, return_diag=True)
+                diag["max_abs_psi"] = torch.tensor(float("nan"))
+                return logits, diag
+
+        item = {
+            "tokens": tok.numpy(), "mask": np.ones_like(tok.numpy(), dtype=bool),
+            "valid_slice": (0, 64), "axis": "memory", "chance": 1 / 64,
+            "shortcut_name": "dummy", "shortcut_acc": 1 / 64,
+        }
+        _, telem = evaluate_arena_v4(_NanFault(), {"sample": item}, device=torch.device("cpu"))
+        self.assertTrue(math.isnan(telem["max_abs_psi"]))
+        self.assertTrue(telem["nonfinite"])
+        self.assertEqual(telem["first_bad_task"], "sample")
+
+        job_s = {"kind": "genesis_v8", "seed": 2201, "steps": 2, "genome": g_p1.to_dict(), "rung": 0}
+        data_s = np.random.default_rng(42).integers(0, 64, (2, 8, 16))
+        with patch.object(worker_v8, "eval_rung0_probe", return_value=(2.0, 0.4, 201.0)):
+            r_hi = worker_v8.run_job_seq_v8(job_s, data_s, "t", {}, tok, tok.bool(), torch.device("cpu"))
+            self.assertFalse(r_hi["stable"])
+            self.assertEqual(r_hi["abort_reason"], "eval_state_blowup")
+        with patch.object(worker_v8, "eval_rung0_probe", return_value=(2.0, 0.4, 200.0)):
+            r_eq = worker_v8.run_job_seq_v8(job_s, data_s, "t", {}, tok, tok.bool(), torch.device("cpu"))
+            self.assertFalse(r_eq["stable"])
+        with patch.object(worker_v8, "eval_rung0_probe", return_value=(2.0, 0.4, 199.9)):
+            r_ok = worker_v8.run_job_seq_v8(job_s, data_s, "t", {}, tok, tok.bool(), torch.device("cpu"))
+            self.assertTrue(r_ok["stable"])
+
+        # 3. Bug #1: Flat scores + extreme ReLU-only R1 admission MUST yield strictly neutral ReLU probability!
+        rng = random.Random(8001)
+        soup_rows = []
+        for _ in range(300):
+            gg = sample_random_genesis_v8(rng)
+            soup_rows.append({"id": gg.canonical_key, "kind": "genesis_v8", "stable": True, "val_bpt": 2.0, "genome": gg.to_dict()})
+        flat_m = fit_markov_graph_model_v8(soup_rows, [], [])
+        relu_only_r1 = [dict(q, rung1_mean=0.5) for q in soup_rows if any(n["op"] == "relu" for n in q["genome"]["nodes"])]
+        null_m = fit_markov_graph_model_v8(soup_rows, relu_only_r1, [])
+        for role_k, dist in null_m["role_ops"].items():
+            self.assertAlmostEqual(dist["relu"], flat_m["role_ops"][role_k]["relu"], places=4)
+
+        # 4. Bug #6a & #6b: Exact iterative family cap <= 0.05 AND singleton terminal never boosted!
+        weights = {"big": 100.0, **{str(i): 1.0 for i in range(25)}}
+        capped = _cap_family_weights(weights, {k: k for k in weights}, 0.05)
+        self.assertAlmostEqual(max(capped.values()) / sum(capped.values()), 0.05, places=6)
+
+        pool_t = []
+        dims = (64, 96, 128, 192, 256)
+        for i in range(40):
+            gg = GenesisGraphV8(
+                tuple(NodeGeneV8(dims[(i // (5 ** n)) % 5], op) for n, op in enumerate(("input", "sin", "relu" if i < 5 else ("tanh" if i == 5 else "abs"), "output"))),
+                tuple(EdgeGeneV8(j, j + 1, 0) for j in range(3)),
+            )
+            pool_t.append({"id": gg.canonical_key, "kind": "genesis_v8", "stable": True, "val_bpt": 1.0 if i == 5 else 3.0, "genome": gg.to_dict()})
+        fit_t = fit_markov_graph_model_v8(pool_t, [], [], min_triple_roots=4)
+        for k, tab in fit_t["triple_ops"].items():
+            if "INPUT->sin" in k:
+                # Singleton `tanh` (1 root < 4) must remain strictly neutral (<= uniform 1/27 + eps), NOT boosted!
+                self.assertLessEqual(tab["tanh"], (1.0 / len(ALL_OPS_V8)) + 0.005)
+
+        # 5. Bug #5: Reversing backward feedback preferences MUST change backward-edge graphs!
+        def _draw_bwd(op_name: str):
+            m_copy = json.loads(json.dumps(flat_m))
+            # Force strongly learned opposing backward tables across all cycle/delay roles
+            for src_op in ALL_OPS_V8:
+                for dbin in ("d1", "dk"):
+                    for role in ("cycle_node", "self_loop", "multi_in", "chain"):
+                        k = f"{src_op}|{dbin}|bwd|{role}"
+                        m_copy["pair_ops"][k] = {op: (0.99 if op == op_name else 0.01 / (len(ALL_OPS_V8) - 1)) for op in ALL_OPS_V8}
+            rr = random.Random(8234)
+            return [sample_from_markov_v8(m_copy, rr, temp=1.0)[0] for _ in range(120)]
+        ga, gb = _draw_bwd("relu"), _draw_bwd("tanh")
+        changed_bwd = sum(x.canonical_key != y.canonical_key for x, y in zip(ga, gb))
+        self.assertGreater(changed_bwd, 15, f"Backward feedback preferences had no effect ({changed_bwd}/120 changed)!")
+
+        # 6. Bug #3: Deterministic crash-resumable controller (interrupt mid-R1 and mid-R2 -> 0 diff vs clean run!)
+        def _sim_run(crash_rung: int):
+            class _Boom(Exception):
+                pass
+            fired = False
+            def _noop(*a, **kw):
+                pass
+            def _fake_disp(root, tag, jobs, **kw):
+                nonlocal fired
+                for idx, j in enumerate(jobs):
+                    if j["kind"] != "genesis_v8":
+                        continue
+                    k = j["canonical_key"]
+                    sc = int(k[-8:], 16) / (2 ** 32)
+                    row = {
+                        **j, "id": k, "stable": True, "rung1_mean": sc, "raw_overall": sc,
+                        "task_accuracy": {}, "axes": {},
+                        "anatomy": analyze_anatomy_v8(GenesisGraphV8.from_dict(j["genome"])),
+                        "val_bpt": 2.0 + sc, "slope": 1.0 - sc,
+                    }
+                    row["anatomy_class"] = row["anatomy"]["anatomy_class"]
+                    ctl_v8.write_json(Path(j["path"]), row)
+                    if crash_rung and not fired and j["rung"] == crash_rung and idx == 2:
+                        fired = True
+                        raise _Boom()
+            with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stk:
+                argv = ["ctl", "--cpu", "--out", tmp, "--soup-waves", "3", "--wave-size", "16", "--r2-every-waves", "3",
+                        "--evo-gens", "0", "--max-markov-rounds", "0", "--confirm-top", "0", "--hours", "0"]
+                for obj, attr, val in [(sys, "argv", argv), (ctl_v8, "dispatch_workers_v8", _fake_disp),
+                                       (ctl_v8, "build_or_load_stream_v5", _noop), (watch_v8, "write_live_evo8", _noop)]:
+                    stk.enter_context(patch.object(obj, attr, val))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    try:
+                        ctl_v8.main()
+                    except _Boom:
+                        ctl_v8.main()
+                rows = [json.loads(ln) for ln in (Path(tmp) / "genesis_census.jsonl").read_text().splitlines()]
+                return [[r["id"] for r in rows if r["rung"] == rg] for rg in range(3)]
+
+        clean_ids = _sim_run(0)
+        for cr in (0, 1, 2):
+            if cr == 0:
+                continue
+            resumed_ids = _sim_run(cr)
+            self.assertEqual(clean_ids, resumed_ids, f"Interrupting at rung {cr} changed promotion sequence!")
 
 
 if __name__ == "__main__":

@@ -263,6 +263,15 @@ def _fmt_mem3(mp: dict | None) -> str:
     return f"{100.0 * mp.get('swap_drop', 0.0):+.1f} / {100.0 * mp.get('zero_drop', 0.0):+.1f} / {100.0 * mp.get('persist_d9_32_swap_drop', 0.0):+.1f}"
 
 
+def _fmt_pct_or_na(v: float | None, sem: float | None = None, bold: bool = False) -> str:
+    if v is None:
+        return "N/A"
+    core = f"{100.0 * v:.2f}%"
+    if sem is not None:
+        core = f"{core}±{100.0 * sem:.1f}"
+    return f"**{core}**" if bold else core
+
+
 def _motif_stats_v8(rows: list[dict]) -> dict[str, str]:
     if not rows:
         return {k: "—" for k in ("rec", "single", "strict1v", "gate_c", "mul_c", "sub_c", "mhop", "nz_init", "roots", "persist", "state")}
@@ -271,12 +280,12 @@ def _motif_stats_v8(rows: list[dict]) -> dict[str, str]:
     rec_ans = [a for a in ans if a.get("is_recurrent")]
     mp_rows = [r.get("memory_probe") for r in rows if isinstance(r.get("memory_probe"), dict) and r["memory_probe"]]
     persist_str = f"{100.0 * sum(1 for m in mp_rows if m.get('uses_persistent_memory')) / len(mp_rows):.0f}%" if mp_rows else "—"
-    uniq_roots = len({str((r.get("root_founders") or [r["id"]])[0]) for r in rows})
+    uniq_roots = len({str(rt) for r in rows for rt in (r.get("root_founders") or [r["id"]])})
     return {
         "rec": f"{100.0 * len(rec_ans) / n:.0f}%",
         "single": f"{100.0 * sum(1 for a in ans if a.get('anatomy_class') == 'single_vector_recurrent') / n:.0f}%",
         "strict1v": f"{100.0 * sum(1 for a in ans if a.get('is_strict_single_vector')) / n:.1f}%",
-        "gate_c": f"{100.0 * sum(1 for a in ans if a.get('has_gate_in_cycle')) / n:.0f}%",
+        "gate_c": f"{100.0 * sum(1 for a in ans if a.get('has_full_ternary_gate_in_cycle', a.get('has_gate_in_cycle'))) / n:.0f}%",
         "mul_c": f"{100.0 * sum(1 for a in ans if a.get('has_mul_in_cycle')) / n:.0f}%",
         "sub_c": f"{100.0 * sum(1 for a in ans if a.get('has_sub_in_cycle')) / n:.0f}%",
         "mhop": f"{100.0 * sum(1 for a in ans if a.get('has_multi_hop_feedback')) / n:.0f}%",
@@ -304,6 +313,7 @@ def load_live_evo8(run_dir: Path, top_k: int = 15) -> tuple[str, dict]:
 
     r0_soup = [r for r in r0_rows if r.get("stage") == "soup"]
     r0_mk = [r for r in r0_rows if str(r.get("proposal_source", "")).startswith("markov_r")]
+    r0_shuf = [r for r in r0_rows if str(r.get("proposal_source", "")).startswith("markov_shuf_r")]
     r0_ctrl = [r for r in r0_rows if str(r.get("proposal_source", "")).startswith("random_ctrl_r")]
     r0_evo = [r for r in r0_rows if r.get("stage") == "evo"]
     r0_stable = [r for r in r0_rows if r.get("stable") and r.get("val_bpt", 99.0) < 9.0]
@@ -316,7 +326,7 @@ def load_live_evo8(run_dir: Path, top_k: int = 15) -> tuple[str, dict]:
     lines.append(f"# HilbertDelta Evolution v8 — Giant Soup → Graph Markov → Speciated Breeding (`lib={prim_lib}`)")
     lines.append(f"- **Run dir:** `{run_dir}` | **Updated (UTC):** `{now_utc}`")
     lines.append(
-        f"- **Alien Census:** Rung 0 = `{len(r0_rows)}` (`{len(r0_soup)}` Soup + `{len(r0_mk)}` Markov + `{len(r0_ctrl)}` Ctrl + `{len(r0_evo)}` Evo; "
+        f"- **Alien Census:** Rung 0 = `{len(r0_rows)}` (`{len(r0_soup)}` Soup + `{len(r0_mk)}` Markov + `{len(r0_shuf)}` ShufCtrl + `{len(r0_ctrl)}` RandCtrl + `{len(r0_evo)}` Evo; "
         f"`{len(r0_stable)}` credible) → Rung 1 = `{len(r1_rows)}` (`{len(r1_stable)}` stable) → "
         f"Rung 2 = `{len(r2_conf)}` confirmed complete (`{len(r2_prov)}` provisional)"
     )
@@ -364,30 +374,33 @@ def load_live_evo8(run_dir: Path, top_k: int = 15) -> tuple[str, dict]:
             lines.append(f"| `{yname}` | {r0_s} | {r1_s} | {st_s} | {r2_s} | {rma_s} | {n5_s} | {sw_s} | {p_m:.2f}M / {rep.get('total_state_floats', 0)} / {tps:.0f}k |")
         lines.append("")
 
-    # 2. Stage-2 Graph Markov vs 20% Random Control Scorecard + Learned Grammar
-    mk_files = sorted(run_dir.glob("markov_r*.json"))
+    # 2. Stage-2 Graph Markov vs Matched Shuffled Control & Original Random Control Scorecard
+    mk_files = sorted(p for p in run_dir.glob("markov_r*.json") if "_shuf_" not in p.name)
     mk_hist = rstate.get("markov_history", [])
     if mk_files or mk_hist:
         stop_note = f" *(transitioned to Stage 3: `{rstate.get('markov_stopped_reason')}`)*" if rstate.get("markov_stopped_reason") else ""
-        lines.append(f"## Stage-2 Graph Markov vs 20% Random Control Scorecard{stop_note}")
-        lines.append("| Round | N (Mk/Ctrl) | R0 Cred (Mk/Ctrl) | R1 Mean (Mk vs Ctrl) | R1 Lift | R1 Best (Mk/Ctrl) | R2 Best (Mk/Ctrl) | Uniq Roots (R1) | Status |")
-        lines.append("|---:|---|---:|---|---:|---|---|---:|---|")
+        lines.append(f"## Stage-2 Graph Markov vs Matched Controls Scorecard (Preselected Independent Audit Panels){stop_note}")
+        lines.append("| Round | Arm | N R0 (Cred) | Audit R1 (n) | Audit R2 (ok/plan/fail) | Merit R1 Best | Merit R2 Best | GPU-s | Status |")
+        lines.append("|---:|---|---:|---|---|---:|---:|---:|---|")
         seen_rounds = set()
         for h in sorted(mk_hist, key=lambda x: int(x.get("round", 0))):
             rk = int(h["round"])
             seen_rounds.add(rk)
-            lift_pp = 100.0 * (h["markov_r1_mean"] - h["ctrl_r1_mean"])
-            st_lbl = "IMPROVED" if h.get("improved") else f"flat ({h.get('no_improve_streak', 0)})"
-            lines.append(
-                f"| R{rk} | {h['n_markov_r0']}/{h['n_ctrl_r0']} | "
-                f"{100.0 * h['markov_r0_cred']:.0f}% / {100.0 * h['ctrl_r0_cred']:.0f}% | "
-                f"**{100.0 * h['markov_r1_mean']:.2f}%** vs {100.0 * h['ctrl_r1_mean']:.2f}% | "
-                f"{lift_pp:+.2f} pp | "
-                f"{100.0 * h['markov_r1_best']:.2f}% / {100.0 * h['ctrl_r1_best']:.2f}% | "
-                f"{100.0 * h['markov_r2_best']:.2f}% / {100.0 * h['ctrl_r2_best']:.2f}% | "
-                f"{h['unique_roots_r1']} | {st_lbl} |"
-            )
-        # Also show an in-progress Markov round live before its final summary is written!
+            arms = h.get("arms", {})
+            exp_tag = " (exploratory)" if h.get("exploratory_audit") else ""
+            st_lbl = ("IMPROVED" if h.get("improved") else f"flat ({h.get('no_improve_streak', 0)})") + exp_tag
+            for arm_k, arm_lbl in (("markov", "Learned Markov"), ("shuf_ctrl", "Shuffled Ctrl"), ("random_ctrl", "Random Ctrl")):
+                a = arms.get(arm_k)
+                if not a:
+                    continue
+                cred_s = f"{100.0 * a['r0_cred']:.0f}%" if a.get("r0_cred") is not None else "N/A"
+                r1_aud_s = f"{_fmt_pct_or_na(a.get('r1_audit_mean'), a.get('r1_audit_sem'), bold=(arm_k=='markov'))} ({a.get('n_r1_audit_ok', 0)})"
+                r2_aud_s = f"{_fmt_pct_or_na(a.get('r2_audit_mean'), a.get('r2_audit_sem'), bold=(arm_k=='markov'))} ({a.get('n_r2_audit_ok', 0)}/{a.get('n_audit_planned', 0)}/{a.get('n_r2_audit_failed', 0)}f)"
+                lines.append(
+                    f"| R{rk} | `{arm_lbl}` | {a.get('n_r0', 0)} ({cred_s}) | {r1_aud_s} | {r2_aud_s} | "
+                    f"{_fmt_pct_or_na(a.get('r1_best'))} | {_fmt_pct_or_na(a.get('r2_best'))} | "
+                    f"{a.get('gpu_seconds', 0.0):.0f}s | {st_lbl if arm_k == 'markov' else 'control'} |"
+                )
         for mf in mk_files:
             try:
                 rk = int(mf.stem.split("markov_r")[-1])
@@ -395,23 +408,14 @@ def load_live_evo8(run_dir: Path, top_k: int = 15) -> tuple[str, dict]:
                 continue
             if rk in seen_rounds:
                 continue
-            r0m = [r for r in r0_rows if r.get("proposal_source") == f"markov_r{rk}"]
-            r0c = [r for r in r0_rows if r.get("proposal_source") == f"random_ctrl_r{rk}"]
-            r1m = [r for r in r1_stable if r.get("proposal_source") == f"markov_r{rk}"]
-            r1c = [r for r in r1_stable if r.get("proposal_source") == f"random_ctrl_r{rk}"]
-            m_mean = statistics.mean(r["rung1_mean"] for r in r1m) if r1m else 0.0
-            c_mean = statistics.mean(r["rung1_mean"] for r in r1c) if r1c else 0.0
-            m_cred = sum(1 for r in r0m if r.get("stable") and r.get("val_bpt", 99.0) < 9.0) / max(1, len(r0m))
-            c_cred = sum(1 for r in r0c if r.get("stable") and r.get("val_bpt", 99.0) < 9.0) / max(1, len(r0c))
-            lines.append(
-                f"| R{rk} | {len(r0m)}/{len(r0c)} | {100.0 * m_cred:.0f}% / {100.0 * c_cred:.0f}% | "
-                f"**{100.0 * m_mean:.2f}%** vs {100.0 * c_mean:.2f}% | {100.0 * (m_mean - c_mean):+.2f} pp | "
-                f"{100.0 * (max((r['rung1_mean'] for r in r1m), default=0.0)):.2f}% / {100.0 * (max((r['rung1_mean'] for r in r1c), default=0.0)):.2f}% | "
-                f"— / — | {len({str((r.get('root_founders') or [r['id']])[0]) for r in r1m})} | *in progress* |"
-            )
+            for arm_src, arm_lbl in ((f"markov_r{rk}", "Learned Markov"), (f"markov_shuf_r{rk}", "Shuffled Ctrl"), (f"random_ctrl_r{rk}", "Random Ctrl")):
+                r0a = [r for r in r0_rows if r.get("proposal_source") == arm_src]
+                r1a = [r for r in r1_stable if r.get("proposal_source") == arm_src]
+                cred_s = f"{100.0 * sum(1 for r in r0a if r.get('stable') and r.get('val_bpt', 99.0) < 9.0) / len(r0a):.0f}%" if r0a else "N/A"
+                r1_b = _fmt_pct_or_na(max((r["rung1_mean"] for r in r1a), default=None))
+                lines.append(f"| R{rk} | `{arm_lbl}` | {len(r0a)} ({cred_s}) | N/A | N/A | {r1_b} | N/A | — | *in progress* |")
         lines.append("")
 
-        # Print top learned grammar transitions from latest Markov model
         latest_mk = _rjson(mk_files[-1])
         td = latest_mk.get("top_discoveries", {})
         if td:
@@ -463,11 +467,12 @@ def load_live_evo8(run_dir: Path, top_k: int = 15) -> tuple[str, dict]:
     top25_r1 = sorted(r1_stable, key=lambda x: -x["rung1_mean"])[: max(1, len(r1_stable) // 4)] if r1_stable else []
     top10_r2 = r2_conf[:10]
     lines.append("## Emergent Motif & Lineage Diversity Tracker")
-    lines.append("| Cohort | N | Rec | 1-Vec | Strict1V | Gate-Cyc | Mul-Cyc | Sub-Cyc | MultiHop | Non0-Init | UniqRoots | PersistMem | State |")
+    lines.append("| Cohort | N | Rec | 1-Vec | Strict1V | Gate3-Cyc | Mul-Cyc | Sub-Cyc | MultiHop | Non0-Init | UniqRoots | PersistMem | State |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for label, cohort in (
         ("Stage-1 Giant Soup", r0_soup),
-        ("Stage-2 Markov Arm", r0_mk),
+        ("Stage-2 Learned Markov", r0_mk),
+        ("Stage-2 Shuffled Ctrl", r0_shuf),
         ("Stage-2 Random Ctrl", r0_ctrl),
         ("Stage-3 Speciated Evo", r0_evo),
         ("Top-25% Rung-1", top25_r1),
@@ -548,15 +553,16 @@ def load_live_evo8(run_dir: Path, top_k: int = 15) -> tuple[str, dict]:
     # 7. Real Blowup Failure Telemetry Summary (no masked 999s!)
     blowups = [r for r in (r0_rows + r1_rows + r2_rows) if r.get("abort_reason") == "eval_state_blowup" and r.get("fail_diag")]
     if blowups:
-        lines.append(f"## Real State-Blowup Failure Telemetry ({len(blowups)} events logged with actual peak state & node)")
-        lines.append("| Rung | ID | Anatomy | Actual BPT | Actual max|Ψ| | Peak Node | Metric |")
-        lines.append("|---:|---|---|---:|---:|---|---|")
+        lines.append(f"## Real State-Blowup Failure Telemetry ({len(blowups)} events logged with actual peak task, state & node)")
+        lines.append("| Rung | ID | Anatomy | Actual BPT | Actual max|Ψ| | Peak Node | Task / Replay | Metric |")
+        lines.append("|---:|---|---|---:|---:|---|---|---|")
         for r in blowups[-6:]:
             fd = r.get("fail_diag", {})
             pk = f"N{fd['peak_node_idx']} ({fd.get('peak_node_val')})" if "peak_node_idx" in fd else "—"
+            tsrc = fd.get("first_bad_task") or fd.get("peak_task") or fd.get("replay_source") or "—"
             lines.append(
                 f"| R{r.get('rung', 0)} | `{r['id']}` | `{r.get('anatomy_class', '?')}` | {r.get('val_bpt', 99.0):.3f} | "
-                f"{r.get('max_abs_psi', 999.0):.1f} | `{pk}` | `{fd.get('failed_metric', '?')}` |"
+                f"{r.get('max_abs_psi', 999.0):.1f} | `{pk}` | `{tsrc}` | `{fd.get('failed_metric', '?')}` |"
             )
         lines.append("")
 

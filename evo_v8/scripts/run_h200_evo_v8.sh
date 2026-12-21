@@ -34,6 +34,7 @@ R1_STREAMS="${6:-8}"
 
 echo "[EVO-V8] PY=$PY_BIN | GPUs=$CUDA_VISIBLE_DEVICES | out=$OUT_DIR | hours=$HOURS | soup_waves=$SOUP_WAVES | lib=$PRIM_LIB | r0_s=$R0_STREAMS | r1_s=$R1_STREAMS"
 "$PY_BIN" -m unittest \
+  tests.test_hilbert_evolution_v8.TestEvo8GenesisAndMarkov.test_astra_audit_all_seven_fixes \
   tests.test_hilbert_evolution_v8.TestEvo8GenesisAndMarkov.test_extended_ternary_primitives_arity_causality_and_streaming \
   tests.test_hilbert_evolution_v8.TestEvo8GenesisAndMarkov.test_unary_port_canonicalization_and_structural_ops \
   tests.test_hilbert_evolution_v8.TestEvo8GenesisAndMarkov.test_markov_enrichment_family_cap_and_sampling \
@@ -53,6 +54,7 @@ echo "[EVO-V8] PY=$PY_BIN | GPUs=$CUDA_VISIBLE_DEVICES | out=$OUT_DIR | hours=$H
   --markov-waves-per-round 24 \
   --markov-patience 2 \
   --markov-floor 0.20 \
+  --audit-per-arm 6 \
   --evo-gens 40 \
   --evo-pop 48 \
   --max-per-root 2 \

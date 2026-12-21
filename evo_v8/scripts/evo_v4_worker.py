@@ -151,6 +151,12 @@ def evaluate_arena_v4(
     net.eval()
     metrics: dict[str, dict] = {}
     max_psi = 0.0
+    nonfinite_state = False
+    nonfinite_logits = False
+    peak_task: str | None = None
+    peak_batch_start: int = 0
+    first_bad_task: str | None = None
+    first_bad_batch_start: int = 0
     tot_pre_ex = 0.0
     sat_vals = []
     bank_rms_list = []
@@ -208,7 +214,23 @@ def evaluate_arena_v4(
             bm = torch.as_tensor(mask_np[s:e], device=device, dtype=torch.bool)
             logits, diag = net.forward_logits(bt, return_diag=True)
 
-            max_psi = max(max_psi, float(diag["max_abs_psi"].item()))
+            cur_psi = float(diag["max_abs_psi"].item())
+            logits_ok = bool(torch.isfinite(logits).all().item())
+            if not logits_ok:
+                nonfinite_logits = True
+                if first_bad_task is None:
+                    first_bad_task = name
+                    first_bad_batch_start = int(s)
+            if not math.isfinite(cur_psi):
+                nonfinite_state = True
+                max_psi = float("nan")
+                if first_bad_task is None:
+                    first_bad_task = name
+                    first_bad_batch_start = int(s)
+            elif math.isfinite(max_psi) and (cur_psi > max_psi or peak_task is None):
+                max_psi = cur_psi
+                peak_task = name
+                peak_batch_start = int(s)
             tot_pre_ex += float(diag["pre_clamp_exceedances"].item())
             sat_vals.append(float(diag["saturation_frac"].item()))
             bank_rms_list.append(diag["bank_update_rms"].detach().cpu().numpy())
@@ -369,7 +391,14 @@ def evaluate_arena_v4(
         metrics[name] = entry
 
     telemetry = {
-        "max_abs_psi": float(max_psi),
+        "max_abs_psi": float("nan") if nonfinite_state else float(max_psi),
+        "nonfinite": bool(nonfinite_state or nonfinite_logits),
+        "nonfinite_state": bool(nonfinite_state),
+        "nonfinite_logits": bool(nonfinite_logits),
+        "peak_task": peak_task,
+        "peak_batch_start": int(peak_batch_start),
+        "first_bad_task": first_bad_task,
+        "first_bad_batch_start": int(first_bad_batch_start),
         "pre_clamp_exceedances": float(tot_pre_ex),
         "saturation_frac": float(np.mean(sat_vals)) if sat_vals else 0.0,
         "bank_update_rms": [float(x) for x in np.mean(np.stack(bank_rms_list, axis=0), axis=0)] if bank_rms_list else [],

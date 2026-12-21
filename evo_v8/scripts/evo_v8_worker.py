@@ -198,25 +198,178 @@ def _abort_row_v8(
 
 
 @torch.no_grad()
-def _probe_peak_node_diag(net: torch.nn.Module, probe_toks: torch.Tensor) -> dict:
-    """Inspect exact per-node peak activations on blowup so unbounded counters aren't masked as 999!"""
+def _probe_peak_node_diag(
+    net: torch.nn.Module,
+    probe_toks: torch.Tensor,
+    eval_suite: dict | None = None,
+    task_name: str | None = None,
+    batch_start: int = 0,
+    device: torch.device | None = None,
+) -> dict:
+    """Replay the ACTUAL failing task/batch (falling back to probe_toks) to inspect exact per-node peak activations!"""
     try:
         net.eval()
-        _, diag = net.forward_logits(probe_toks[:16], return_diag=True)
+        src_toks = probe_toks[:16]
+        src_label = "rung0_probe"
+        if eval_suite and task_name and task_name in eval_suite:
+            arr = eval_suite[task_name]["tokens"]
+            s0 = max(0, min(int(batch_start), max(0, arr.shape[0] - 1)))
+            dev = device or probe_toks.device
+            src_toks = torch.as_tensor(arr[s0 : s0 + 16], device=dev, dtype=torch.long)
+            src_label = f"{task_name}[{s0}:{s0 + src_toks.shape[0]}]"
+        logits, diag = net.forward_logits(src_toks, return_diag=True)
+        raw_m = float(diag["max_abs_psi"].item())
         out = {
-            "max_abs_psi": float(diag["max_abs_psi"].item()) if math.isfinite(float(diag["max_abs_psi"].item())) else None,
+            "replay_source": src_label,
+            "logits_finite": bool(torch.isfinite(logits).all().item()),
+            "max_abs_psi": raw_m if math.isfinite(raw_m) else None,
         }
         if "node_max_abs" in diag:
             vec = [float(x) if math.isfinite(float(x)) else None for x in diag["node_max_abs"].detach().cpu().tolist()]
+            nonfin_nodes = [i for i, v in enumerate(vec) if v is None]
             finite_pairs = [(i, v) for i, v in enumerate(vec) if v is not None]
             out["node_max_abs"] = [round(v, 3) if v is not None else None for v in vec]
-            if finite_pairs:
+            if nonfin_nodes:
+                out["nonfinite_nodes"] = nonfin_nodes
+                out["peak_node_idx"] = nonfin_nodes[0]
+                out["peak_node_val"] = "nonfinite"
+            elif finite_pairs:
                 pi, pv = max(finite_pairs, key=lambda kv: kv[1])
                 out["peak_node_idx"] = pi
                 out["peak_node_val"] = round(pv, 3)
         return out
     except Exception:
         return {}
+
+
+def _evaluate_and_validate_v8(
+    net: torch.nn.Module,
+    job: dict,
+    meta: dict,
+    base: dict,
+    rung: int,
+    arena_mix: str,
+    eval_suite: dict,
+    probe_toks: torch.Tensor,
+    probe_mask: torch.Tensor,
+    device: torch.device,
+    batch_size: int,
+    stream_hash: str,
+    dev_name: str,
+    gpu_slot: str,
+    param_count: int,
+    solo_tps: float,
+    init_loss: float,
+    loss_40: float,
+    loss_90: float,
+    steps_done: int,
+    elapsed: float,
+) -> dict:
+    """UNIFIED post-evaluation stability validator shared across multi-stream GPU AND sequential/CPU worker paths!"""
+    if rung == 0:
+        val_bpt, val_acc, max_psi = eval_rung0_probe(net, probe_toks, probe_mask)
+        if not (math.isfinite(val_bpt) and math.isfinite(max_psi) and max_psi < MAX_SAFE_STATE_V8):
+            fdiag = _probe_peak_node_diag(net, probe_toks)
+            fdiag["failed_metric"] = "nonfinite_bpt" if not math.isfinite(val_bpt) else ("nonfinite_state" if not math.isfinite(max_psi) else "state_exceeded_200")
+            return _abort_row_v8(
+                job, meta, stream_hash, dev_name, gpu_slot, param_count, "eval_state_blowup",
+                solo_tps=solo_tps, init_loss=init_loss, loss_40=loss_40, loss_90=loss_90,
+                steps_done=steps_done, seconds=elapsed, actual_val_bpt=val_bpt, actual_max_psi=max_psi, fail_diag=fdiag,
+            )
+        base.update({
+            "val_bpt": val_bpt,
+            "val_raw64_acc": val_acc,
+            "rung1_mean": 0.0,
+            "raw_overall": 0.0,
+            "axes": {},
+            "task_accuracy": {},
+            "depth_accuracy": {},
+            "memory_probe": {},
+            "max_abs_psi": max_psi,
+        })
+        return base
+
+    if rung == 1:
+        r1 = eval_rung1_fast(net, eval_suite, probe_toks, probe_mask, device=device, batch_size=batch_size)
+        val_bpt = float(r1["val_bpt"])
+        max_psi = float(r1["max_abs_psi"])
+        nonfin = bool(r1.get("nonfinite", False))
+        if nonfin or not (math.isfinite(val_bpt) and math.isfinite(max_psi) and max_psi < MAX_SAFE_STATE_V8):
+            fdiag = _probe_peak_node_diag(
+                net, probe_toks, eval_suite=eval_suite,
+                task_name=r1.get("peak_task"), batch_start=int(r1.get("peak_batch_start", 0)), device=device,
+            )
+            fdiag["peak_task"] = r1.get("peak_task")
+            fdiag["failed_metric"] = (
+                "nonfinite_bpt" if not math.isfinite(val_bpt)
+                else ("nonfinite_eval" if (nonfin or not math.isfinite(max_psi)) else "state_exceeded_200")
+            )
+            return _abort_row_v8(
+                job, meta, stream_hash, dev_name, gpu_slot, param_count, "eval_state_blowup",
+                solo_tps=solo_tps, init_loss=init_loss, loss_40=loss_40, loss_90=loss_90,
+                steps_done=steps_done, seconds=elapsed, actual_val_bpt=val_bpt, actual_max_psi=max_psi, fail_diag=fdiag,
+            )
+        base.update({
+            "val_bpt": val_bpt,
+            "val_raw64_acc": float(r1["val_raw64_acc"]),
+            "rung1_mean": float(r1["rung1_mean"]),
+            "raw_overall": float(r1["rung1_mean"]),
+            "axes": {},
+            "task_accuracy": r1["task_accuracy"],
+            "depth_accuracy": {},
+            "memory_probe": {},
+            "max_abs_psi": max_psi,
+        })
+        return base
+
+    # Rung 2 / Final TEST
+    val_bpt, val_acc, probe_psi = eval_rung0_probe(net, probe_toks, probe_mask)
+    metrics, telemetry, depth_acc, _ = evaluate_arena_v5_with_depths_and_ttc(
+        net, meta["eval_genome"], eval_suite, device=device, batch_size=batch_size
+    )
+    t_psi = float(telemetry["max_abs_psi"])
+    nonfin = bool(telemetry.get("nonfinite", False)) or (not math.isfinite(probe_psi)) or (not math.isfinite(t_psi)) or (not math.isfinite(val_bpt))
+    max_psi = float("nan") if (not math.isfinite(probe_psi) or not math.isfinite(t_psi)) else max(probe_psi, t_psi)
+    if nonfin or not (math.isfinite(max_psi) and max_psi < MAX_SAFE_STATE_V8):
+        bad_t = telemetry.get("first_bad_task") or telemetry.get("peak_task")
+        bad_s = int(telemetry.get("first_bad_batch_start", telemetry.get("peak_batch_start", 0)))
+        fdiag = _probe_peak_node_diag(net, probe_toks, eval_suite=eval_suite, task_name=bad_t, batch_start=bad_s, device=device)
+        fdiag["peak_task"] = telemetry.get("peak_task")
+        fdiag["first_bad_task"] = telemetry.get("first_bad_task")
+        fdiag["nonfinite_logits"] = bool(telemetry.get("nonfinite_logits", False))
+        fdiag["nonfinite_state"] = bool(telemetry.get("nonfinite_state", False))
+        fdiag["r2_eval_max_psi"] = t_psi if math.isfinite(t_psi) else None
+        fdiag["failed_metric"] = (
+            "nonfinite_logits" if telemetry.get("nonfinite_logits")
+            else ("nonfinite_bpt" if not math.isfinite(val_bpt)
+                  else ("nonfinite_state" if (nonfin or not math.isfinite(max_psi)) else "state_exceeded_200"))
+        )
+        return _abort_row_v8(
+            job, meta, stream_hash, dev_name, gpu_slot, param_count, "eval_state_blowup",
+            solo_tps=solo_tps, init_loss=init_loss, loss_40=loss_40, loss_90=loss_90,
+            steps_done=steps_done, seconds=elapsed, actual_val_bpt=val_bpt, actual_max_psi=max_psi, fail_diag=fdiag,
+        )
+
+    axes = score_axes_v5(metrics, arena_mix=arena_mix)
+    task_acc = {k: float(v["accuracy"]) for k, v in metrics.items()}
+    ckpt_path = job.get("save_ckpt")
+    if ckpt_path:
+        cp = Path(ckpt_path)
+        cp.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({"kind": meta["kind"], "genome": job["genome"], "state_dict": net.state_dict()}, cp)
+    mem_probe = eval_functional_memory_probes_v7(net, eval_suite, device=device)
+    base.update({
+        "val_bpt": val_bpt,
+        "val_raw64_acc": val_acc,
+        "rung1_mean": float(np.mean([task_acc[k] for k in RUNG1_FAST_TASKS if k in task_acc])),
+        "raw_overall": axes["overall"],
+        "axes": axes,
+        "task_accuracy": task_acc,
+        "depth_accuracy": depth_acc,
+        "memory_probe": mem_probe,
+        "max_abs_psi": max_psi,
+    })
+    return base
 
 
 @dataclass
@@ -420,83 +573,29 @@ def finalize_slot_v8(
         "abort_reason": None,
     })
 
-    if slot.rung == 0:
-        val_bpt, val_acc, max_psi = eval_rung0_probe(slot.net, probe_toks, probe_mask)
-        if not (math.isfinite(val_bpt) and math.isfinite(max_psi) and max_psi < MAX_SAFE_STATE_V8):
-            fdiag = _probe_peak_node_diag(slot.net, probe_toks)
-            fdiag["failed_metric"] = "nonfinite_bpt" if not math.isfinite(val_bpt) else ("nonfinite_state" if not math.isfinite(max_psi) else "state_exceeded_200")
-            return _abort_row_v8(
-                slot.job, slot.meta, slot.stream_hash, dev_name, gpu_slot, slot.param_count, "eval_state_blowup",
-                solo_tps=slot.solo_tps, init_loss=slot.init_loss, loss_40=slot.loss_40, loss_90=slot.loss_90,
-                steps_done=slot.steps_done, seconds=wave_elapsed, actual_val_bpt=val_bpt, actual_max_psi=max_psi, fail_diag=fdiag,
-            )
-        base.update({
-            "val_bpt": val_bpt,
-            "val_raw64_acc": val_acc,
-            "rung1_mean": 0.0,
-            "raw_overall": 0.0,
-            "axes": {},
-            "task_accuracy": {},
-            "depth_accuracy": {},
-            "memory_probe": {},
-            "max_abs_psi": max_psi,
-        })
-    elif slot.rung == 1:
-        r1 = eval_rung1_fast(slot.net, eval_suite, probe_toks, probe_mask, device=device, batch_size=min(256, max(64, B)))
-        if not (math.isfinite(r1["val_bpt"]) and math.isfinite(r1["max_abs_psi"]) and r1["max_abs_psi"] < MAX_SAFE_STATE_V8):
-            fdiag = _probe_peak_node_diag(slot.net, probe_toks)
-            fdiag["failed_metric"] = "state_exceeded_200" if math.isfinite(r1["max_abs_psi"]) else "nonfinite_state"
-            return _abort_row_v8(
-                slot.job, slot.meta, slot.stream_hash, dev_name, gpu_slot, slot.param_count, "eval_state_blowup",
-                solo_tps=slot.solo_tps, init_loss=slot.init_loss, loss_40=slot.loss_40, loss_90=slot.loss_90,
-                steps_done=slot.steps_done, seconds=wave_elapsed, actual_val_bpt=r1["val_bpt"], actual_max_psi=r1["max_abs_psi"], fail_diag=fdiag,
-            )
-        base.update({
-            "val_bpt": r1["val_bpt"],
-            "val_raw64_acc": r1["val_raw64_acc"],
-            "rung1_mean": r1["rung1_mean"],
-            "raw_overall": r1["rung1_mean"],
-            "axes": {},
-            "task_accuracy": r1["task_accuracy"],
-            "depth_accuracy": {},
-            "memory_probe": {},
-            "max_abs_psi": r1["max_abs_psi"],
-        })
-    else:
-        val_bpt, val_acc, _ = eval_rung0_probe(slot.net, probe_toks, probe_mask)
-        metrics, telemetry, depth_acc, _ = evaluate_arena_v5_with_depths_and_ttc(
-            slot.net, slot.meta["eval_genome"], eval_suite, device=device, batch_size=min(256, max(64, B))
-        )
-        max_psi = float(telemetry["max_abs_psi"])
-        if not (math.isfinite(val_bpt) and math.isfinite(max_psi) and max_psi < MAX_SAFE_STATE_V8):
-            fdiag = _probe_peak_node_diag(slot.net, probe_toks)
-            fdiag["failed_metric"] = "nonfinite_bpt" if not math.isfinite(val_bpt) else ("nonfinite_state" if not math.isfinite(max_psi) else "state_exceeded_200")
-            fdiag["r2_eval_max_psi"] = max_psi if math.isfinite(max_psi) else None
-            return _abort_row_v8(
-                slot.job, slot.meta, slot.stream_hash, dev_name, gpu_slot, slot.param_count, "eval_state_blowup",
-                solo_tps=slot.solo_tps, init_loss=slot.init_loss, loss_40=slot.loss_40, loss_90=slot.loss_90,
-                steps_done=slot.steps_done, seconds=wave_elapsed, actual_val_bpt=val_bpt, actual_max_psi=max_psi, fail_diag=fdiag,
-            )
-        axes = score_axes_v5(metrics, arena_mix=slot.arena_mix)
-        task_acc = {k: float(v["accuracy"]) for k, v in metrics.items()}
-        ckpt_path = slot.job.get("save_ckpt")
-        if ckpt_path:
-            cp = Path(ckpt_path)
-            cp.parent.mkdir(parents=True, exist_ok=True)
-            torch.save({"kind": slot.meta["kind"], "genome": slot.job["genome"], "state_dict": slot.net.state_dict()}, cp)
-        mem_probe = eval_functional_memory_probes_v7(slot.net, eval_suite, device=device)
-        base.update({
-            "val_bpt": val_bpt,
-            "val_raw64_acc": val_acc,
-            "rung1_mean": float(np.mean([task_acc[k] for k in RUNG1_FAST_TASKS if k in task_acc])),
-            "raw_overall": axes["overall"],
-            "axes": axes,
-            "task_accuracy": task_acc,
-            "depth_accuracy": depth_acc,
-            "memory_probe": mem_probe,
-            "max_abs_psi": max_psi,
-        })
-    return base
+    return _evaluate_and_validate_v8(
+        net=slot.net,
+        job=slot.job,
+        meta=slot.meta,
+        base=base,
+        rung=slot.rung,
+        arena_mix=slot.arena_mix,
+        eval_suite=eval_suite,
+        probe_toks=probe_toks,
+        probe_mask=probe_mask,
+        device=device,
+        batch_size=min(256, max(64, B)),
+        stream_hash=slot.stream_hash,
+        dev_name=dev_name,
+        gpu_slot=gpu_slot,
+        param_count=slot.param_count,
+        solo_tps=slot.solo_tps,
+        init_loss=slot.init_loss,
+        loss_40=slot.loss_40,
+        loss_90=slot.loss_90,
+        steps_done=slot.steps_done,
+        elapsed=wave_elapsed,
+    )
 
 
 def run_wave_gpu_v8(
@@ -648,6 +747,8 @@ def run_job_seq_v8(
 
     net, meta = _build_organism_v8(job, seed=seed, device=device)
     param_count = sum(p.numel() for p in net.parameters())
+    if param_count > MAX_PARAMS_V8:
+        return _abort_row_v8(job, meta, stream_hash, dev_name, gpu_slot, param_count, "param_limit")
     tokens0 = torch.as_tensor(batches_cpu[0], device=device, dtype=torch.long)
     B, T = tokens0.shape
 
@@ -726,26 +827,29 @@ def run_job_seq_v8(
         "stable": True,
         "abort_reason": None,
     })
-    if rung == 0:
-        val_bpt, val_acc, max_psi = eval_rung0_probe(net, probe_toks, probe_mask)
-        row.update({"val_bpt": val_bpt, "val_raw64_acc": val_acc, "rung1_mean": 0.0, "raw_overall": 0.0, "axes": {}, "task_accuracy": {}, "depth_accuracy": {}, "memory_probe": {}, "max_abs_psi": max_psi})
-    elif rung == 1:
-        r1 = eval_rung1_fast(net, eval_suite, probe_toks, probe_mask, device=device, batch_size=min(256, max(32, B)))
-        row.update({"val_bpt": r1["val_bpt"], "val_raw64_acc": r1["val_raw64_acc"], "rung1_mean": r1["rung1_mean"], "raw_overall": r1["rung1_mean"], "axes": {}, "task_accuracy": r1["task_accuracy"], "depth_accuracy": {}, "memory_probe": {}, "max_abs_psi": r1["max_abs_psi"]})
-    else:
-        val_bpt, val_acc, _ = eval_rung0_probe(net, probe_toks, probe_mask)
-        metrics, telemetry, depth_acc, _ = evaluate_arena_v5_with_depths_and_ttc(net, meta["eval_genome"], eval_suite, device=device, batch_size=min(256, max(32, B)))
-        axes = score_axes_v5(metrics, arena_mix=arena_mix)
-        task_acc = {k: float(v["accuracy"]) for k, v in metrics.items()}
-        mem_probe = eval_functional_memory_probes_v7(net, eval_suite, device=device)
-        row.update({
-            "val_bpt": val_bpt, "val_raw64_acc": val_acc,
-            "rung1_mean": float(np.mean([task_acc[k] for k in RUNG1_FAST_TASKS if k in task_acc])),
-            "raw_overall": axes["overall"], "axes": axes, "task_accuracy": task_acc, "depth_accuracy": depth_acc,
-            "memory_probe": mem_probe,
-            "max_abs_psi": float(telemetry["max_abs_psi"]),
-        })
-    return row
+    return _evaluate_and_validate_v8(
+        net=net,
+        job=job,
+        meta=meta,
+        base=row,
+        rung=rung,
+        arena_mix=arena_mix,
+        eval_suite=eval_suite,
+        probe_toks=probe_toks,
+        probe_mask=probe_mask,
+        device=device,
+        batch_size=min(256, max(32, B)),
+        stream_hash=stream_hash,
+        dev_name=dev_name,
+        gpu_slot=gpu_slot,
+        param_count=param_count,
+        solo_tps=tps,
+        init_loss=init_loss,
+        loss_40=loss_40,
+        loss_90=loss_90,
+        steps_done=steps,
+        elapsed=elapsed,
+    )
 
 
 def main() -> None:

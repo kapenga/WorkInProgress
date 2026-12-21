@@ -272,18 +272,23 @@ def _enforce_arity_and_canonicalize_v8(nodes: list[NodeGeneV8], edges: list[Edge
                         free_p = next((p for p in range(max_arity) if p not in used_p), 0)
                         kept.append(EdgeGeneV8(e.src, e.dst, e.delay, e.etype, free_p))
                 dedup = kept
-            # Ensure distinct ordered ports when multiple edges exist
+            # Ensure contiguous ordered ports 0..len(dedup)-1 (eliminates port-gap aliases like (0,1) vs (0,2)!)
             if len(dedup) >= 2:
                 dedup.sort(key=lambda x: (x.port, x.delay, x.src))
-                if len({e.port for e in dedup}) < len(dedup):
-                    dedup = [
-                        EdgeGeneV8(e.src, e.dst, e.delay, e.etype, idx)
-                        for idx, e in enumerate(dedup)
-                    ]
+                dedup = [
+                    EdgeGeneV8(e.src, e.dst, e.delay, e.etype, idx)
+                    for idx, e in enumerate(dedup)
+                ]
 
-        # Astra Evo7 review fix #2: ANY node with arity == 1 has an inactive port -> canonicalize port = 0!
+        # Canonicalize unary ports AND contiguous port gaps for all ordered-port ops!
         if len(dedup) == 1 and dedup[0].port != 0:
             dedup = [EdgeGeneV8(dedup[0].src, dedup[0].dst, dedup[0].delay, dedup[0].etype, 0)]
+        elif op in ORDERED_PORT_OPS_V8 and len(dedup) >= 2:
+            dedup.sort(key=lambda x: (x.port, x.delay, x.src))
+            if op not in BINARY_OPS_V8 and op not in TERNARY_OPS_V8:
+                # e.g. `sub` (multi-input): preserve binary split (0 vs 1) while collapsing empty port 0
+                if all(e.port >= 1 for e in dedup):
+                    dedup = [EdgeGeneV8(e.src, e.dst, e.delay, e.etype, 0) for e in dedup]
 
         dedup.sort(key=lambda x: (x.port, x.delay, x.src))
         out.extend(dedup)
@@ -524,12 +529,34 @@ def analyze_anatomy_v8(g: GenesisGraphV8) -> dict:
 
     mul_ops = {"mul", "complex_mul", "bilinear", "dot_proj"}
     gate_ops = {"gated_add", "convex_lerp"}
+    in_edges_by_dst: dict[int, list[EdgeGeneV8]] = defaultdict(list)
+    for e in g.edges:
+        in_edges_by_dst[e.dst].append(e)
+
+    def _is_full_independent_ternary(u: int) -> bool:
+        if g.nodes[u].op not in gate_ops:
+            return False
+        el = in_edges_by_dst[u]
+        if len(el) < 3:
+            return False
+        # Require at least 2 distinct (src, delay) streams and an independent 3rd gate signal (not identical to both a & b)
+        sig = [(e.src, e.delay) for e in el[:3]]
+        return len(set(sig)) >= 2 and (sig[2] != sig[0] or sig[2] != sig[1])
+
+    ternary_arity_counts = {"1": 0, "2": 0, "3": 0}
+    for u in range(1, len(g.nodes) - 1):
+        if g.nodes[u].op in gate_ops:
+            k_in = min(3, max(1, in_deg[u]))
+            ternary_arity_counts[str(k_in)] += 1
+
     has_mul_in_cycle = any(g.nodes[u].op in mul_ops and in_deg[u] >= 2 for u in cyc)
     has_mul_readout = any(
         (e.src in cyc) and (e.dst not in cyc) and (g.nodes[e.dst].op in mul_ops) and (in_deg[e.dst] >= 2)
         for e in g.edges
     )
-    has_gate_in_cycle = any(g.nodes[u].op in gate_ops and in_deg[u] >= 2 for u in cyc)
+    has_full_ternary_gate_in_cycle = any(_is_full_independent_ternary(u) for u in cyc)
+    has_low_arity_ternary_in_cycle = any(g.nodes[u].op in gate_ops and not _is_full_independent_ternary(u) for u in cyc)
+    has_gate_in_cycle = bool(has_full_ternary_gate_in_cycle)
     has_sub_in_cycle = any(g.nodes[u].op == "sub" and in_deg[u] >= 2 for u in cyc)
     has_direct_rec_to_out = any((e.src in cyc) and (e.dst == len(g.nodes) - 1) for e in g.edges)
     has_multi_hop_fb = any(len(comp) > 1 for comp in cyclic_sccs)
@@ -558,6 +585,9 @@ def analyze_anatomy_v8(g: GenesisGraphV8) -> dict:
         "has_mul_in_cycle": bool(has_mul_in_cycle),
         "has_mul_readout": bool(has_mul_readout),
         "has_gate_in_cycle": bool(has_gate_in_cycle),
+        "has_full_ternary_gate_in_cycle": bool(has_full_ternary_gate_in_cycle),
+        "has_low_arity_ternary_in_cycle": bool(has_low_arity_ternary_in_cycle),
+        "ternary_arity_counts": ternary_arity_counts,
         "has_sub_in_cycle": bool(has_sub_in_cycle),
         "has_direct_rec_to_out": bool(has_direct_rec_to_out),
         "has_parallel_sandwich": bool(len(part["pre_order"]) >= 1 and len(part["core_order"]) >= 1 and len(part["post_order"]) >= 2),
@@ -1074,6 +1104,29 @@ def sample_random_genesis_v8(
             port = rng.randint(0, mp) if mp > 0 else 0
             edges.append(EdgeGeneV8(src, dst, delay, etype, port))
 
+        # Give sampled 3-input operators (`gated_add`, `convex_lerp`) a fair 3-input trial while keeping 1/2-input variants!
+        for u in range(1, N - 1):
+            if nodes[u].op in TERNARY_OPS_V8 and rng.random() < 0.65:
+                cur_in = [e for e in edges if e.dst == u]
+                used_ports = {e.port for e in cur_in}
+                used_sig = {(e.src, e.delay) for e in cur_in}
+                for p_slot in range(3):
+                    if p_slot in used_ports:
+                        continue
+                    cands_src = []
+                    for s in range(0, N - 1):
+                        if s < u and (s, 0) not in used_sig:
+                            cands_src.append((s, 0))
+                        if p_delay > 0.0:
+                            dl = rng.choice((1, 1, 2, 4))
+                            if (s, dl) not in used_sig:
+                                cands_src.append((s, dl))
+                    if cands_src:
+                        s_pick, dl_pick = rng.choice(cands_src)
+                        edges.append(EdgeGeneV8(s_pick, u, dl_pick, rng.choice(EDGE_TYPES_V8), p_slot))
+                        used_ports.add(p_slot)
+                        used_sig.add((s_pick, dl_pick))
+
         if not GenesisGraphV8(tuple(nodes), tuple(edges)).is_connected:
             chain = sorted(rng.sample(range(1, N - 1), k=rng.randint(1, min(4, n_internal))))
             pts = [0] + chain + [N - 1]
@@ -1113,7 +1166,7 @@ def mutate_genesis_v8(
         nodes = list(cur.nodes)
         edges = list(cur.edges)
         N = len(nodes)
-        mtype = rng.choice((
+        mut_choices = [
             "add_edge",
             "del_edge",
             "mutate_delay",
@@ -1126,7 +1179,10 @@ def mutate_genesis_v8(
             "add_node",
             "del_node",
             "copy_subgraph",
-        ))
+        ]
+        if primitive_lib == "extended":
+            mut_choices.append("wire_full_ternary")
+        mtype = rng.choice(mut_choices)
 
         if mtype == "add_edge" and N >= 2:
             if rng.random() < 0.55:
@@ -1305,6 +1361,34 @@ def mutate_genesis_v8(
                         cloned_e[pi] = EdgeGeneV8(new_src, pe.dst, pe.delay, pe.etype, pe.port)
                 new_edges.extend(cloned_e)
                 nodes, edges = new_nodes, new_edges
+
+        elif mtype == "wire_full_ternary" and primitive_lib == "extended" and N > 2:
+            # Astra Evo8 review #7: create/complete a genuine 3-input ternary op (a, b, independent gate g) in 1 step!
+            tern_nodes = [i for i in range(1, N - 1) if nodes[i].op in TERNARY_OPS_V8]
+            u = rng.choice(tern_nodes) if (tern_nodes and rng.random() < 0.6) else rng.randint(1, N - 2)
+            nd = nodes[u]
+            new_op = nd.op if nd.op in TERNARY_OPS_V8 else rng.choice(TERNARY_OPS_V8)
+            nodes[u] = NodeGeneV8(nd.dim, new_op, nd.bound, nd.init_mode)
+            cur_in = [e for e in edges if e.dst == u]
+            edges = [e for e in edges if e.dst != u]
+            kept = cur_in[:3]
+            used_sig = {(e.src, e.delay) for e in kept}
+            # Ensure 3 live input edges with distinct (src, delay) signals on ports 0, 1, 2
+            while len(kept) < 3:
+                cands = []
+                for s in range(0, N - 1):
+                    if s < u and (s, 0) not in used_sig:
+                        cands.append((s, 0))
+                    for dl in (1, 2, 4):
+                        if (s, dl) not in used_sig:
+                            cands.append((s, dl))
+                if not cands:
+                    break
+                s_pick, dl_pick = rng.choice(cands)
+                kept.append(EdgeGeneV8(s_pick, u, dl_pick, rng.choice(EDGE_TYPES_V8), len(kept)))
+                used_sig.add((s_pick, dl_pick))
+            for pidx, ke in enumerate(kept[:3]):
+                edges.append(EdgeGeneV8(ke.src, u, ke.delay, ke.etype, pidx))
 
         cand = GenesisGraphV8(tuple(nodes), tuple(edges))
         if cand.is_connected and cand.total_state_floats <= max_state:
