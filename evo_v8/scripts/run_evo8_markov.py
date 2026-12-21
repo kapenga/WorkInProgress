@@ -684,6 +684,9 @@ def _load_run_state(root: Path, default_seed: int) -> tuple[dict, random.Random]
             "stage_closed": {"stage1": False, "stage2": False, "stage3": False},
             "elapsed_seconds": 0.0,
             "markov_history": [],
+            "markov_best_audit": -1.0,
+            "markov_best_r2_best": -1.0,
+            "markov_no_improve_streak": 0,
             "markov_stopped_reason": None,
             "all_done": False,
         }, rng
@@ -697,9 +700,20 @@ def _load_run_state(root: Path, default_seed: int) -> tuple[dict, random.Random]
     st.setdefault("stage_closed", {"stage1": False, "stage2": False, "stage3": False})
     st.setdefault("elapsed_seconds", 0.0)
     st.setdefault("markov_history", [])
+    st.setdefault("markov_best_audit", -1.0)
+    st.setdefault("markov_best_r2_best", -1.0)
+    st.setdefault("markov_no_improve_streak", 0)
     st.setdefault("markov_stopped_reason", None)
     st.setdefault("all_done", False)
     return st, rng
+
+
+def _row_allocated_gpu_sec(r: dict) -> float:
+    if "allocated_gpu_seconds" in r and r["allocated_gpu_seconds"] is not None:
+        return float(r["allocated_gpu_seconds"])
+    sec = float(r.get("seconds", 0.0))
+    ws = max(1, int(r.get("wave_slots", 1)))
+    return sec / float(ws)
 
 
 def _arm_stats(
@@ -714,16 +728,39 @@ def _arm_stats(
     r1_arm = [r for r in rung1_rows if r.get("proposal_source") == arm_source]
     r1_ok = [r for r in r1_arm if r.get("stable")]
     r2_arm = [r for r in r2_confirmed if r.get("proposal_source") == arm_source]
+    r2_raw_arm = [r for r in rung2_raw if r.get("proposal_source") == arm_source and not r.get("final", False)]
 
-    # Strictly preselected independent audit panel stats (NEVER polluted by merit picks!)
+    # Strictly preselected independent audit panel stats across ALL rungs (R0, R1, R2)!
+    r0_aud = [r for r in r0_arm if r["id"] in audit_ids]
+    r1_aud_all = [r for r in r1_arm if r["id"] in audit_ids]
     r1_aud = [r for r in r1_ok if r["id"] in audit_ids]
     r2_aud = [r for r in r2_arm if r["id"] in audit_ids]
-    r2_raw_aud = [r for r in rung2_raw if r.get("proposal_source") == arm_source and r["id"] in audit_ids and not r.get("final", False)]
-    r2_aud_failed = len({r["id"] for r in r2_raw_aud if not r.get("stable")})
+    r2_raw_aud = [r for r in r2_raw_arm if r["id"] in audit_ids]
+
+    r0_aud_fail_ids = {r["id"] for r in r0_aud if not r.get("stable")}
+    r1_aud_fail_ids = {r["id"] for r in r1_aud_all if not r.get("stable")} - r0_aud_fail_ids
+    r2_aud_fail_ids = {r["id"] for r in r2_raw_aud if not r.get("stable")} - r0_aud_fail_ids - r1_aud_fail_ids
+    tot_aud_failed = len(r0_aud_fail_ids | r1_aud_fail_ids | r2_aud_fail_ids)
+
+    exit_reasons: Counter = Counter()
+    for r in r0_aud:
+        if not r.get("stable"):
+            exit_reasons[f"R0:{r.get('abort_reason', 'fail')}"] += 1
+    for r in r1_aud_all:
+        if not r.get("stable"):
+            exit_reasons[f"R1:{r.get('abort_reason', 'fail')}"] += 1
+    for r in r2_raw_aud:
+        if not r.get("stable"):
+            exit_reasons[f"R2:{r.get('abort_reason', 'fail')}"] += 1
 
     n_r0 = len(r0_arm)
     r0_cred = (sum(1 for r in r0_arm if r.get("stable") and r.get("val_bpt", 99.0) < 9.0) / n_r0) if n_r0 > 0 else None
-    gpu_sec = sum(float(r.get("seconds", 0.0)) for r in r0_arm) + sum(float(r.get("seconds", 0.0)) for r in r1_arm) + sum(float(r.get("seconds", 0.0)) for r in r2_arm)
+    # Use shared-wave allocated GPU seconds across ALL rows (including failed R0/R1/R2 work!)
+    est_gpu_sec = (
+        sum(_row_allocated_gpu_sec(r) for r in r0_arm)
+        + sum(_row_allocated_gpu_sec(r) for r in r1_arm)
+        + sum(_row_allocated_gpu_sec(r) for r in r2_raw_arm)
+    )
 
     def _mean_or_none(xs: list[float]) -> float | None:
         return round(float(statistics.mean(xs)), 5) if xs else None
@@ -734,24 +771,31 @@ def _arm_stats(
     def _max_or_none(xs: list[float]) -> float | None:
         return round(float(max(xs)), 5) if xs else None
 
+    n_plan = len(audit_ids)
     return {
         "n_r0": n_r0,
         "r0_cred": round(r0_cred, 4) if r0_cred is not None else None,
         "n_r1_ok": len(r1_ok),
         "r1_mean": _mean_or_none([r["rung1_mean"] for r in r1_ok]),
         "r1_best": _max_or_none([r["rung1_mean"] for r in r1_ok]),
-        "n_audit_planned": len(audit_ids),
+        "n_audit_planned": n_plan,
+        "n_r0_audit_failed": len(r0_aud_fail_ids),
+        "n_r1_audit_failed": len(r1_aud_fail_ids),
         "n_r1_audit_ok": len(r1_aud),
         "r1_audit_mean": _mean_or_none([r["rung1_mean"] for r in r1_aud]),
         "r1_audit_sem": _sem_or_none([r["rung1_mean"] for r in r1_aud]),
         "n_r2_ok": len(r2_arm),
         "r2_best": _max_or_none([r["raw_overall"] for r in r2_arm]),
         "n_r2_audit_ok": len(r2_aud),
-        "n_r2_audit_failed": r2_aud_failed,
+        "n_r2_audit_failed": len(r2_aud_fail_ids),
+        "n_audit_failed_total": tot_aud_failed,
+        "audit_exit_reasons": dict(exit_reasons),
         "r2_audit_mean": _mean_or_none([r["raw_overall"] for r in r2_aud]),
         "r2_audit_sem": _sem_or_none([r["raw_overall"] for r in r2_aud]),
+        "r2_audit_yield_gt35_of_planned": round(sum(1 for r in r2_aud if r["raw_overall"] >= 0.35) / n_plan, 4) if n_plan > 0 else None,
         "r2_yield_gt35": sum(1 for r in r2_arm if r["raw_overall"] >= 0.35),
-        "gpu_seconds": round(float(gpu_sec), 2),
+        "est_gpu_seconds": round(float(est_gpu_sec), 2),
+        "gpu_seconds": round(float(est_gpu_sec), 2),
         "unique_roots_r1": len({str(rt) for r in r1_ok for rt in (r.get("root_founders") or [r["id"]])}),
     }
 
@@ -807,13 +851,18 @@ def run_evo8(args, root: Path) -> None:
     # Strict config validation on resume (checks ALL training, batch, seed & eval settings!)
     cfg_p = root / "config.json"
     cfg_payload = {
-        "evo_version": "evo8_v2_audited",
+        "evo_version": "evo8_v2_1_audited",
+        "rng": int(args.rng),
         "primitive_lib": args.primitive_lib,
         "arena_version": ARENA_V5_VERSION,
         "arena_mix": args.arena_mix,
         "r0_steps": int(args.r0_steps),
         "r1_steps": int(args.r1_steps),
         "r2_steps": int(args.r2_steps),
+        "r0_keep_frac": float(args.r0_keep_frac),
+        "r2_every_waves": int(args.r2_every_waves),
+        "r2_every_gens": int(args.r2_every_gens),
+        "r2_batch": int(args.r2_batch),
         "batch_size": int(args.batch_size),
         "eval_n": args.eval_n,
         "r0_seed": int(args.r0_seed),
@@ -828,6 +877,7 @@ def run_evo8(args, root: Path) -> None:
         "max_markov_rounds": int(args.max_markov_rounds),
         "markov_waves_per_round": int(args.markov_waves_per_round),
         "markov_patience": int(args.markov_patience),
+        "markov_floor": float(args.markov_floor),
         "audit_per_arm": int(args.audit_per_arm),
         "evo_gens": int(args.evo_gens),
         "evo_pop": int(args.evo_pop),
@@ -836,9 +886,14 @@ def run_evo8(args, root: Path) -> None:
         "max_evo_state": int(args.max_evo_state),
     }
     strict_keys = (
-        "primitive_lib", "arena_mix", "r0_steps", "r1_steps", "r2_steps",
+        "evo_version", "rng", "primitive_lib", "arena_mix",
+        "r0_steps", "r1_steps", "r2_steps", "r0_keep_frac",
+        "r2_every_waves", "r2_every_gens", "r2_batch",
         "batch_size", "eval_n", "r0_seed", "r1_seed", "r2_seeds",
-        "confirm_seeds", "test_seed_offset", "wave_size",
+        "confirm_seeds", "confirm_top", "test_seed_offset",
+        "wave_size", "soup_waves", "max_markov_rounds", "markov_waves_per_round",
+        "markov_patience", "markov_floor", "audit_per_arm",
+        "evo_gens", "evo_pop", "max_per_root_niches",
     )
     if cfg_p.exists():
         old_cfg = read_json(cfg_p)
@@ -1231,16 +1286,9 @@ def run_evo8(args, root: Path) -> None:
     # =========================================================================
     # STAGE 2: ITERATED GRAPH MARKOV ROUNDS (70% Learned / 15% Shuffled / 15% Random)
     # =========================================================================
-    no_improve_streak = 0
-    best_mk_audit = -1.0
-    best_mk_r2_best = -1.0
-    for h_prev in run_state.get("markov_history", []):
-        mk_a = h_prev.get("arms", {}).get("markov", {})
-        if mk_a.get("r1_audit_mean") is not None:
-            best_mk_audit = max(best_mk_audit, float(mk_a["r1_audit_mean"]))
-        if mk_a.get("r2_best") is not None:
-            best_mk_r2_best = max(best_mk_r2_best, float(mk_a["r2_best"]))
-        no_improve_streak = int(h_prev.get("no_improve_streak", 0))
+    no_improve_streak = int(run_state.get("markov_no_improve_streak", 0))
+    best_mk_audit = float(run_state.get("markov_best_audit", -1.0))
+    best_mk_r2_best = float(run_state.get("markov_best_r2_best", -1.0))
 
     if not run_state["stage_closed"].get("stage2", False):
         for mk_round in range(1, args.max_markov_rounds + 1):
@@ -1423,13 +1471,19 @@ def run_evo8(args, root: Path) -> None:
 
             summary["improved"] = bool(improved)
             summary["no_improve_streak"] = int(no_improve_streak)
+            run_state["markov_best_audit"] = float(best_mk_audit)
+            run_state["markov_best_r2_best"] = float(best_mk_r2_best)
+            run_state["markov_no_improve_streak"] = int(no_improve_streak)
             run_state["markov_history"] = [h for h in run_state["markov_history"] if int(h.get("round", -1)) != mk_round] + [summary]
+
+            # Compute plateau stop BEFORE marking round complete -> ONE atomic checkpoint!
+            stop_now = no_improve_streak >= args.markov_patience
+            if stop_now:
+                run_state["markov_stopped_reason"] = f"plateau_after_r{mk_round}"
             mark_done(r_done_tag)
             refresh_dashboard()
 
-            if no_improve_streak >= args.markov_patience:
-                run_state["markov_stopped_reason"] = f"plateau_after_r{mk_round}"
-                persist_state()
+            if stop_now:
                 print(f"[STAGE 2 -> STAGE 3] Markov plateaued ({no_improve_streak}/{args.markov_patience}) — launching Stage 3 Breeding!", flush=True)
                 break
 

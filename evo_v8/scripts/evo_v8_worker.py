@@ -135,6 +135,7 @@ def _provenance_fields(job: dict, meta: dict) -> dict:
         "fallback_mut": bool(job.get("fallback_mut", False)),
         "proposal_meta": dict(job.get("proposal_meta", {})),
         "promo_role": str(job.get("promo_role", "soup")),
+        "audit_panel": bool(job.get("audit_panel", False)),
         "anatomy": meta["anatomy"],
         "anatomy_class": meta["anatomy"]["anatomy_class"],
         "diagram": meta["diagram"],
@@ -164,8 +165,10 @@ def _abort_row_v8(
     actual_val_bpt: float | None = None,
     actual_max_psi: float | None = None,
     fail_diag: dict | None = None,
+    wave_slots: int = 1,
 ) -> dict:
     row = _provenance_fields(job, meta)
+    alloc_s = float(seconds) / max(1, int(wave_slots))
     row.update({
         "steps_done": int(steps_done),
         "device": dev_name,
@@ -174,6 +177,8 @@ def _abort_row_v8(
         "total_state_floats": int(meta["total_state_floats"]),
         "stream_hash": stream_hash,
         "seconds": float(seconds),
+        "wave_slots": int(max(1, wave_slots)),
+        "allocated_gpu_seconds": round(alloc_s, 4),
         "tokens_per_second": float(solo_tps) if reason in ("too_slow", "eval_state_blowup") else 0.0,
         "init_loss": float(init_loss) if math.isfinite(init_loss) else 999.0,
         "loss_40": float(loss_40) if math.isfinite(loss_40) else 999.0,
@@ -264,6 +269,7 @@ def _evaluate_and_validate_v8(
     loss_90: float,
     steps_done: int,
     elapsed: float,
+    wave_slots: int = 1,
 ) -> dict:
     """UNIFIED post-evaluation stability validator shared across multi-stream GPU AND sequential/CPU worker paths!"""
     if rung == 0:
@@ -275,6 +281,7 @@ def _evaluate_and_validate_v8(
                 job, meta, stream_hash, dev_name, gpu_slot, param_count, "eval_state_blowup",
                 solo_tps=solo_tps, init_loss=init_loss, loss_40=loss_40, loss_90=loss_90,
                 steps_done=steps_done, seconds=elapsed, actual_val_bpt=val_bpt, actual_max_psi=max_psi, fail_diag=fdiag,
+                wave_slots=wave_slots,
             )
         base.update({
             "val_bpt": val_bpt,
@@ -308,6 +315,7 @@ def _evaluate_and_validate_v8(
                 job, meta, stream_hash, dev_name, gpu_slot, param_count, "eval_state_blowup",
                 solo_tps=solo_tps, init_loss=init_loss, loss_40=loss_40, loss_90=loss_90,
                 steps_done=steps_done, seconds=elapsed, actual_val_bpt=val_bpt, actual_max_psi=max_psi, fail_diag=fdiag,
+                wave_slots=wave_slots,
             )
         base.update({
             "val_bpt": val_bpt,
@@ -348,6 +356,7 @@ def _evaluate_and_validate_v8(
             job, meta, stream_hash, dev_name, gpu_slot, param_count, "eval_state_blowup",
             solo_tps=solo_tps, init_loss=init_loss, loss_40=loss_40, loss_90=loss_90,
             steps_done=steps_done, seconds=elapsed, actual_val_bpt=val_bpt, actual_max_psi=max_psi, fail_diag=fdiag,
+            wave_slots=wave_slots,
         )
 
     axes = score_axes_v5(metrics, arena_mix=arena_mix)
@@ -547,7 +556,7 @@ def finalize_slot_v8(
         return _abort_row_v8(
             slot.job, slot.meta, slot.stream_hash, dev_name, gpu_slot, slot.param_count, reason,
             solo_tps=slot.solo_tps, init_loss=slot.init_loss, loss_40=slot.loss_40, loss_90=slot.loss_90,
-            steps_done=slot.steps_done, seconds=wave_elapsed,
+            steps_done=slot.steps_done, seconds=wave_elapsed, wave_slots=wave_n,
         )
 
     slope = max(0.0, (slot.loss_mid - final_loss)) if math.isfinite(slot.loss_mid) else 0.0
@@ -560,6 +569,8 @@ def finalize_slot_v8(
         "total_state_floats": slot.meta["total_state_floats"],
         "stream_hash": slot.stream_hash,
         "seconds": float(wave_elapsed),
+        "wave_slots": int(max(1, wave_n)),
+        "allocated_gpu_seconds": round(float(wave_elapsed) / max(1, wave_n), 4),
         "tokens_per_second": float(slot.solo_tps),
         "wave_aggregate_tps": float((wave_n * slot.steps * B * T) / max(1e-6, wave_elapsed)),
         "init_loss": float(slot.init_loss),
@@ -595,6 +606,7 @@ def finalize_slot_v8(
         loss_90=slot.loss_90,
         steps_done=slot.steps_done,
         elapsed=wave_elapsed,
+        wave_slots=wave_n,
     )
 
 
@@ -669,7 +681,7 @@ def run_wave_gpu_v8(
                 if (not math.isfinite(lv)) or lv > 10.0:
                     s.nan_abort = True
                     s.abort_reason = "step40_nan"
-                elif (s.meta["kind"] != "yardstick_v6") and (lv > s.init_loss - STEP40_MIN_DROP_V8):
+                elif (s.meta["kind"] != "yardstick_v6") and (not s.job.get("audit_panel", False)) and (lv > s.init_loss - STEP40_MIN_DROP_V8):
                     s.nan_abort = True
                     s.abort_reason = "step40_no_learn"
         elif step_idx == check_90:
@@ -682,7 +694,7 @@ def run_wave_gpu_v8(
                 if (not math.isfinite(lv)) or lv > 10.0:
                     s.nan_abort = True
                     s.abort_reason = "step90_nan"
-                elif s.meta["kind"] != "yardstick_v6":
+                elif (s.meta["kind"] != "yardstick_v6") and (not s.job.get("audit_panel", False)):
                     if (lv > s.init_loss - STEP90_MIN_DROP_V8) or (lv > 4.65 and (s.loss_40 - lv) < 0.04):
                         s.nan_abort = True
                         s.abort_reason = "step90_stalled"
@@ -795,11 +807,11 @@ def run_job_seq_v8(
         final_loss = lv
         if step_idx == check_40:
             loss_40 = lv
-            if meta["kind"] != "yardstick_v6" and lv > init_loss - STEP40_MIN_DROP_V8:
+            if meta["kind"] != "yardstick_v6" and (not job.get("audit_panel", False)) and lv > init_loss - STEP40_MIN_DROP_V8:
                 return _abort_row_v8(job, meta, stream_hash, dev_name, gpu_slot, param_count, "step40_no_learn", init_loss=init_loss, loss_40=lv, steps_done=step_idx)
         if step_idx == check_90:
             loss_90 = lv
-            if meta["kind"] != "yardstick_v6" and ((lv > init_loss - STEP90_MIN_DROP_V8) or (lv > 4.65 and (loss_40 - lv) < 0.04)):
+            if meta["kind"] != "yardstick_v6" and (not job.get("audit_panel", False)) and ((lv > init_loss - STEP90_MIN_DROP_V8) or (lv > 4.65 and (loss_40 - lv) < 0.04)):
                 return _abort_row_v8(job, meta, stream_hash, dev_name, gpu_slot, param_count, "step90_stalled", init_loss=init_loss, loss_40=loss_40, loss_90=lv, steps_done=step_idx)
         if step_idx == mid_step:
             loss_mid = lv
@@ -816,6 +828,8 @@ def run_job_seq_v8(
         "total_state_floats": meta["total_state_floats"],
         "stream_hash": stream_hash,
         "seconds": elapsed,
+        "wave_slots": 1,
+        "allocated_gpu_seconds": round(float(elapsed), 4),
         "tokens_per_second": tps,
         "init_loss": init_loss,
         "loss_40": loss_40 if math.isfinite(loss_40) else final_loss,

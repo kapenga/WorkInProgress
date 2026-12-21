@@ -159,60 +159,63 @@ def _cap_family_weights(
     id_to_roots: dict[str, str | list[str]],
     max_family_share: float = 0.06,
 ) -> dict[str, float]:
-    """Exact iterative water-filling projection onto the capped simplex!
-    Guarantees every root-founder family has normalized share <= max(max_family_share, 1 / n_roots)."""
+    """Exact iterative graph-weight projection onto the capped root-share simplex!
+    Works identically for single-root AND mixed-ancestry crossover graphs: guarantees every
+    root founder's exact split share <= max(max_family_share, 1 / n_roots) AFTER normalization."""
     if not id_weights:
         return {}
     clean_w = {cid: max(0.0, float(w)) for cid, w in id_weights.items()}
-    tot = sum(clean_w.values())
-    if tot <= 0.0:
+    orig_tot = sum(clean_w.values())
+    if orig_tot <= 0.0:
         return {cid: 0.0 for cid in clean_w}
 
-    # Support either single root string or list of root founders (for crossovers)
     norm_roots: dict[str, list[str]] = {}
-    fam_sum: dict[str, float] = defaultdict(float)
-    for cid, w in clean_w.items():
+    all_roots: set[str] = set()
+    for cid in clean_w:
         raw_r = id_to_roots.get(cid, cid)
         rlist = [str(raw_r)] if isinstance(raw_r, str) else [str(x) for x in (raw_r or [cid])]
         rlist = sorted(set(rlist))
         norm_roots[cid] = rlist
-        share_each = w / float(len(rlist))
-        for rt in rlist:
-            fam_sum[rt] += share_each
+        all_roots.update(rlist)
 
-    n_fams = len(fam_sum)
+    n_fams = len(all_roots)
     eff_cap = max(float(max_family_share), 1.0 / max(1, n_fams))
 
-    # Iterative water-filling on family shares so final normalized sum == 1.0 and max(share) <= eff_cap!
-    shares = {rt: val / tot for rt, val in fam_sum.items()}
-    capped: set[str] = set()
-    for _ in range(n_fams + 2):
-        over = [rt for rt, sh in shares.items() if rt not in capped and sh > eff_cap + 1e-12]
+    # Iterative multiplicative projection directly on graph weights (exact even with arbitrary crossover overlaps!)
+    cur = {cid: w / orig_tot for cid, w in clean_w.items()}
+    for _ in range(60):
+        split: dict[str, float] = defaultdict(float)
+        for cid, w in cur.items():
+            rlist = norm_roots[cid]
+            sh = w / float(len(rlist))
+            for rt in rlist:
+                split[rt] += sh
+        over = {rt: sh for rt, sh in split.items() if sh > eff_cap + 1e-11}
         if not over:
             break
-        for rt in over:
-            capped.add(rt)
-            shares[rt] = eff_cap
-        rem_mass = max(0.0, 1.0 - eff_cap * len(capped))
-        uncapped = [rt for rt in shares if rt not in capped]
-        unc_sum = sum(shares[rt] for rt in uncapped)
-        if not uncapped or unc_sum <= 0.0:
+        # Scale down every graph touching any over-cap root, and preserve uncapped mass smoothly
+        for cid, w in list(cur.items()):
+            r_over = [rt for rt in norm_roots[cid] if rt in over]
+            if r_over:
+                cur[cid] = w * min(eff_cap / over[rt] for rt in r_over)
+        s_now = sum(cur.values())
+        if s_now <= 0.0:
             break
-        scale_u = rem_mass / unc_sum
-        for rt in uncapped:
-            shares[rt] *= scale_u
+        # Redistribute freed mass ONLY to graphs with ZERO roots at/above cap so capped roots stay pinned!
+        at_cap = set(over.keys()) | {rt for rt, sh in split.items() if sh >= eff_cap - 1e-11}
+        free_ids = [cid for cid in cur if not any(rt in at_cap for rt in norm_roots[cid])]
+        free_sum = sum(cur[cid] for cid in free_ids)
+        rem = 1.0 - s_now
+        if free_ids and free_sum > 0.0 and rem > 0.0:
+            mult_f = (free_sum + rem) / free_sum
+            for cid in free_ids:
+                cur[cid] *= mult_f
+        else:
+            inv = 1.0 / s_now
+            for cid in cur:
+                cur[cid] *= inv
 
-    fam_mult = {
-        rt: (shares[rt] * tot / fam_sum[rt]) if fam_sum[rt] > 0.0 else 1.0
-        for rt in fam_sum
-    }
-    out = {}
-    for cid, w in clean_w.items():
-        rlist = norm_roots[cid]
-        # Average family multiplier across all root founders of this organism
-        mult = sum(fam_mult[rt] for rt in rlist) / float(len(rlist))
-        out[cid] = w * mult
-    return out
+    return {cid: w * orig_tot for cid, w in cur.items()}
 
 
 def _cohort_log_lifts(

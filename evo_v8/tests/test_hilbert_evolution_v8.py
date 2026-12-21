@@ -438,11 +438,25 @@ class TestEvo8GenesisAndMarkov(unittest.TestCase):
                 return [[r["id"] for r in rows if r["rung"] == rg] for rg in range(3)]
 
         clean_ids = _sim_run(0)
-        for cr in (0, 1, 2):
-            if cr == 0:
-                continue
+        for cr in (1, 2):
             resumed_ids = _sim_run(cr)
             self.assertEqual(clean_ids, resumed_ids, f"Interrupting at rung {cr} changed promotion sequence!")
+
+        # 7. Evo8 v2.1 follow-up checks: mixed-ancestry cap + shared-wave allocated GPU-s + audit late-bloomer bypass!
+        wt_mix = {"A": 100.0, "AB": 1.0, "B": 1.0, "C": 1.0}
+        rt_mix = {"A": ["A"], "AB": ["A", "B"], "B": ["B"], "C": ["C"]}
+        cap_mix = _cap_family_weights(wt_mix, rt_mix, 0.40)
+        tot_m = sum(cap_mix.values())
+        split_a = sum(cap_mix[k] / len(v) for k, v in rt_mix.items() if "A" in v) / tot_m
+        self.assertLessEqual(split_a, 0.40001)
+
+        wave_rows = [
+            {"id": str(i), "proposal_source": "markov_r1", "seconds": 10.0, "wave_slots": 12,
+             "allocated_gpu_seconds": 10.0 / 12.0, "stable": True, "val_bpt": 2.0}
+            for i in range(12)
+        ]
+        st_arm = ctl_v8._arm_stats("markov_r1", set(), wave_rows, [], [], [])
+        self.assertAlmostEqual(st_arm["est_gpu_seconds"], 10.0, places=2)
 
 
 if __name__ == "__main__":

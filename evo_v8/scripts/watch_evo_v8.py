@@ -380,7 +380,7 @@ def load_live_evo8(run_dir: Path, top_k: int = 15) -> tuple[str, dict]:
     if mk_files or mk_hist:
         stop_note = f" *(transitioned to Stage 3: `{rstate.get('markov_stopped_reason')}`)*" if rstate.get("markov_stopped_reason") else ""
         lines.append(f"## Stage-2 Graph Markov vs Matched Controls Scorecard (Preselected Independent Audit Panels){stop_note}")
-        lines.append("| Round | Arm | N R0 (Cred) | Audit R1 (n) | Audit R2 (ok/plan/fail) | Merit R1 Best | Merit R2 Best | GPU-s | Status |")
+        lines.append("| Round | Arm | N R0 (Cred) | Audit R1 (n) | Audit R2 (ok/plan/all_fail) | Merit R1 Best | Merit R2 Best | Est GPU-s | Status |")
         lines.append("|---:|---|---:|---|---|---:|---:|---:|---|")
         seen_rounds = set()
         for h in sorted(mk_hist, key=lambda x: int(x.get("round", 0))):
@@ -395,11 +395,13 @@ def load_live_evo8(run_dir: Path, top_k: int = 15) -> tuple[str, dict]:
                     continue
                 cred_s = f"{100.0 * a['r0_cred']:.0f}%" if a.get("r0_cred") is not None else "N/A"
                 r1_aud_s = f"{_fmt_pct_or_na(a.get('r1_audit_mean'), a.get('r1_audit_sem'), bold=(arm_k=='markov'))} ({a.get('n_r1_audit_ok', 0)})"
-                r2_aud_s = f"{_fmt_pct_or_na(a.get('r2_audit_mean'), a.get('r2_audit_sem'), bold=(arm_k=='markov'))} ({a.get('n_r2_audit_ok', 0)}/{a.get('n_audit_planned', 0)}/{a.get('n_r2_audit_failed', 0)}f)"
+                tot_f = a.get("n_audit_failed_total", a.get("n_r2_audit_failed", 0))
+                r2_aud_s = f"{_fmt_pct_or_na(a.get('r2_audit_mean'), a.get('r2_audit_sem'), bold=(arm_k=='markov'))} ({a.get('n_r2_audit_ok', 0)}/{a.get('n_audit_planned', 0)}/{tot_f}f)"
+                est_s = a.get("est_gpu_seconds", a.get("gpu_seconds", 0.0))
                 lines.append(
                     f"| R{rk} | `{arm_lbl}` | {a.get('n_r0', 0)} ({cred_s}) | {r1_aud_s} | {r2_aud_s} | "
                     f"{_fmt_pct_or_na(a.get('r1_best'))} | {_fmt_pct_or_na(a.get('r2_best'))} | "
-                    f"{a.get('gpu_seconds', 0.0):.0f}s | {st_lbl if arm_k == 'markov' else 'control'} |"
+                    f"{est_s:.0f}s | {st_lbl if arm_k == 'markov' else 'control'} |"
                 )
         for mf in mk_files:
             try:
