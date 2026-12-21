@@ -35,6 +35,7 @@ from evo_v8_genesis import EdgeGeneV8, NodeGeneV8
 from evo_v9_genesis import (
     FeedbackGeneV9,
     GenesisGraphV9,
+    SparseRegisterReadV9,
     SwitchboardGeneV9,
     analyze_anatomy_v9,
     build_evo8_reference_genomes_v9,
@@ -43,18 +44,40 @@ from evo_v9_genesis import (
     mutate_genesis_v9,
     sample_random_genesis_v9,
 )
-from evo_v9_markov import fit_multitier_markov_v9, sample_from_markov_tier_v9
-from evo_v9_worker import MAX_SAFE_STATE_V9, eval_world_swap_test_v9
+from evo_v9_markov import _tier_weights, fit_multitier_markov_v9, sample_from_markov_tier_v9
+from evo_v9_worker import (
+    MAX_SAFE_STATE_V9,
+    build_worker_optimizer_v9,
+    compute_mixed_ce_loss_v9,
+    eval_world_swap_test_v9,
+)
 from evo_v9_worlds import (
     REG_RAM_SLOTS,
     REG_ROM_SLOTS,
     REG_SLOT_BYTES,
     REG_TOTAL_BYTES,
     REG_TOTAL_SLOTS,
+    TOK_APPLY_ADD,
+    TOK_APPLY_MAX,
+    TOK_APPLY_SUB,
+    TOK_PAD,
+    TOK_UNK,
+    _gen_knowledge_domain_batch,
     build_full_4mb_world_store,
+    build_indexed_world_tensor,
     build_knowledge_suite_v9,
+    build_or_load_stream_v9,
     compute_evo9_fitness,
+    generate_synthetic_world,
     oracle_lookup_world,
+    world_to_records,
+)
+from run_evo9_nmlabs import (
+    _is_read_capable,
+    _r1_combined_score,
+    _select_r0_to_r1_v9,
+    build_finalist_manifest_v9,
+    select_r2_promotions_v9,
 )
 
 
@@ -148,7 +171,8 @@ class Evo9NMLabsTests(unittest.TestCase):
             62, 58, t2[:, 7], t2[:, 8], 59, t2[:, 10]
         )
         tr_mask[:, 5] = True
-        keep = torch.arange(len(t2), device=addr_dev) % 4 != 0
+        # Exclude inline-fact rows (where distractor matches queried (e, r)) so every row is strictly store-only!
+        keep = (t2[:, 2] != t2[:, 7]) | (t2[:, 3] != t2[:, 8])
         tr_toks, tr_mask, tr_wids = tr_toks[keep], tr_mask[keep], w2[keep]
 
         opt = torch.optim.AdamW(net_addr.parameters(), lr=6e-3)
@@ -487,8 +511,420 @@ class Evo9NMLabsTests(unittest.TestCase):
             # Verify watcher renders cleanly on Windows without killing process!
             subprocess.run([sys.executable, str(SCRIPTS_DIR / "watch_evo_v9.py"), "--run-dir", str(run_a)], check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertTrue((run_a / "LIVE_EVO9.md").exists())
+
+            # Verify strict config validation rejects modified soup_waves / eval_n / r2_promo_k on resume!
+            bad_res = subprocess.run(
+                base_cmd + ["--run-dir", str(run_a), "--r2-promo-k", "4"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            self.assertNotEqual(bad_res.returncode, 0)
+            self.assertIn("Resume config mismatch", bad_res.stdout)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_knowledge_world_integrity_disjoint_rom_ram_and_masked_loss(self) -> None:
+        # 1) Dev suite audit: 0 stale 2-hop pointers, 0 wrong 2-hop labels, balanced conflict shortcut,
+        #    independent grounded apply ops [52, 53, 54] across all worlds, 0 distractor collisions, 0 ambiguous aliases!
+        dev_suite, dev_pack, _ = build_knowledge_suite_v9(split="dev", n_per_task=128, seed_offset=0)
+        mh = dev_suite["know_multihop"]
+        for row, wi in zip(mh["tokens"], mh["world_ids"]):
+            e, r1, r2, _, ans = map(int, row[2:7])
+            # Independently verify hop 1 and hop 2 strictly from the packed public store!
+            v_hop1 = oracle_lookup_world(dev_pack, int(wi), e, r1)
+            self.assertGreaterEqual(v_hop1, 0)
+            self.assertLess(v_hop1, 16)
+            v_hop2 = oracle_lookup_world(dev_pack, int(wi), v_hop1, r2)
+            self.assertEqual(ans, v_hop2)
+
+        # Deterministic fixture: authority override changes hop-1 target & missing/tied 2nd hop yields TOK_UNK!
+        w_fix = generate_synthetic_world(7777)
+        for (e, r1), v1 in w_fix.next_hop.items():
+            # Every next_hop entry MUST equal the post-conflict resolved value (0..15)
+            self.assertEqual(v1, w_fix.conflicts.get((e, r1), TOK_UNK))
+            self.assertTrue(0 <= v1 < 16)
+
+        # Conflict shortcut matches actual empirical majority class!
+        cf = dev_suite["know_conflict"]
+        cf_ans = [int(r[m][0]) for r, m in zip(cf["tokens"], cf["mask"])]
+        from collections import Counter as _Ctr
+        emp_major = max(_Ctr(cf_ans).values()) / len(cf_ans)
+        self.assertAlmostEqual(cf["shortcut_acc"], emp_major, places=6)
+        self.assertLessEqual(cf["shortcut_acc"], 0.60)
+
+        # Apply ops independent per world and strictly grounded {ADD=52, SUB=53, MAX=54}!
+        ap = dev_suite["know_apply"]
+        for wi in range(8):
+            ops_w = sorted(set(int(x) for x in ap["tokens"][ap["world_ids"] == wi, 1].tolist()))
+            self.assertEqual(ops_w, [TOK_APPLY_ADD, TOK_APPLY_SUB, TOK_APPLY_MAX], msg=f"world {wi} ops={ops_w}")
+
+        # Train batches: 0 distractor collisions, 0 ambiguous aliases, 0 multihop disagreements!
+        tr_worlds = [generate_synthetic_world(10000 + i) for i in range(8)]
+        rr = random.Random(77)
+        td = _gen_knowledge_domain_batch("know_direct", tr_worlds, 1024, rr)["tokens"]
+        coll_disagree = int(((td[:, 2] == td[:, 7]) & (td[:, 3] == td[:, 8]) & (td[:, 5] != td[:, 10])).sum())
+        self.assertEqual(coll_disagree, 0)
+        ta = _gen_knowledge_domain_batch("know_assoc", tr_worlds, 1024, rr)["tokens"]
+        self.assertEqual(int((ta[:, 2] == ta[:, 5]).sum()), 0)
+        tm = _gen_knowledge_domain_batch("know_multihop", tr_worlds, 1024, rr)
+        disagree_mh = 0
+        for row, wi in zip(tm["tokens"], tm["world_ids"]):
+            e, r1, r2, _, ans = map(int, row[2:7])
+            v1 = tr_worlds[int(wi)].conflicts.get((e, r1), TOK_UNK)
+            v2 = tr_worlds[int(wi)].conflicts.get((v1, r2), TOK_UNK) if 0 <= v1 < 16 else TOK_UNK
+            if ans != v2:
+                disagree_mh += 1
+        self.assertEqual(disagree_mh, 0)
+
+        # 2) Disjoint ROM (super-pages 0..59) vs RAM tail (super-pages 60..63 = final 4,096 slots): 0 ROM records in RAM tail!
+        full_4mb = build_full_4mb_world_store(world_to_records(tr_worlds[0]), fill_distractors=64, seed=99)
+        ram_tail_nonzero = int((abs(full_4mb.keys[0, -REG_RAM_SLOTS:]).sum(axis=-1) > 0).sum())
+        self.assertEqual(ram_tail_nonzero, 0)
+
+        # 3) Masked mixed-stream CE loss ignores ALL PAD tokens on knowledge rows!
+        B, T, V = 8, 16, 64
+        logits = torch.randn(B, T, V, requires_grad=True)
+        targets = torch.randint(0, 64, (B, T))
+        wids = torch.tensor([-1, -1, -1, -1, 0, 1, 2, 3], dtype=torch.long)
+        lmask = torch.zeros((B, T), dtype=torch.bool)
+        lmask[:4, :] = True
+        lmask[4:, 9] = True
+        targets[4:, :9] = TOK_PAD
+        targets[4:, 10:] = TOK_PAD
+        loss_a = compute_mixed_ce_loss_v9(logits, targets, wids, lmask)
+        # Mutate masked-out PAD positions on knowledge rows -> loss MUST be identical to 0.0!
+        targets_mut = targets.clone()
+        targets_mut[4:, 0] = 7
+        targets_mut[4:, 15] = 13
+        loss_b = compute_mixed_ce_loss_v9(logits, targets_mut, wids, lmask)
+        self.assertAlmostEqual(float(loss_a.item()), float(loss_b.item()), places=6)
+        # Uniform zero logits MUST have exact CE = ln(64) (never scaled by sequence length T!)
+        import math as _math
+        z_logits = torch.zeros((B, T, V))
+        loss_u = compute_mixed_ce_loss_v9(z_logits, targets, wids, lmask)
+        self.assertAlmostEqual(float(loss_u.item()), _math.log(V), places=5)
+
+        # 4) Stream cache returns 5-tuple with explicit loss_masks & non-empty stream_hash!
+        tmp = Path(tempfile.mkdtemp(prefix="evo9_stream_"))
+        try:
+            batches, wids_s, lmasks_s, pack_s, shash = build_or_load_stream_v9(tmp, seed=991, steps=2, batch_size=32)
+            self.assertEqual(batches.shape, (2, 32, 64))
+            self.assertEqual(lmasks_s.shape, (2, 32, 64))
+            self.assertTrue(len(shash) == 16)
+            # Legacy rows are all-True in loss_masks; knowledge rows have strictly 1 True answer token!
+            leg_sel = wids_s[0] < 0
+            kn_sel = wids_s[0] >= 0
+            self.assertTrue(bool(lmasks_s[0][leg_sel].all()))
+            self.assertTrue(bool((lmasks_s[0][kn_sel].sum(axis=-1) == 1).all()))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_true_o1_sparse_gather_audit_and_exact_legacy_parity(self) -> None:
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class GatherAuditMode(TorchDispatchMode):
+            def __init__(self):
+                self.bytes_total = 0
+                self.max_elems = 0
+                self.ops: list[tuple[str, tuple[int, ...]]] = []
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                out = func(*args, **(kwargs or {}))
+                fname = str(func)
+                if any(k in fname for k in ("index.Tensor", "index_select", "gather")):
+                    if isinstance(out, torch.Tensor):
+                        self.bytes_total += out.numel() * out.element_size()
+                        self.max_elems = max(self.max_elems, out.numel())
+                        self.ops.append((fname, tuple(out.shape)))
+                return out
+
+        _, pack_512, _ = build_knowledge_suite_v9(split="smoke", n_per_task=8, seed_offset=0)
+        store_512 = pack_512.to_device(torch.device("cpu"))
+        w0 = generate_synthetic_world(1234)
+        store_4mb = build_full_4mb_world_store(world_to_records(w0), fill_distractors=32, seed=5).to_device(torch.device("cpu"))
+
+        head = SparseRegisterReadV9(64, 64)
+        head.eval()
+        with torch.no_grad():
+            head.skip_head.weight.zero_()
+            head.skip_head.bias.fill_(5.0)
+            head.val_gate.weight.zero_()
+            head.val_gate.bias.fill_(5.0)
+
+            # 1) Exact 0.0 legacy parity with vs without store!
+            x_leg = torch.randn(4, 64)
+            y_no_store = head.forward_read(x_leg, None, None)
+            st_neg: dict = {}
+            y_neg_wid = head.forward_read(x_leg, store_4mb, torch.full((4,), -1, dtype=torch.long), stats_acc=st_neg)
+            self.assertEqual(float((y_no_store - y_neg_wid).abs().max().item()), 0.0)
+            self.assertEqual(st_neg.get("physical_reads", 0), 0)
+            self.assertEqual(st_neg.get("materialized_gather_bytes", 0), 0)
+
+            # 2) All-skip: 0 bytes gathered!
+            x_skip = torch.randn(2, 64)
+            head.skip_head.bias.fill_(-5.0)
+            st_skip: dict = {}
+            with GatherAuditMode() as aud_skip:
+                _ = head.forward_read(x_skip, store_4mb, torch.tensor([0, 0], dtype=torch.long), stats_acc=st_skip)
+            self.assertEqual(st_skip.get("physical_reads", 0), 0)
+            self.assertEqual(st_skip.get("materialized_gather_bytes", 0), 0)
+            self.assertEqual(aud_skip.bytes_total, 0)
+
+            # 3) Single active [1.0] vs mixed [1.0, -1.0] on 4 MiB store: ZERO full-world 65,536-slot copies & identical gather bytes!
+            head.skip_head.bias.fill_(0.0)
+            head.skip_head.weight.zero_()
+            head.skip_head.weight[0, 0] = 5.0
+            x_1 = torch.zeros(1, 64)
+            x_1[0, 0] = 1.0
+            x_mix = torch.zeros(2, 64)
+            x_mix[0, 0] = 1.0
+            x_mix[1, 0] = -1.0
+            st_1_4m: dict = {}
+            with GatherAuditMode() as aud_1_4m:
+                _ = head.forward_read(x_1, store_4mb, torch.tensor([0], dtype=torch.long), stats_acc=st_1_4m)
+            st_m_4m: dict = {}
+            with GatherAuditMode() as aud_m_4m:
+                _ = head.forward_read(x_mix, store_4mb, torch.tensor([0, 0], dtype=torch.long), stats_acc=st_m_4m)
+            st_1_512: dict = {}
+            with GatherAuditMode() as aud_1_512:
+                _ = head.forward_read(x_1, store_512, torch.tensor([0], dtype=torch.long), stats_acc=st_1_512)
+
+            # ZERO full-world allocations (must be << 100 KiB, NOT 4.26 MiB / 8.52 MiB!)
+            self.assertLess(aud_1_4m.bytes_total, 40_000, msg=f"ops={aud_1_4m.ops}")
+            self.assertLess(aud_m_4m.bytes_total, 40_000, msg=f"ops={aud_m_4m.ops}")
+            # Single active row & mixed [1.0, -1.0] have IDENTICAL materialized bytes!
+            self.assertEqual(st_1_4m["materialized_gather_bytes"], st_m_4m["materialized_gather_bytes"])
+            self.assertEqual(aud_1_4m.bytes_total, aud_m_4m.bytes_total)
+            # 65,536-slot gather is O(1) — stays ~14 KiB (not 128x larger than 512-slot!)
+            self.assertLess(aud_1_4m.bytes_total, 20 * max(1, aud_1_512.bytes_total))
+
+    def test_persistent_causal_scratch_gating_wraparound_and_isolation(self) -> None:
+        g_rw = GenesisGraphV9(
+            nodes=(
+                NodeGeneV8(64, "input", "none", "zeros"),
+                NodeGeneV8(64, "reg_write", "none", "zeros"),
+                NodeGeneV8(64, "reg_read", "none", "zeros"),
+                NodeGeneV8(64, "output", "rmsnorm", "zeros"),
+            ),
+            edges=(
+                EdgeGeneV8(0, 1, 0, "linear", 0),
+                EdgeGeneV8(0, 1, 0, "scale", 1),
+                EdgeGeneV8(0, 1, 0, "direct", 2),
+                EdgeGeneV8(0, 2, 0, "linear", 0),
+                EdgeGeneV8(2, 3, 0, "linear", 0),
+            ),
+        )
+        # Writer survives pruning via causal scratch dependency!
+        self.assertEqual([n.op for n in g_rw.nodes], ["input", "reg_write", "reg_read", "output"])
+        net = build_model_v9(g_rw, seed=41, device=torch.device("cpu"))
+        self.assertGreater(net.scratch_state_floats, 0)
+        toks = torch.randint(0, 64, (2, 20), dtype=torch.long)
+
+        with torch.no_grad():
+            # 1) Exact chunked continuation over 20 steps (exercises 16-slot wraparound!)
+            l_full, st_full = net.forward_logits(toks, return_final_state=True)
+            l_p1, st_p1 = net.forward_logits(toks[:, :10], return_final_state=True)
+            l_p2, st_p2 = net.forward_logits(toks[:, 9:19], init_state=st_p1, return_final_state=True)
+            self.assertLess(float((l_full[:, :19] - torch.cat((l_p1, l_p2[:, :9]), dim=1)).abs().max().item()), 1e-4)
+            # Full shifted continuation matches to < 1e-5
+            l_c2 = net.forward_logits(toks[:, 9:19], init_state=st_p1)
+            self.assertLess(float((l_full - torch.cat((l_p1, l_c2), dim=1)).abs().max().item()), 1e-5)
+
+            # 2) Branch-clone isolation: continuing from st_p1 with two different suffixes does NOT mutate st_p1!
+            st_p1_snap = st_p1[1]["sk"].clone()
+            _ = net.forward_logits(torch.zeros((2, 4), dtype=torch.long), init_state=st_p1)
+            self.assertEqual(float((st_p1[1]["sk"] - st_p1_snap).abs().max().item()), 0.0)
+
+            # 3) Closed write gate (wg < 0.5) does NOT write or advance cursor!
+            wmod = net.reg_write_mods["1"]
+            wmod.g_proj.weight.zero_()
+            wmod.g_proj.bias.fill_(-10.0)
+            _, st_closed = net.forward_logits(toks[:, :4], return_final_state=True)
+            self.assertEqual(int(st_closed[1]["s_ptr"].sum().item()), 0)
+            self.assertFalse(bool(st_closed[1]["svld"].any().item()))
+
+            # 4) Open write gate advances per-row cursor & writes nonzero keys/vals; cross-row isolated!
+            wmod.g_proj.bias.fill_(10.0)
+            l_open_a = net.forward_logits(toks[:, :6])
+            toks_b = toks[:, :6].clone()
+            toks_b[1] = (toks_b[1] + 5) % 64
+            l_open_b = net.forward_logits(toks_b)
+            self.assertEqual(float((l_open_a[0] - l_open_b[0]).abs().max().item()), 0.0)
+            self.assertGreater(float((l_open_a[1] - l_open_b[1]).abs().max().item()), 1e-5)
+
+            # 5) Legacy multi-branch suffix eval (`_eval_bool_fixed15` / `_eval_prog_branch`) handles scratch dict cleanly!
+            from evo_v4_worker import _repeat_aux_state
+            _, (_, sc_aux) = net.forward_logits(toks[:, :4], return_final_state=True)
+            sc_rep = _repeat_aux_state(sc_aux, 3)
+            self.assertIsInstance(sc_rep, dict)
+            self.assertEqual(sc_rep["sk"].shape[0], 6)
+            self.assertEqual(sc_rep["s_ptr"].shape[0], 6)
+
+    def test_late_activating_expert_updates_under_worker_optimizer_and_exact_evo8_ref(self) -> None:
+        # 1) Actual worker optimizer registers ALL trainable params & updates late-activating expert on step 1
+        #    while keeping inactive branch 0 strictly untouched!
+        g_sw = GenesisGraphV9(
+            nodes=(
+                NodeGeneV8(64, "input", "none", "zeros"),
+                NodeGeneV8(64, "add", "rmsnorm", "zeros"),
+                NodeGeneV8(64, "output", "rmsnorm", "zeros"),
+            ),
+            edges=(
+                EdgeGeneV8(0, 1, 0, "linear", 0),
+                EdgeGeneV8(1, 2, 0, "linear", 0),
+            ),
+            switchboards=(SwitchboardGeneV9(1, ("silu", "silu"), 64),),
+        )
+        net = build_model_v9(g_sw, seed=19, device=torch.device("cpu"))
+        _, opt = build_worker_optimizer_v9(net, lr=1e-2, use_graph=False, device=torch.device("cpu"))
+        sw = net.switchboard_mods["1"]
+        p0 = next(sw.branches[0].parameters())
+        p1 = next(sw.branches[1].parameters())
+        toks = torch.randint(0, 64, (4, 8), dtype=torch.long)
+
+        # Step 0: only branch 0 active!
+        opt.zero_grad(set_to_none=True)
+        F.cross_entropy(net.forward_logits(toks, forced_branch=0).flatten(0, 1), toks.flatten()).backward()
+        p1_before_s0 = p1.detach().clone()
+        opt.step()
+        self.assertEqual(float((p1.detach() - p1_before_s0).abs().max().item()), 0.0)
+
+        # Step 1: branch 1 activates for the first time -> MUST update, while branch 0 stays untouched!
+        p0_before_s1 = p0.detach().clone()
+        p1_before_s1 = p1.detach().clone()
+        opt.zero_grad(set_to_none=True)
+        F.cross_entropy(net.forward_logits(toks, forced_branch=1).flatten(0, 1), toks.flatten()).backward()
+        self.assertIsNotNone(p1.grad)
+        self.assertGreater(float(p1.grad.abs().max().item()), 1e-5)
+        opt.step()
+        self.assertGreater(float((p1.detach() - p1_before_s1).abs().max().item()), 1e-4)
+        self.assertEqual(float((p0.detach() - p0_before_s1).abs().max().item()), 0.0)
+
+        # 2) Exact Evo8 ref_evo8_90224e68 state match (3328 floats, 20 edges)!
+        refs = build_evo8_reference_genomes_v9()
+        self.assertEqual(refs["ref_evo8_90224e68"].total_state_floats, 3328)
+        self.assertEqual(len(refs["ref_evo8_90224e68"].edges), 20)
+
+    def test_markov_midrank_tie_invariance_and_read_capable_routing(self) -> None:
+        # 1) Equal-score ties get IDENTICAL weights regardless of ID ordering!
+        scores_a = {f"g{i:02d}": float(i < 20) for i in range(40)}
+        scores_b = {f"z{39 - i:02d}": float(i < 20) for i in range(40)}
+        for tier in ("elite_top5", "broad_top25", "specialist"):
+            wa = _tier_weights(scores_a, True, tier)
+            wb = _tier_weights(scores_b, True, tier)
+            self.assertAlmostEqual(wa["g00"], wa["g19"], places=12)
+            self.assertAlmostEqual(wa["g20"], wa["g39"], places=12)
+            self.assertGreater(wa["g00"], wa["g20"])
+            self.assertAlmostEqual(wa["g00"], wb["z39"], places=12)
+
+        # 2) Single-mix R1 score (no double-mixing) & read-capable protection excludes write-only graphs!
+        r_wo = {
+            "id": "write_only", "kind": "genesis_v9", "stable": True, "uses_register": True,
+            "val_bpt": 2.10, "know_probe_bpt": 1.90, "slope": 0.1,
+            "rung1_legacy_mean": 0.40, "rung1_know_mean": 0.10, "rung1_mean": 0.75 * 0.40 + 0.25 * 0.10,
+            "anatomy": {"n_reg_reads": 0, "n_reg_writes": 1, "anatomy_class": "single_vector_recurrent"},
+            "anatomy_class": "single_vector_recurrent", "root_founders": ["write_only"],
+            "quality_q": 0.35, "fitness": 0.35, "evo8_legacy_overall": 0.40, "tokens_per_second": 250000.0,
+            "has_switchboard": False, "has_2pass_feedback": False, "genome": {},
+            "world_swap_probe": {"both_correct_frac": 0.05, "disabled_reads_acc": 0.05},
+        }
+        r_rd = dict(r_wo)
+        r_rd.update({
+            "id": "real_reader", "val_bpt": 2.40, "know_probe_bpt": 1.60,
+            "rung1_legacy_mean": 0.30, "rung1_know_mean": 0.50, "rung1_mean": 0.75 * 0.30 + 0.25 * 0.50,
+            "anatomy": {"n_reg_reads": 1, "n_reg_writes": 0, "anatomy_class": "single_vector_recurrent"},
+            "root_founders": ["real_reader"], "quality_q": 0.32, "fitness": 0.32,
+            "world_swap_probe": {"both_correct_frac": 0.60, "disabled_reads_acc": 0.10},
+        })
+        self.assertFalse(_is_read_capable(r_wo))
+        self.assertTrue(_is_read_capable(r_rd))
+        self.assertAlmostEqual(_r1_combined_score(r_rd), 0.75 * 0.30 + 0.25 * 0.50, places=6)
+
+        picks_r1 = _select_r0_to_r1_v9([r_wo, r_rd], random.Random(1), k_bpt=1, k_slope=0, k_div=1, k_audit=0)
+        roles = {row["id"]: role for row, role in picks_r1}
+        self.assertEqual(roles["real_reader"], "r0_reader_know")
+
+        from collections import Counter as _Ctr
+        picks_r2 = select_r2_promotions_v9([r_wo, r_rd], set(), _Ctr(), k_total=2, max_per_root=2)
+        self.assertIn("real_reader", [row["id"] for row, _ in picks_r2])
+
+        r_fast = dict(r_wo)
+        r_fast.update({
+            "id": "fast_noreg", "uses_register": False, "root_founders": ["fast_noreg"],
+            "anatomy": {"n_reg_reads": 0, "n_reg_writes": 0, "anatomy_class": "single_vector_recurrent"},
+            "quality_q": 0.34, "fitness": 0.36, "tokens_per_second": 900000.0,
+        })
+        fm = build_finalist_manifest_v9([r_wo, r_fast, r_rd], {}, {}, top_k=3, max_per_root=2)
+        reg_slot = [f for f in fm["finalists"] if f["finalist_slot"] == "register_using"]
+        self.assertEqual(len(reg_slot), 1)
+        self.assertEqual(reg_slot[0]["id"], "real_reader")
+        self.assertTrue(reg_slot[0]["demonstrated_swap_reader"])
+
+    def test_stage_boundary_restart_determinism_and_disjoint_smoke_namespaces(self) -> None:
+        from unittest.mock import patch
+        import run_evo9_nmlabs as orch
+        from evo_v5_reasoning_domains import build_eval_suite_v5
+        from evo_v9_worker import compute_legacy_eval_offset_v9
+
+        # 1) Stage-boundary restart (`soup_done` saved, crash right before `mixed_g000.json`) -> 0 changed positions!
+        class _StopStage(BaseException):
+            pass
+
+        def _fake_dispatch(folder, phase, jobs, *args, **kw):
+            if phase.startswith("mixed"):
+                raise _StopStage()
+            for job in jobs:
+                orch.write_json(Path(job["path"]), dict(job, id=job["canonical_key"], stable=False))
+
+        def _stop_propose(*args, **kw):
+            raise _StopStage()
+
+        def _trial(path: Path, interrupt: bool) -> list[str]:
+            argv = [
+                "test", "--cpu", "--smoke-split", "--run-dir", str(path),
+                "--soup-waves", "1", "--mixed-gens", "1", "--wave-size", "48",
+            ]
+
+            def _run():
+                with patch.object(sys, "argv", argv):
+                    try:
+                        orch.main()
+                    except _StopStage:
+                        pass
+
+            if interrupt:
+                with patch.object(orch, "propose_mixed_generation_v9", _stop_propose):
+                    _run()
+            _run()
+            jobs = orch.read_json(path / "manifests" / "mixed_g000.json")["planned_r0"]
+            return [j["canonical_key"] for j in jobs]
+
+        tmp = Path(tempfile.mkdtemp(prefix="evo9_stage_restart_"))
+        try:
+            with (
+                patch.object(orch, "build_or_load_stream_v9", return_value=None),
+                patch.object(orch, "dispatch_workers_v9", _fake_dispatch),
+            ):
+                ids_clean = _trial(tmp / "clean", False)
+                ids_resumed = _trial(tmp / "resumed", True)
+            self.assertEqual(len(ids_clean), 57)
+            self.assertEqual(ids_clean, ids_resumed)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        # 2) Smoke split uses strictly disjoint legacy & knowledge seeds from production dev and test!
+        leg_smoke = build_eval_suite_v5(final=False, n_per_task=8, arena_mix="v5_reasoning", seed_offset=compute_legacy_eval_offset_v9("smoke", False, 0))
+        leg_dev = build_eval_suite_v5(final=False, n_per_task=8, arena_mix="v5_reasoning", seed_offset=compute_legacy_eval_offset_v9("dev", False, 0))
+        leg_test = build_eval_suite_v5(final=True, n_per_task=8, arena_mix="v5_reasoning", seed_offset=compute_legacy_eval_offset_v9("test", True, 120000))
+        know_smoke, _, _ = build_knowledge_suite_v9(split="smoke", n_per_task=8, seed_offset=0)
+        know_dev, _, _ = build_knowledge_suite_v9(split="dev", n_per_task=8, seed_offset=0)
+        know_test, _, _ = build_knowledge_suite_v9(split="test", n_per_task=8, seed_offset=120000)
+        first_leg_k = next(iter(leg_smoke.keys()))
+        self.assertFalse(bool((leg_smoke[first_leg_k]["tokens"] == leg_dev[first_leg_k]["tokens"]).all()))
+        self.assertFalse(bool((leg_smoke[first_leg_k]["tokens"] == leg_test[first_leg_k]["tokens"]).all()))
+        self.assertFalse(bool((leg_dev[first_leg_k]["tokens"] == leg_test[first_leg_k]["tokens"]).all()))
+        self.assertFalse(bool((know_smoke["know_direct"]["tokens"] == know_dev["know_direct"]["tokens"]).all()))
+        self.assertFalse(bool((know_smoke["know_direct"]["tokens"] == know_test["know_direct"]["tokens"]).all()))
+        self.assertFalse(bool((know_dev["know_direct"]["tokens"] == know_test["know_direct"]["tokens"]).all()))
 
 
 if __name__ == "__main__":

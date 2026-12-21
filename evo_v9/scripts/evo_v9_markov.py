@@ -141,7 +141,19 @@ def _tier_weights(values: dict[str, float], higher_is_better: bool, tier: str) -
 
     ordered = sorted(values.items(), key=lambda kv: (-kv[1] if higher_is_better else kv[1], kv[0]))
     n = len(ordered)
-    ranks = {cid: idx / max(1.0, float(n - 1)) for idx, (cid, _) in enumerate(ordered)}  # 0.0 = best, 1.0 = worst
+    denom = max(1.0, float(n - 1))
+    # Exact tie-invariant midranks: equal scores ALWAYS receive identical rank regardless of ID order!
+    ranks: dict[str, float] = {}
+    i = 0
+    while i < n:
+        j = i + 1
+        vi = ordered[i][1]
+        while j < n and abs(ordered[j][1] - vi) <= 1e-12:
+            j += 1
+        mid_rank = 0.5 * float(i + (j - 1)) / denom
+        for k in range(i, j):
+            ranks[ordered[k][0]] = mid_rank
+        i = j
 
     out: dict[str, float] = {}
     if tier == "elite_top5":

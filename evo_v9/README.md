@@ -49,4 +49,46 @@ All raw evidence is archived under `docs/evo9_evidence/`:
 2. **2-Pass Feedback throughput overhead when wrapping `reg_read`:** Placing a `reg_read` inside a `t=0..63` 2-pass loop drops training throughput from ~225k tok/s (`fb_1pass`, where `reg_read` runs vectorized in `post_order`) to ~15.4k tok/s (`fb_2pass_enabled`) / ~21.3k tok/s (`fb_2pass_zero_ctrl`) on RTX 5000 Ada because per-token Python loop dispatch runs `2 * 64 = 128` sparse tree gathers. On H200 with 8 streams this is higher, and the soft speed penalty is capped at `-4.0 pp` (so raw quality `Q` still protects 2-pass winners), but Astra may want to inspect whether `fb_2pass` graphs with `reg_read` inside the loop should stay as-is or be compiled/fused later.
 3. **Register flag granularity (`reg_write` without `reg_read`):** A graph with `reg_write` but no `reg_read` has `uses_register=True` (`Flags = R--`) while reporting `0%/0%/0B` physical reads. This is factually honest, though Astra may want to check whether `register_using` finalist selection should require `n_reg_reads > 0` so a write-only graph doesn't occupy the `register_using` finalist slot.
 4. **Zero-shot 4 MiB scaling vs active-world training:** Compact training worlds use `4 × 4 × 32 = 512` slots (`k0=4, k1=16` during training, `k1=4` during eval) while the exact 4.000 MiB hardware benchmark uses `64 × 32 × 32 = 65,536` slots (`k0=4, k1=4`, `14,336 B = 0.342%` of 4 MiB). We verified 100% oracle recall on 65,536 slots and `534k` / `160k` tok/s batched GPU inference (`0.12 ms/tok` batch-1), and verified `68.8%–73.4%` unseen World-Swap `BOTH` on 512-slot worlds, while zero-shot 65,536-slot + 10k-distractor retrieval on `CompiledGenesisV9` after 600 steps remains to be stress-tested at full 1,800-step R2 convergence.
-5. **Production 4× H200 launch NOT started:** Left completely untouched pending Astra's independent audit.
+5. **Production 4× H200 launch NOT started:** Left completely untouched pending Astra's independent re-review.
+
+## 4. Evo9 v2 Pre-Launch Review Corrections (Addressing Astra's `evo9_review.md`)
+
+All findings from Astra's independent pre-launch review (`docs/evo9_review.md`) were reproduced verbatim using her unchanged `scripts/check_evo9_review.py`, fixed across the codebase, and verified with 11 automated regression tests + RTX 5000 Ada GPU benchmarks:
+
+1. **Knowledge World Integrity, Shortcuts, Disjoint ROM/RAM & Masked Loss (`evo_v9_worlds.py`, `evo_v9_worker.py`):**
+   - `ARENA_V9_VERSION = "evo9_nmlabs_worlds_v2_audited"` with versioned stream cache (`v92masked_...`) and `stream_hash` hashing version + legacy hash + tokens + world IDs + explicit `loss_masks`.
+   - `know_multihop`: derives `next_hop` strictly after authority overrides and tie conflicts (`0/128` stale pointers, `0/128` wrong dev labels, `0/1024` train disagreements).
+   - `know_conflict`: balanced 25% clean / 25% override / 25% missing / 25% tie-conflict with exact empirical `shortcut_acc = max(Counter(ans).values()) / N` (`0.46875 == 0.46875`).
+   - `know_apply`: grounded compositions of demonstrated primitives `{ADD=52, SUB=53, MAX=54}` drawn independently per row across all worlds (`[52, 53, 54]` on all 8 worlds; zero ungrounded `XOR 55` and zero world-op coupling); dev/test holds out unseen cross-op pairs `op1 != op2`.
+   - `know_direct` / `know_assoc`: randomized inline rate (`rng.random() < 0.25`), `0` distractor collisions, `0` ambiguous aliases, 50/50 alias order.
+   - Disjoint 4.000 MiB ROM/RAM: ROM records confined strictly to super-pages `0..59` (`61,440` slots), leaving `0` ROM records in the final `4,096`-slot RAM tail (`super-pages 60..63`).
+   - Explicit masked mixed-stream CE (`compute_mixed_ce_loss_v9`): separately normalizes 75% legacy full-sequence CE and 25% knowledge answer-only CE (`loss_mask` ignores all 52–58 PAD tokens on knowledge rows).
+   - **Matched production mixed-stream retrieval proof (RTX 5000 Ada, `lr=1.2e-3`, `batch=128`, exact 75/25 masked stream, disposable `smoke` worlds):**
+     - Step `150`: `loss=2.686`, `know=5.9%`, `World-A=4.7%`, `World-B=9.4%`, `BOTH=0.0%`, `disabled=9.4%`, `unchanged_acc=7.8%`
+     - Step `550`: `loss=2.470`, `know=12.5%`, `World-A=6.2%`, `World-B=7.8%`, `BOTH=0.0%`, `disabled=7.8%`, `unchanged_acc=4.7%`
+     - Step `1,800`: `loss=2.400`, `know=26.2%`, `know_direct=28.1%`, **`World-A=43.8%`**, **`World-B=42.2%`**, **`BOTH=25.0%`**, **`follow_swap=82.8%`**, **`unchanged_acc=43.8%/45.3%`** (`unchanged_stability=54.7%`) vs `empty=10.9%`, `shuffled=6.2%`, `disabled=7.8%`.
+
+2. **True `O(1)` Sparse Register Gather, Persistent Causal Scratch & Exact Legacy Parity (`evo_v9_genesis.py`, `evo_v4_worker.py`):**
+   - `SparseRegisterReadV9` compacts ONLY active non-skipped positions BEFORE indexing the store and directly slices `l0_keys[w_act]`, `l1_keys[w_act[:, None], top0_i]`, and zero-copy paged leaf views (`0` bytes via full-world `index_select`; exact `14,336 B/read` logical == materialized on 4.000 MiB store; `0 B` on all-skip; identical `1.10 ms` batch-1 decode latency on 65,536 slots vs `1.11 ms` on 512 slots!).
+   - Legacy rows (`world_id < 0`) strictly zero out register output (`0.0` exact max diff vs `store=None`).
+   - Fixed upper BSP temperatures (`t0_const=4.0, t1_const=4.0`), removing dead zero-grad `log_t0`/`log_t1` params.
+   - Persistent causal scratch `(sk, sv, svld, s_ptr)` survives pruning via backward write->read reachability (keeping `['input', 'reg_write', 'reg_read', 'output']`), persists across chunk boundaries (`4.47e-8` continuation error), respects closed write gates (`wg < 0.5`), isolates batch rows and cloned branches, and is cleanly supported in multi-branch legacy suffix evaluation (`_repeat_aux_state` in `evo_v4_worker.py`).
+   - Device-guarded `_is_cuda_capturing(device)` makes every module 100% CPU-portable without mocking CUDA.
+
+3. **Worker Optimizer, Reference Fidelity, Compute-Matched Feedback & Latency Reporting (`evo_v9_worker.py`, `evo_v9_genesis.py`, `watch_evo_v9.py`):**
+   - `build_worker_optimizer_v9` registers ALL trainable parameters on eager dynamic-sparse paths (all switchboards/registers/CPU) with `opt.zero_grad(set_to_none=True)` so late-activating experts update immediately while inactive experts remain untouched.
+   - `ref_evo8_90224e68` replaced verbatim from `evo8_astra/genesis_census.jsonl` (`total_state_floats == 3328`, exact 20-edge match; all 3 Evo8 refs match census `1152/3328/4096` with 0 removed/added edges) and labelled `Evo9-bus` in `watch_evo_v9.py`.
+   - 2-Pass zero-feedback control executes BOTH `fb_proj(src_act)` and `fb_gate(...)` before zeroing (`fb_2pass_enabled = 1.75 ms/tok` vs `fb_2pass_zero_ctrl = 2.18 ms/tok`).
+   - True stateful batch-1 single-token decode (`1.10 ms/tok` on 4 MiB) reported separately from 16-token prefill (`0.12 ms/tok`), alongside `useful_tokens_per_second`, materialized gather bytes, and updated 500 ns (`1.10 ms`, `907 tok/s`), 5 µs (`1.12 ms`, `896 tok/s`), and 50 µs (`1.25 ms`, `799 tok/s`) storage latency ceilings.
+
+4. **Markov Midrank Ties, Read-Capable Route Protection, Stage-Boundary Restart & Fresh Production Holdout (`evo_v9_markov.py`, `run_evo9_nmlabs.py`):**
+   - `_tier_weights` uses exact tie-invariant midranks (`0.03192754999624374 == 0.03192754999624374` on Astra's 20-way tie test).
+   - Single-mix R1 score (`0.75 * rung1_legacy_mean + 0.25 * rung1_know_mean`, zero double-mixing) and explicit read-capable (`n_reg_reads > 0`, excluding write-only) protection across R0->R1 (`r0_reader_know` ranked by `know_probe_bpt`), R1->R2 (`r2_top_reader`), and `final_manifest.json` (`register_using` preferring demonstrated World-Swap lift).
+   - `post_soup_rng` persisted atomically in `run_state.json` (Astra's `soup_done -> mixed_g000` restart: `57 == 57`, `0` changed positions, `57` IDs in common; live GPU smoke restart: `11 == 11`, `0` changed positions, `0` errors).
+   - Expanded strict `config.json` resume validation (`eval_n`, `soup_waves`, `mixed_gens`, `markov_refit_every`, `r2_promo_every`, `r2_promo_k`, `audit_every`, `audit_per_arm`, `max_per_root`, `final_top_k`).
+   - Separated disposable `smoke` namespace for BOTH legacy (`700000`/`750000`) and knowledge suites, and rotated default production holdout to `--confirm-seeds 3601 3602 --test-seed-offset 120000`.
+
+5. **Updated Evidence Artifacts (`docs/evo9_evidence/`):**
+   - `docs/evo9_evidence/check_evo9_review_v2_after.txt` — exact output of Astra's unchanged `check_evo9_review.py` on standalone `WorkInProgress/evo_v9`.
+   - `docs/evo9_evidence/gpu_controls_v2_rtx5000.json` — RTX 5000 Ada 150/550/1,800-step mixed-stream retrieval curve, Switchboard/Feedback controls, and 4.000 MiB vs 512-slot gather & decode benchmarks.
+   - `docs/evo9_evidence/gpu_smoke_v2_LIVE_EVO9.md` — RTX 5000 Ada `gpu_smoke_v9_v2` live report (`0` errors, `0` restarts, verified stage-boundary & 0-job restart).

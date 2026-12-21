@@ -1,0 +1,1079 @@
+{
+  "device": "NVIDIA RTX 5000 Ada Generation Laptop GPU",
+  "stream_hash": "97ee43b8aa92202c",
+  "ctrl_steps": 250,
+  "retrieval_steps": 1800,
+  "batch_size": 128,
+  "switchboard_gpu_sparse_vs_dense_max_diff": 2.980232238769531e-07,
+  "production_mixed_stream_retrieval": {
+    "name": "prod_mixed_reader",
+    "id": "G9_single_R_N5_S448_19b54183",
+    "diagram": "0:IN(128) 1:add~(192) 2:R_RD~(192) 3:gadd~(192)* 4:OUT(128) | D:0->1[t-1],0->1[t-2],3->3[t-1]",
+    "active_params": 313298,
+    "total_params": 313298,
+    "total_state_floats": 448,
+    "steps": 1800,
+    "final_loss": 2.3996,
+    "train_tok_per_s": 378564.5,
+    "useful_tok_per_s": 285402.1,
+    "batch1_decode_ms_per_tok": 0.7575,
+    "prefill_16tok_ms_per_tok": 0.1456,
+    "knowledge_mean": 0.2625,
+    "knowledge_accuracy": {
+      "know_direct": 0.2812,
+      "know_assoc": 0.1406,
+      "know_multihop": 0.1875,
+      "know_apply": 0.1875,
+      "know_conflict": 0.5156
+    },
+    "world_swap": {
+      "world_a_acc": 0.4375,
+      "world_b_acc": 0.4219,
+      "both_correct_frac": 0.25,
+      "answer_followed_swap_frac": 0.8281,
+      "unchanged_acc_a": 0.4375,
+      "unchanged_acc_b": 0.4531,
+      "unchanged_stability": 0.5469,
+      "empty_store_acc": 0.1094,
+      "shuffled_store_acc": 0.0625,
+      "disabled_reads_acc": 0.0781,
+      "oracle_world_a_acc": 1.0,
+      "oracle_world_b_acc": 1.0
+    },
+    "reg_telemetry": {
+      "max_abs_psi": 8.5,
+      "nonfinite": false,
+      "first_bad_task": null,
+      "know_bpt": 3.685965916287814,
+      "physical_reads": 19906,
+      "skipped_reads": 574,
+      "value_gated_reads": 0,
+      "bytes_read": 175809792,
+      "materialized_gather_bytes": 175809792,
+      "scratch_writes": 0,
+      "physical_read_frac": 0.972,
+      "skipped_read_frac": 0.028,
+      "value_gated_frac": 0.0,
+      "bytes_read_per_tok": 8584.5,
+      "materialized_gather_bytes_per_tok": 8584.5,
+      "store_logical_bytes": 4194304,
+      "store_active_bytes": 32768,
+      "store_index_bytes": 640
+    },
+    "curve": [
+      {
+        "step": 150,
+        "loss": 2.6858,
+        "know_mean": 0.0594,
+        "know_direct": 0.0938,
+        "world_swap": {
+          "world_a_acc": 0.0469,
+          "world_b_acc": 0.0938,
+          "both_correct_frac": 0.0,
+          "answer_followed_swap_frac": 0.0,
+          "unchanged_acc_a": 0.0781,
+          "unchanged_acc_b": 0.0781,
+          "unchanged_stability": 0.9844,
+          "empty_store_acc": 0.0781,
+          "shuffled_store_acc": 0.0469,
+          "disabled_reads_acc": 0.0938,
+          "oracle_world_a_acc": 1.0,
+          "oracle_world_b_acc": 1.0
+        },
+        "phys_read_frac": 1.0,
+        "mat_gather_bytes_per_tok": 8832.0
+      },
+      {
+        "step": 550,
+        "loss": 2.4696,
+        "know_mean": 0.125,
+        "know_direct": 0.0469,
+        "world_swap": {
+          "world_a_acc": 0.0625,
+          "world_b_acc": 0.0781,
+          "both_correct_frac": 0.0,
+          "answer_followed_swap_frac": 0.0,
+          "unchanged_acc_a": 0.0469,
+          "unchanged_acc_b": 0.0469,
+          "unchanged_stability": 1.0,
+          "empty_store_acc": 0.0625,
+          "shuffled_store_acc": 0.0625,
+          "disabled_reads_acc": 0.0781,
+          "oracle_world_a_acc": 1.0,
+          "oracle_world_b_acc": 1.0
+        },
+        "phys_read_frac": 0.9802,
+        "mat_gather_bytes_per_tok": 8656.9
+      },
+      {
+        "step": 1800,
+        "loss": 2.3996,
+        "know_mean": 0.2625,
+        "know_direct": 0.2812,
+        "world_swap": {
+          "world_a_acc": 0.4375,
+          "world_b_acc": 0.4219,
+          "both_correct_frac": 0.25,
+          "answer_followed_swap_frac": 0.8281,
+          "unchanged_acc_a": 0.4375,
+          "unchanged_acc_b": 0.4531,
+          "unchanged_stability": 0.5469,
+          "empty_store_acc": 0.1094,
+          "shuffled_store_acc": 0.0625,
+          "disabled_reads_acc": 0.0781,
+          "oracle_world_a_acc": 1.0,
+          "oracle_world_b_acc": 1.0
+        },
+        "phys_read_frac": 0.972,
+        "mat_gather_bytes_per_tok": 8584.5
+      }
+    ],
+    "genome": {
+      "nodes": [
+        {
+          "dim": 128,
+          "op": "input",
+          "bound": "none",
+          "init_mode": "zeros"
+        },
+        {
+          "dim": 192,
+          "op": "add",
+          "bound": "rmsnorm",
+          "init_mode": "zeros"
+        },
+        {
+          "dim": 192,
+          "op": "reg_read",
+          "bound": "rmsnorm",
+          "init_mode": "zeros"
+        },
+        {
+          "dim": 192,
+          "op": "gated_add",
+          "bound": "rmsnorm",
+          "init_mode": "zeros"
+        },
+        {
+          "dim": 128,
+          "op": "output",
+          "bound": "rmsnorm",
+          "init_mode": "zeros"
+        }
+      ],
+      "edges": [
+        {
+          "src": 0,
+          "dst": 1,
+          "delay": 0,
+          "etype": "linear",
+          "port": 0
+        },
+        {
+          "src": 0,
+          "dst": 1,
+          "delay": 1,
+          "etype": "linear",
+          "port": 0
+        },
+        {
+          "src": 0,
+          "dst": 1,
+          "delay": 2,
+          "etype": "linear",
+          "port": 0
+        },
+        {
+          "src": 1,
+          "dst": 2,
+          "delay": 0,
+          "etype": "linear",
+          "port": 0
+        },
+        {
+          "src": 2,
+          "dst": 3,
+          "delay": 0,
+          "etype": "linear",
+          "port": 0
+        },
+        {
+          "src": 1,
+          "dst": 3,
+          "delay": 0,
+          "etype": "linear",
+          "port": 1
+        },
+        {
+          "src": 3,
+          "dst": 3,
+          "delay": 1,
+          "etype": "direct",
+          "port": 2
+        },
+        {
+          "src": 2,
+          "dst": 4,
+          "delay": 0,
+          "etype": "linear",
+          "port": 0
+        },
+        {
+          "src": 3,
+          "dst": 4,
+          "delay": 0,
+          "etype": "linear",
+          "port": 0
+        }
+      ],
+      "feedback": null,
+      "switchboards": []
+    }
+  },
+  "switchboard_controls": [
+    {
+      "name": "routed_sw4",
+      "id": "G9_single_RS_N4_S256_e7111194",
+      "diagram": "0:IN(128) 1:gadd~(256)* 2:silu~(256)[SW4] 3:OUT(128) | D:1->1[t-1]",
+      "active_params": 227048,
+      "total_params": 443734,
+      "total_state_floats": 256,
+      "steps": 250,
+      "final_loss": 2.6593,
+      "train_tok_per_s": 461574.8,
+      "useful_tok_per_s": 347984.1,
+      "batch1_decode_ms_per_tok": 0.6169,
+      "prefill_16tok_ms_per_tok": 0.151,
+      "knowledge_mean": 0.1469,
+      "knowledge_accuracy": {
+        "know_direct": 0.0312,
+        "know_assoc": 0.1094,
+        "know_multihop": 0.0781,
+        "know_apply": 0.0312,
+        "know_conflict": 0.4844
+      },
+      "world_swap": {
+        "world_a_acc": 0.0625,
+        "world_b_acc": 0.0312,
+        "both_correct_frac": 0.0,
+        "answer_followed_swap_frac": 0.0,
+        "unchanged_acc_a": 0.0781,
+        "unchanged_acc_b": 0.0781,
+        "unchanged_stability": 1.0,
+        "empty_store_acc": 0.0625,
+        "shuffled_store_acc": 0.0625,
+        "disabled_reads_acc": 0.0625,
+        "oracle_world_a_acc": 1.0,
+        "oracle_world_b_acc": 1.0
+      },
+      "reg_telemetry": {
+        "max_abs_psi": 8.25,
+        "nonfinite": false,
+        "first_bad_task": null,
+        "know_bpt": 3.824719489608648,
+        "physical_reads": 2138,
+        "skipped_reads": 0,
+        "value_gated_reads": 0,
+        "bytes_read": 18882816,
+        "materialized_gather_bytes": 18882816,
+        "scratch_writes": 0,
+        "physical_read_frac": 1.0,
+        "skipped_read_frac": 0.0,
+        "value_gated_frac": 0.0,
+        "bytes_read_per_tok": 8832.0,
+        "materialized_gather_bytes_per_tok": 8832.0,
+        "store_logical_bytes": 4194304,
+        "store_active_bytes": 32768,
+        "store_index_bytes": 640,
+        "sw_branch_usage": [
+          0.0161,
+          0.0561,
+          0.1044,
+          0.8235
+        ],
+        "sw_route_entropy": 0.6239,
+        "sw_bypass_frac": 0.0161,
+        "sw_skipped_reg_reads": 18342
+      },
+      "curve": [],
+      "genome": {
+        "nodes": [
+          {
+            "dim": 128,
+            "op": "input",
+            "bound": "none",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 256,
+            "op": "gated_add",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 256,
+            "op": "silu",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 128,
+            "op": "output",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          }
+        ],
+        "edges": [
+          {
+            "src": 0,
+            "dst": 1,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          },
+          {
+            "src": 1,
+            "dst": 1,
+            "delay": 1,
+            "etype": "direct",
+            "port": 1
+          },
+          {
+            "src": 1,
+            "dst": 2,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          },
+          {
+            "src": 2,
+            "dst": 3,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          }
+        ],
+        "feedback": null,
+        "switchboards": [
+          {
+            "node_idx": 2,
+            "branch_ops": [
+              "identity",
+              "silu",
+              "reg_read",
+              "silu"
+            ],
+            "hidden_dim": 192
+          }
+        ]
+      }
+    },
+    {
+      "name": "dense_active_matched",
+      "id": "G9_single_R_N4_S256_17d23e15",
+      "diagram": "0:IN(128) 1:gadd~(256)* 2:R_RD~(256) 3:OUT(128) | D:1->1[t-1]",
+      "active_params": 245202,
+      "total_params": 245202,
+      "total_state_floats": 256,
+      "steps": 250,
+      "final_loss": 3.6124,
+      "train_tok_per_s": 468642.2,
+      "useful_tok_per_s": 353312.3,
+      "batch1_decode_ms_per_tok": 1.0744,
+      "prefill_16tok_ms_per_tok": 0.1239,
+      "knowledge_mean": 0.1469,
+      "knowledge_accuracy": {
+        "know_direct": 0.0469,
+        "know_assoc": 0.0469,
+        "know_multihop": 0.0156,
+        "know_apply": 0.1406,
+        "know_conflict": 0.4844
+      },
+      "world_swap": {
+        "world_a_acc": 0.0938,
+        "world_b_acc": 0.0625,
+        "both_correct_frac": 0.0,
+        "answer_followed_swap_frac": 0.0156,
+        "unchanged_acc_a": 0.0469,
+        "unchanged_acc_b": 0.0469,
+        "unchanged_stability": 1.0,
+        "empty_store_acc": 0.0312,
+        "shuffled_store_acc": 0.0938,
+        "disabled_reads_acc": 0.0625,
+        "oracle_world_a_acc": 1.0,
+        "oracle_world_b_acc": 1.0
+      },
+      "reg_telemetry": {
+        "max_abs_psi": 9.1875,
+        "nonfinite": false,
+        "first_bad_task": null,
+        "know_bpt": 3.840242850054706,
+        "physical_reads": 20480,
+        "skipped_reads": 0,
+        "value_gated_reads": 0,
+        "bytes_read": 180879360,
+        "materialized_gather_bytes": 180879360,
+        "scratch_writes": 0,
+        "physical_read_frac": 1.0,
+        "skipped_read_frac": 0.0,
+        "value_gated_frac": 0.0,
+        "bytes_read_per_tok": 8832.0,
+        "materialized_gather_bytes_per_tok": 8832.0,
+        "store_logical_bytes": 4194304,
+        "store_active_bytes": 32768,
+        "store_index_bytes": 640
+      },
+      "curve": [],
+      "genome": {
+        "nodes": [
+          {
+            "dim": 128,
+            "op": "input",
+            "bound": "none",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 256,
+            "op": "gated_add",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 256,
+            "op": "reg_read",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 128,
+            "op": "output",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          }
+        ],
+        "edges": [
+          {
+            "src": 0,
+            "dst": 1,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          },
+          {
+            "src": 1,
+            "dst": 1,
+            "delay": 1,
+            "etype": "direct",
+            "port": 1
+          },
+          {
+            "src": 1,
+            "dst": 2,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          },
+          {
+            "src": 2,
+            "dst": 3,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          }
+        ],
+        "feedback": null,
+        "switchboards": []
+      }
+    },
+    {
+      "name": "dense_param_matched",
+      "id": "G9_single_R_N5_S256_95927685",
+      "diagram": "0:IN(128) 1:gadd~(256)* 2:bili~(384) 3:R_RD~(256) 4:OUT(128) | D:1->1[t-1]",
+      "active_params": 524498,
+      "total_params": 524498,
+      "total_state_floats": 256,
+      "steps": 250,
+      "final_loss": 3.6162,
+      "train_tok_per_s": 436194.6,
+      "useful_tok_per_s": 328849.8,
+      "batch1_decode_ms_per_tok": 1.1908,
+      "prefill_16tok_ms_per_tok": 0.1318,
+      "knowledge_mean": 0.0531,
+      "knowledge_accuracy": {
+        "know_direct": 0.0312,
+        "know_assoc": 0.0469,
+        "know_multihop": 0.0156,
+        "know_apply": 0.125,
+        "know_conflict": 0.0469
+      },
+      "world_swap": {
+        "world_a_acc": 0.0938,
+        "world_b_acc": 0.0469,
+        "both_correct_frac": 0.0,
+        "answer_followed_swap_frac": 0.0,
+        "unchanged_acc_a": 0.0469,
+        "unchanged_acc_b": 0.0469,
+        "unchanged_stability": 1.0,
+        "empty_store_acc": 0.0625,
+        "shuffled_store_acc": 0.0938,
+        "disabled_reads_acc": 0.0625,
+        "oracle_world_a_acc": 1.0,
+        "oracle_world_b_acc": 1.0
+      },
+      "reg_telemetry": {
+        "max_abs_psi": 6.34375,
+        "nonfinite": false,
+        "first_bad_task": null,
+        "know_bpt": 4.1412386992206125,
+        "physical_reads": 20480,
+        "skipped_reads": 0,
+        "value_gated_reads": 0,
+        "bytes_read": 180879360,
+        "materialized_gather_bytes": 180879360,
+        "scratch_writes": 0,
+        "physical_read_frac": 1.0,
+        "skipped_read_frac": 0.0,
+        "value_gated_frac": 0.0,
+        "bytes_read_per_tok": 8832.0,
+        "materialized_gather_bytes_per_tok": 8832.0,
+        "store_logical_bytes": 4194304,
+        "store_active_bytes": 32768,
+        "store_index_bytes": 640
+      },
+      "curve": [],
+      "genome": {
+        "nodes": [
+          {
+            "dim": 128,
+            "op": "input",
+            "bound": "none",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 256,
+            "op": "gated_add",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 384,
+            "op": "bilinear",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 256,
+            "op": "reg_read",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 128,
+            "op": "output",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          }
+        ],
+        "edges": [
+          {
+            "src": 0,
+            "dst": 1,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          },
+          {
+            "src": 1,
+            "dst": 1,
+            "delay": 1,
+            "etype": "direct",
+            "port": 1
+          },
+          {
+            "src": 1,
+            "dst": 2,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          },
+          {
+            "src": 2,
+            "dst": 3,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          },
+          {
+            "src": 3,
+            "dst": 4,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          }
+        ],
+        "feedback": null,
+        "switchboards": []
+      }
+    }
+  ],
+  "feedback_controls": [
+    {
+      "name": "fb_1pass",
+      "id": "G9_single_R_N5_S256_ff844383",
+      "diagram": "0:IN(128) 1:gadd~(256)* 2:R_RD~(256) 3:bili~(256) 4:OUT(128) | D:1->1[t-1]",
+      "active_params": 409554,
+      "total_params": 409554,
+      "total_state_floats": 256,
+      "steps": 250,
+      "final_loss": 2.5973,
+      "train_tok_per_s": 443755.1,
+      "useful_tok_per_s": 334549.7,
+      "batch1_decode_ms_per_tok": 1.1959,
+      "prefill_16tok_ms_per_tok": 0.1301,
+      "knowledge_mean": 0.1594,
+      "knowledge_accuracy": {
+        "know_direct": 0.0469,
+        "know_assoc": 0.1094,
+        "know_multihop": 0.0938,
+        "know_apply": 0.0625,
+        "know_conflict": 0.4844
+      },
+      "world_swap": {
+        "world_a_acc": 0.0625,
+        "world_b_acc": 0.0312,
+        "both_correct_frac": 0.0,
+        "answer_followed_swap_frac": 0.0,
+        "unchanged_acc_a": 0.0625,
+        "unchanged_acc_b": 0.0625,
+        "unchanged_stability": 1.0,
+        "empty_store_acc": 0.0625,
+        "shuffled_store_acc": 0.0625,
+        "disabled_reads_acc": 0.0469,
+        "oracle_world_a_acc": 1.0,
+        "oracle_world_b_acc": 1.0
+      },
+      "reg_telemetry": {
+        "max_abs_psi": 10.75,
+        "nonfinite": false,
+        "first_bad_task": null,
+        "know_bpt": 3.8110654429913478,
+        "physical_reads": 20480,
+        "skipped_reads": 0,
+        "value_gated_reads": 0,
+        "bytes_read": 180879360,
+        "materialized_gather_bytes": 180879360,
+        "scratch_writes": 0,
+        "physical_read_frac": 1.0,
+        "skipped_read_frac": 0.0,
+        "value_gated_frac": 0.0,
+        "bytes_read_per_tok": 8832.0,
+        "materialized_gather_bytes_per_tok": 8832.0,
+        "store_logical_bytes": 4194304,
+        "store_active_bytes": 32768,
+        "store_index_bytes": 640
+      },
+      "curve": [],
+      "genome": {
+        "nodes": [
+          {
+            "dim": 128,
+            "op": "input",
+            "bound": "none",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 256,
+            "op": "gated_add",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 256,
+            "op": "reg_read",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 256,
+            "op": "bilinear",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 128,
+            "op": "output",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          }
+        ],
+        "edges": [
+          {
+            "src": 0,
+            "dst": 1,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          },
+          {
+            "src": 1,
+            "dst": 1,
+            "delay": 1,
+            "etype": "direct",
+            "port": 1
+          },
+          {
+            "src": 1,
+            "dst": 2,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          },
+          {
+            "src": 2,
+            "dst": 3,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          },
+          {
+            "src": 1,
+            "dst": 3,
+            "delay": 0,
+            "etype": "direct",
+            "port": 1
+          },
+          {
+            "src": 3,
+            "dst": 4,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          }
+        ],
+        "feedback": null,
+        "switchboards": []
+      }
+    },
+    {
+      "name": "fb_2pass_enabled",
+      "id": "G9_single_RF_N5_S256_2fba59be",
+      "diagram": "0:IN(128) 1:gadd~(256)* 2:R_RD~(256) 3:bili~(256) 4:OUT(128) 2P[1..3:3->1] | D:1->1[t-1]",
+      "active_params": 606418,
+      "total_params": 606418,
+      "total_state_floats": 256,
+      "steps": 250,
+      "final_loss": 2.4701,
+      "train_tok_per_s": 28727.1,
+      "useful_tok_per_s": 21657.6,
+      "batch1_decode_ms_per_tok": 1.7528,
+      "prefill_16tok_ms_per_tok": 1.8483,
+      "knowledge_mean": 0.1531,
+      "knowledge_accuracy": {
+        "know_direct": 0.0312,
+        "know_assoc": 0.125,
+        "know_multihop": 0.0781,
+        "know_apply": 0.0469,
+        "know_conflict": 0.4844
+      },
+      "world_swap": {
+        "world_a_acc": 0.0625,
+        "world_b_acc": 0.0312,
+        "both_correct_frac": 0.0,
+        "answer_followed_swap_frac": 0.0,
+        "unchanged_acc_a": 0.0625,
+        "unchanged_acc_b": 0.0625,
+        "unchanged_stability": 1.0,
+        "empty_store_acc": 0.0781,
+        "shuffled_store_acc": 0.0625,
+        "disabled_reads_acc": 0.0469,
+        "oracle_world_a_acc": 1.0,
+        "oracle_world_b_acc": 1.0
+      },
+      "reg_telemetry": {
+        "max_abs_psi": 9.75,
+        "nonfinite": false,
+        "first_bad_task": null,
+        "know_bpt": 4.9580664470821425,
+        "physical_reads": 26832,
+        "skipped_reads": 14128,
+        "value_gated_reads": 0,
+        "bytes_read": 236980224,
+        "materialized_gather_bytes": 236980224,
+        "scratch_writes": 0,
+        "physical_read_frac": 0.6551,
+        "skipped_read_frac": 0.3449,
+        "value_gated_frac": 0.0,
+        "bytes_read_per_tok": 5785.6,
+        "materialized_gather_bytes_per_tok": 5785.6,
+        "store_logical_bytes": 4194304,
+        "store_active_bytes": 32768,
+        "store_index_bytes": 640
+      },
+      "curve": [],
+      "genome": {
+        "nodes": [
+          {
+            "dim": 128,
+            "op": "input",
+            "bound": "none",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 256,
+            "op": "gated_add",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 256,
+            "op": "reg_read",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 256,
+            "op": "bilinear",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 128,
+            "op": "output",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          }
+        ],
+        "edges": [
+          {
+            "src": 0,
+            "dst": 1,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          },
+          {
+            "src": 1,
+            "dst": 1,
+            "delay": 1,
+            "etype": "direct",
+            "port": 1
+          },
+          {
+            "src": 1,
+            "dst": 2,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          },
+          {
+            "src": 2,
+            "dst": 3,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          },
+          {
+            "src": 1,
+            "dst": 3,
+            "delay": 0,
+            "etype": "direct",
+            "port": 1
+          },
+          {
+            "src": 3,
+            "dst": 4,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          }
+        ],
+        "feedback": {
+          "enabled": true,
+          "start_node": 1,
+          "end_node": 3,
+          "src_node": 3,
+          "dst_node": 1,
+          "gated": true,
+          "disable_fb_control": false
+        },
+        "switchboards": []
+      }
+    },
+    {
+      "name": "fb_2pass_zero_ctrl",
+      "id": "G9_single_RF_N5_S256_0a09a3ce",
+      "diagram": "0:IN(128) 1:gadd~(256)* 2:R_RD~(256) 3:bili~(256) 4:OUT(128) 2P[1..3:3->1] | D:1->1[t-1]",
+      "active_params": 606418,
+      "total_params": 606418,
+      "total_state_floats": 256,
+      "steps": 250,
+      "final_loss": 2.595,
+      "train_tok_per_s": 39086.0,
+      "useful_tok_per_s": 29467.2,
+      "batch1_decode_ms_per_tok": 2.1806,
+      "prefill_16tok_ms_per_tok": 1.8579,
+      "knowledge_mean": 0.1625,
+      "knowledge_accuracy": {
+        "know_direct": 0.0312,
+        "know_assoc": 0.125,
+        "know_multihop": 0.125,
+        "know_apply": 0.0469,
+        "know_conflict": 0.4844
+      },
+      "world_swap": {
+        "world_a_acc": 0.0625,
+        "world_b_acc": 0.0312,
+        "both_correct_frac": 0.0,
+        "answer_followed_swap_frac": 0.0,
+        "unchanged_acc_a": 0.0625,
+        "unchanged_acc_b": 0.0625,
+        "unchanged_stability": 0.9844,
+        "empty_store_acc": 0.0938,
+        "shuffled_store_acc": 0.0781,
+        "disabled_reads_acc": 0.0469,
+        "oracle_world_a_acc": 1.0,
+        "oracle_world_b_acc": 1.0
+      },
+      "reg_telemetry": {
+        "max_abs_psi": 10.1875,
+        "nonfinite": false,
+        "first_bad_task": null,
+        "know_bpt": 3.812305575490189,
+        "physical_reads": 40954,
+        "skipped_reads": 6,
+        "value_gated_reads": 0,
+        "bytes_read": 361705728,
+        "materialized_gather_bytes": 361705728,
+        "scratch_writes": 0,
+        "physical_read_frac": 0.9999,
+        "skipped_read_frac": 0.0001,
+        "value_gated_frac": 0.0,
+        "bytes_read_per_tok": 8830.7,
+        "materialized_gather_bytes_per_tok": 8830.7,
+        "store_logical_bytes": 4194304,
+        "store_active_bytes": 32768,
+        "store_index_bytes": 640
+      },
+      "curve": [],
+      "genome": {
+        "nodes": [
+          {
+            "dim": 128,
+            "op": "input",
+            "bound": "none",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 256,
+            "op": "gated_add",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 256,
+            "op": "reg_read",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 256,
+            "op": "bilinear",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          },
+          {
+            "dim": 128,
+            "op": "output",
+            "bound": "rmsnorm",
+            "init_mode": "zeros"
+          }
+        ],
+        "edges": [
+          {
+            "src": 0,
+            "dst": 1,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          },
+          {
+            "src": 1,
+            "dst": 1,
+            "delay": 1,
+            "etype": "direct",
+            "port": 1
+          },
+          {
+            "src": 1,
+            "dst": 2,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          },
+          {
+            "src": 2,
+            "dst": 3,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          },
+          {
+            "src": 1,
+            "dst": 3,
+            "delay": 0,
+            "etype": "direct",
+            "port": 1
+          },
+          {
+            "src": 3,
+            "dst": 4,
+            "delay": 0,
+            "etype": "linear",
+            "port": 0
+          }
+        ],
+        "feedback": {
+          "enabled": true,
+          "start_node": 1,
+          "end_node": 3,
+          "src_node": 3,
+          "dst_node": 1,
+          "gated": true,
+          "disable_fb_control": true
+        },
+        "switchboards": []
+      }
+    }
+  ],
+  "full_4mb_store_benchmark": {
+    "store_bytes": 4194304,
+    "expected_bytes": 4194304,
+    "slots": 65536,
+    "rom_records_in_ram_tail": 0,
+    "batched_64x64_infer_tok_per_s": 820727.0,
+    "batch1_decode_ms_per_tok_4mb": 1.1009,
+    "prefill_16tok_ms_per_tok_4mb": 0.1222,
+    "batch1_decode_ms_per_tok_512": 1.1121,
+    "reads_per_tok": 1.0,
+    "logical_bytes_read_per_tok_4mb": 14336.0,
+    "materialized_gather_bytes_per_tok_4mb": 14336.0,
+    "materialized_gather_bytes_per_tok_512": 8832.0,
+    "simulated_storage_latency_b1_decode": {
+      "500ns_l3_hbm": {
+        "added_ms_per_tok": 0.0015,
+        "total_b1_decode_ms_per_tok": 1.1024,
+        "implied_b1_decode_tok_per_s": 907.1
+      },
+      "5us_cxl_fast_nvme": {
+        "added_ms_per_tok": 0.015,
+        "total_b1_decode_ms_per_tok": 1.1159,
+        "implied_b1_decode_tok_per_s": 896.1
+      },
+      "50us_nvme_remote": {
+        "added_ms_per_tok": 0.15,
+        "total_b1_decode_ms_per_tok": 1.2509,
+        "implied_b1_decode_tok_per_s": 799.4
+      }
+    }
+  }
+}

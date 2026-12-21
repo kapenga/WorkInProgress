@@ -5,7 +5,7 @@
 #   - Stage 1 (Initial Soup):     40 waves x 48 = 1,920 blank-slate open graphs (~65% reg-capable, ~35% zero-reg)
 #   - Stage 2 (Continuous Mixed): 60 gens x 48 (16 3-tier Markov / 8 random / 8 crossover / 8 local / 4 struct / 4 novelty)
 #                                 + matched 3-arm audit panels (Learned Markov vs Shuffled Ctrl vs Random Ctrl)
-#   - Stage 3 (Untouched TEST):   Frozen diverse final_manifest.json on disjoint final=True test split (offset=90000)
+#   - Stage 3 (Untouched TEST):   Frozen diverse final_manifest.json on disjoint final=True test split (offset=120000)
 set -euo pipefail
 
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-4,5,6,7}"
@@ -35,11 +35,15 @@ STREAMS="${6:-8}"
 
 echo "[EVO-V9] PY=$PY_BIN | GPUs=$CUDA_VISIBLE_DEVICES | out=$OUT_DIR | hours=$HOURS | soup=$SOUP_WAVES | mixed=$MIXED_GENS | lib=$PRIM_LIB | streams=$STREAMS"
 
-# Fast preflight sanity checks (switchboard parity, 2-pass causality, 3-tier Markov zero-bias, 4 MiB geometry)
+# Fast preflight sanity checks (world integrity, O(1) sparse gather, causal scratch, late expert optimizer, Markov ties, parity)
 "$PY_BIN" -m unittest \
+  tests.test_hilbert_evolution_v9.Evo9NMLabsTests.test_knowledge_world_integrity_disjoint_rom_ram_and_masked_loss \
+  tests.test_hilbert_evolution_v9.Evo9NMLabsTests.test_true_o1_sparse_gather_audit_and_exact_legacy_parity \
+  tests.test_hilbert_evolution_v9.Evo9NMLabsTests.test_persistent_causal_scratch_gating_wraparound_and_isolation \
+  tests.test_hilbert_evolution_v9.Evo9NMLabsTests.test_late_activating_expert_updates_under_worker_optimizer_and_exact_evo8_ref \
+  tests.test_hilbert_evolution_v9.Evo9NMLabsTests.test_markov_midrank_tie_invariance_and_read_capable_routing \
   tests.test_hilbert_evolution_v9.Evo9NMLabsTests.test_switchboard_sparse_dense_parity_router_grad_and_edge_cases \
-  tests.test_hilbert_evolution_v9.Evo9NMLabsTests.test_two_pass_feedback_causality_streaming_and_control \
-  tests.test_hilbert_evolution_v9.Evo9NMLabsTests.test_three_tier_markov_zero_bias_mixed_cap_and_bwd_sensitivity -v
+  tests.test_hilbert_evolution_v9.Evo9NMLabsTests.test_two_pass_feedback_causality_streaming_and_control -v
 
 "$PY_BIN" -u scripts/run_evo9_nmlabs.py \
   --run-dir "$OUT_DIR" \
@@ -56,8 +60,8 @@ echo "[EVO-V9] PY=$PY_BIN | GPUs=$CUDA_VISIBLE_DEVICES | out=$OUT_DIR | hours=$H
   --r0-seed 3101 \
   --r1-seed 3101 \
   --r2-seeds 3201 3202 \
-  --confirm-seeds 3501 3502 \
-  --test-seed-offset 90000 \
+  --confirm-seeds 3601 3602 \
+  --test-seed-offset 120000 \
   --max-state 2048 \
   --primitive-lib "$PRIM_LIB" \
   --arena-mix v5_reasoning \

@@ -28,6 +28,7 @@ Implements NM Labs' Evo9 external-knowledge arena alongside Evo8's 19-task legac
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 import hashlib
 import math
@@ -49,7 +50,7 @@ from evo_v5_reasoning_domains import (
 # ---------------------------------------------------------------------------
 # Exact 4 MiB Register Constants & Public Conventions (Zero Leakage!)
 # ---------------------------------------------------------------------------
-ARENA_V9_VERSION = "evo9_nmlabs_worlds_v1"
+ARENA_V9_VERSION = "evo9_nmlabs_worlds_v2_audited"
 
 REG_TOTAL_SLOTS = 65_536
 REG_ROM_SLOTS = 61_440      # 3,932,160 bytes (3.75 MiB) replaceable world knowledge
@@ -285,13 +286,14 @@ def build_indexed_world_tensor(
     n_l1: int = 4,
     n_leaf: int = 32,
     rng: random.Random | None = None,
+    rom_l0_limit: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Place `(key_16, val_16)` records into a 3-level Binary Space Partitioning (BSP) sparse B-Tree!
 
     Level 0 routes on the sign bits of `k[0 : b0]` (`n_l0 = 2^b0`), Level 1 routes on `k[b0 : b0+b1]`
-    (`n_l1 = 2^b1`), and Leaf stores exact 16-D `(k, v)` slots. Because L0/L1 hypercube anchors are
-    100% geometrically aligned with `k` itself, sparse 3-level lookup achieves 100.0% exact oracle
-    recall AND transfers zero-shot from 512-slot active worlds to full 4.000 MiB (65,536-slot) stores!
+    (`n_l1 = 2^b1`), and Leaf stores exact 16-D `(k, v)` slots. When `rom_l0_limit` is set (e.g.
+    `60` for the 4 MiB store where `60*32*32 = 61,440` ROM slots and `4*32*32 = 4,096` RAM slots),
+    ROM records are strictly confined to `g0 < rom_l0_limit`, leaving the RAM tail 100% disjoint!
     """
     n_slots = n_l0 * n_l1 * n_leaf
     keys = np.zeros((n_slots, REG_KEY_DIM), dtype=np.float32)
@@ -300,6 +302,7 @@ def build_indexed_world_tensor(
     b0 = int(round(math.log2(max(2, n_l0))))
     b1 = int(round(math.log2(max(2, n_l1))))
     assert (1 << b0) == n_l0 and (1 << b1) == n_l1 and (b0 + b1) <= REG_KEY_DIM
+    max_g0 = n_l0 if rom_l0_limit is None else max(1, min(n_l0, int(rom_l0_limit)))
 
     c0_ref = np.zeros((n_l0, REG_KEY_DIM), dtype=np.float32)
     for g0 in range(n_l0):
@@ -318,6 +321,8 @@ def build_indexed_world_tensor(
         kf = k_vec.astype(np.float32)
         vf = v_vec.astype(np.float32)
         g0_exact = sum((1 << j) for j in range(b0) if kf[j] >= 0.0)
+        if g0_exact >= max_g0:
+            g0_exact = int(np.argmax(c0_ref[:max_g0] @ kf))
         g1_exact = sum((1 << j) for j in range(b1) if kf[b0 + j] >= 0.0)
         if int(bucket_fill[g0_exact, g1_exact]) < n_leaf:
             pos = int(bucket_fill[g0_exact, g1_exact])
@@ -326,8 +331,8 @@ def build_indexed_world_tensor(
             vals[flat] = vf
             bucket_fill[g0_exact, g1_exact] = pos + 1
         else:
-            # Nearest-bucket linear fallback only if a leaf page is completely full
-            order0 = np.argsort(-(c0_ref @ kf))
+            # Nearest-bucket linear fallback strictly within ROM super-pages `[0 .. max_g0-1]`
+            order0 = np.argsort(-(c0_ref[:max_g0] @ kf))
             order1 = np.argsort(-(c1_ref @ kf))
             placed = False
             for g0 in order0:
@@ -365,7 +370,9 @@ def build_full_4mb_world_store(
     fill_distractors: int = 0,
     seed: int = 9001,
 ) -> WorldStorePack:
-    """Instantiate an EXACT 4.000 MiB (`65,536 x 64 B = 4,194,304 B`) world store for hardware/latency testing."""
+    """Instantiate an EXACT 4.000 MiB (`65,536 x 64 B = 4,194,304 B`) world store with disjoint ROM/RAM!
+    ROM records occupy strictly super-pages `0..59` (`61,440` slots = `3.75 MiB`); the final `4,096` slots
+    (`super-pages 60..63`, `0.25 MiB`) remain physically reserved for RAM with 0 ROM records."""
     recs = list(records)
     if fill_distractors > 0:
         rng = np.random.RandomState(seed)
@@ -374,8 +381,10 @@ def build_full_4mb_world_store(
             rk /= max(1e-6, float(np.linalg.norm(rk)))
             rv = rng.randn(REG_VAL_DIM).astype(np.float32) * 0.25
             recs.append((rk, rv))
+    rom_l0_groups = REG_ROM_SLOTS // (REG_L1_PER_L0 * REG_LEAF_PER_L1)  # exact 60 super-pages!
     k, v, l0, l1 = build_indexed_world_tensor(
-        recs, n_l0=REG_L0_GROUPS, n_l1=REG_L1_PER_L0, n_leaf=REG_LEAF_PER_L1
+        recs, n_l0=REG_L0_GROUPS, n_l1=REG_L1_PER_L0, n_leaf=REG_LEAF_PER_L1,
+        rom_l0_limit=rom_l0_groups,
     )
     return WorldStorePack(
         keys=k[None], vals=v[None], l0_keys=l0[None], l1_keys=l1[None],
@@ -413,19 +422,15 @@ def generate_synthetic_world(
     next_hop: dict[tuple[int, int], int] = {}
     raw_records: list[tuple[int, int, int, int]] = []
 
-    # 1. Core entity-relation facts (balanced across 0..15 values) & next-hop entity pointers
+    # 1. Core entity-relation facts (balanced across 0..15 values)
     for e in ents:
         for r in rels:
-            # Leave ~15% intentionally missing for `know_conflict` unknown queries!
+            # Leave ~15% intentionally missing for `know_conflict` abstention queries!
             if rng.random() < 0.15:
                 continue
             val = rng.randrange(VAL_LO, VAL_HI)
             facts[(e, r)] = val
             raw_records.append((e, r, val, 1))
-        # Separate hop-pointer relations (rels[0..3] also map to next entity in 0..15 via val!)
-        for r in rels[:4]:
-            if (e, r) in facts:
-                next_hop[(e, r)] = facts[(e, r)]  # maps into ents[0..15], guaranteeing clean multi-hop!
 
     # 2. Aliases (half of entities have an alias entity pointing to them via relation REL_HI-1)
     aliases: dict[int, int] = {}
@@ -449,6 +454,7 @@ def generate_synthetic_world(
     # Inject controlled conflicts on ~20% of existing facts
     existing_keys = list(facts.keys())
     rng.shuffle(existing_keys)
+    override_keys: set[tuple[int, int]] = set()
     for e, r in existing_keys[: max(4, len(existing_keys) // 5)]:
         v1 = facts[(e, r)]
         v2 = (v1 + rng.randint(1, 15)) % 16
@@ -457,14 +463,23 @@ def generate_synthetic_world(
             raw_records.append((e, r, v2, 2))
             facts[(e, r)] = v2
             conflicts[(e, r)] = v2
+            override_keys.add((e, r))
         else:
             # Equal authority contradiction (auth=1 vs auth=1 with v1 != v2 -> unambiguous TOK_UNK!)
             raw_records.append((e, r, v2, 1))
             conflicts[(e, r)] = TOK_UNK
 
-    # Add non-conflicting clean facts to conflicts map so know_conflict is balanced across clean/missing/conflict
+    # Add non-conflicting clean facts to conflicts map
     for e, r in existing_keys[max(4, len(existing_keys) // 5) :]:
         conflicts[(e, r)] = facts[(e, r)]
+
+    # 4. Derive `next_hop` STRICTLY AFTER authority overrides & tie conflicts!
+    # Guarantees 100.0% consistency with independently decoding every hop from the packed public store!
+    for e in ents:
+        for r in rels[:4]:
+            resolved = conflicts.get((e, r), TOK_UNK)
+            if resolved != TOK_UNK and (VAL_LO <= resolved < VAL_HI):
+                next_hop[(e, r)] = resolved
 
     return SyntheticWorld(
         world_id=world_seed,
@@ -547,6 +562,14 @@ def _pack_seq(seq: list[int], target_pos: int, target_tok: int) -> tuple[np.ndar
     return arr, msk
 
 
+def _apply_prim_op(op_tok: int, a: int, b: int) -> int:
+    if op_tok == TOK_APPLY_ADD:
+        return (a + b) % 16
+    if op_tok == TOK_APPLY_SUB:
+        return (a - b) % 16
+    return max(a, b)  # TOK_APPLY_MAX
+
+
 def _gen_knowledge_domain_batch(
     domain: str,
     worlds: list[SyntheticWorld],
@@ -554,148 +577,208 @@ def _gen_knowledge_domain_batch(
     rng: random.Random,
     heldout_rules: bool = False,
 ) -> dict:
-    """Generate `(tokens [N,64], mask [N,64], world_ids [N])` for one Evo9 knowledge domain."""
+    """Generate `(tokens [N,64], mask [N,64], world_ids [N])` for one Evo9 knowledge domain.
+
+    All modes, operators, alias orderings, and conflict cases are drawn independently of row/world index,
+    all distractors are collision-free, all two-hop chains are derived strictly from resolved store facts
+    (no stale pointers, no single-hop fallback), and empirical shortcut baselines are computed directly!
+    """
     toks = np.full((n_examples, SEQ_LEN_V9), TOK_PAD, dtype=np.int64)
     masks = np.zeros((n_examples, SEQ_LEN_V9), dtype=bool)
     w_ids = np.zeros(n_examples, dtype=np.int64)
     needs_store = np.ones(n_examples, dtype=bool)
+    case_tags: list[str] = []
+    ans_list: list[int] = []
 
     n_w = len(worlds)
-    apply_ops = (TOK_APPLY_XOR, TOK_APPLY_SUB) if heldout_rules else (TOK_APPLY_ADD, TOK_APPLY_MAX, TOK_APPLY_SUB)
+    base_ops = (TOK_APPLY_ADD, TOK_APPLY_SUB, TOK_APPLY_MAX)
+    # Train demonstrates all 3 primitives (single-op + same-op composition `(op, op)`);
+    # Held-out dev/test evaluates unseen cross-op compositions `(op1, op2)` with `op1 != op2` (zero ungrounded opcodes!).
+    train_op_pairs = [(op, op) for op in base_ops]
+    heldout_op_pairs = [(o1, o2) for o1 in base_ops for o2 in base_ops if o1 != o2]
+
+    # Precompute valid resolved 2-hop chains per world (strictly from resolved `conflicts` map!)
+    hop_cands_by_w: list[list[tuple[int, int, int, int, int]]] = []
+    if domain == "know_multihop":
+        for w in worlds:
+            hc = []
+            for (e, r1), mid in w.next_hop.items():
+                if w.conflicts.get((e, r1), TOK_UNK) != mid or not (VAL_LO <= mid < VAL_HI):
+                    continue
+                for r2 in range(REL_LO, REL_LO + 8):
+                    ans_h = w.conflicts.get((mid, r2), TOK_UNK)
+                    if ans_h != TOK_UNK and (VAL_LO <= ans_h < VAL_HI):
+                        hc.append((e, r1, r2, mid, ans_h))
+            if not hc:
+                raise RuntimeError(f"World {w.world_id} has zero valid resolved 2-hop chains")
+            hop_cands_by_w.append(hc)
+
+    # Precompute clean/override/tied/missing partitions per world for balanced resolved-lookup + abstention
+    conflict_parts_by_w: list[tuple[list, list, list, list]] = []
+    if domain == "know_conflict":
+        for w in worlds:
+            by_kr: dict[tuple[int, int], list[tuple[int, int]]] = {}
+            for e, r, v, a in w.raw_records:
+                by_kr.setdefault((e, r), []).append((v, a))
+            clean_only, override_only, tied_only = [], [], []
+            for k, v in w.conflicts.items():
+                if v == TOK_UNK:
+                    if k in by_kr:
+                        tied_only.append(k)
+                else:
+                    if any(a >= 2 for _, a in by_kr.get(k, [])):
+                        override_only.append(k)
+                    else:
+                        clean_only.append(k)
+            conflict_parts_by_w.append((clean_only, override_only, list(w.missing_keys), tied_only))
 
     for i in range(n_examples):
         wi = i % n_w
         w = worlds[wi]
         w_ids[i] = wi
-        clean_keys = [(e, r) for (e, r), v in w.conflicts.items() if v != TOK_UNK and (e, r) in w.facts]
+        clean_keys = [(e, r) for (e, r), v in w.conflicts.items() if v != TOK_UNK and (VAL_LO <= v < VAL_HI)]
         if not clean_keys:
             clean_keys = list(w.facts.keys())
 
         if domain == "know_direct":
-            # 25% solvable directly from prompt (teaches conditional read skipping!), 75% require external store!
+            # Independent 25% prompt-solvable (teaches conditional skipping!) vs 75% store-required, ZERO distractor collision!
             e, r = rng.choice(clean_keys)
-            ans = w.facts[(e, r)]
-            if i % 4 == 0:
-                # Inline override in prompt — solvable without reading external store!
+            ans = w.conflicts[(e, r)]
+            is_inline = (rng.random() < 0.25)
+            if is_inline:
                 v_inline = rng.randrange(VAL_LO, VAL_HI)
                 seq = [TOK_WORLD_SEP, TOK_FACT, e, r, TOK_EQ, v_inline, TOK_Q, e, r, TOK_EQ]
                 t_pos = len(seq)
                 seq.append(v_inline)
                 needs_store[i] = False
                 ans = v_inline
+                case_tags.append("inline")
             else:
-                # Add 2 random distractor prompt facts for unrelated entities
-                d1, r1 = rng.choice(clean_keys)
-                seq = [TOK_WORLD_SEP, TOK_FACT, (d1 + 7) % 32, r1, TOK_EQ, rng.randrange(16), TOK_Q, e, r, TOK_EQ]
+                # Guarantee distractor `(d_ent, d_rel)` NEVER collides with queried `(e, r)`!
+                for _ in range(32):
+                    d1, r1 = rng.choice(clean_keys)
+                    d_ent = (d1 + rng.randint(1, 31)) % 32
+                    if (d_ent, r1) != (e, r):
+                        break
+                else:
+                    d_ent = (e + 1) % 32
+                    r1 = r
+                seq = [TOK_WORLD_SEP, TOK_FACT, d_ent, r1, TOK_EQ, rng.randrange(16), TOK_Q, e, r, TOK_EQ]
                 t_pos = len(seq)
                 seq.append(ans)
+                case_tags.append("store")
             toks[i], masks[i] = _pack_seq(seq, t_pos, ans)
+            ans_list.append(int(ans))
 
         elif domain == "know_assoc":
-            # Prompt defines an alias (a -> e) or uses a world alias, then queries (a, r) -> store[e, r]
+            # Prompt defines two distinct aliases (collision-free!) in RANDOMIZED order, then queries `(alias_e, r)`!
             e, r = rng.choice(clean_keys)
-            ans = w.facts[(e, r)]
+            ans = w.conflicts[(e, r)]
             alias_e = (e + rng.randint(1, 31)) % 32
-            d_e = (e + 13) % 32
-            seq = [
-                TOK_WORLD_SEP,
-                TOK_ALIAS, alias_e, e,
-                TOK_ALIAS, d_e, (e + 3) % 32,
-                TOK_Q, alias_e, r, TOK_EQ,
-            ]
+            d_e = (alias_e + rng.randint(1, 31)) % 32  # guaranteed d_e != alias_e!
+            d_tgt = (e + rng.randint(1, 31)) % 32
+            p_true = [TOK_ALIAS, alias_e, e]
+            p_dist = [TOK_ALIAS, d_e, d_tgt]
+            if rng.random() < 0.5:
+                seq = [TOK_WORLD_SEP] + p_true + p_dist + [TOK_Q, alias_e, r, TOK_EQ]
+                case_tags.append("alias_first")
+            else:
+                seq = [TOK_WORLD_SEP] + p_dist + p_true + [TOK_Q, alias_e, r, TOK_EQ]
+                case_tags.append("alias_second")
             t_pos = len(seq)
             seq.append(ans)
             toks[i], masks[i] = _pack_seq(seq, t_pos, ans)
+            ans_list.append(int(ans))
 
         elif domain == "know_multihop":
-            # 2-hop (and 3-hop at higher difficulty): mid = store[e, r1], ans = store[mid, r2]!
-            hop_cands = [
-                (e, r1, r2)
-                for (e, r1), mid in w.next_hop.items()
-                for r2 in range(REL_LO, REL_LO + 8)
-                if (mid, r2) in w.facts and w.conflicts.get((e, r1), TOK_UNK) != TOK_UNK and w.conflicts.get((mid, r2), TOK_UNK) != TOK_UNK
-            ]
-            if not hop_cands:
-                e, r1 = rng.choice(clean_keys)
-                ans = w.facts[(e, r1)]
-                seq = [TOK_WORLD_SEP, TOK_Q, e, r1, TOK_EQ]
-                t_pos = len(seq)
-                seq.append(ans)
-            else:
-                e, r1, r2 = rng.choice(hop_cands)
-                mid = w.next_hop[(e, r1)]
-                ans = w.facts[(mid, r2)]
-                seq = [TOK_WORLD_SEP, TOK_HOP2, e, r1, r2, TOK_EQ]
-                t_pos = len(seq)
-                seq.append(ans)
-            toks[i], masks[i] = _pack_seq(seq, t_pos, ans)
-
-        elif domain == "know_apply":
-            # Retrieve v1 = store[e1, r1] and v2 = store[e2, r2], then compute consequence op(v1, v2)!
-            (e1, r1) = rng.choice(clean_keys)
-            (e2, r2) = rng.choice(clean_keys)
-            v1 = w.facts[(e1, r1)]
-            v2 = w.facts[(e2, r2)]
-            op_tok = apply_ops[i % len(apply_ops)]
-            if op_tok == TOK_APPLY_ADD:
-                ans = (v1 + v2) % 16
-            elif op_tok == TOK_APPLY_SUB:
-                ans = (v1 - v2) % 16
-            elif op_tok == TOK_APPLY_MAX:
-                ans = max(v1, v2)
-            else:
-                ans = (v1 ^ v2) & 15
-            seq = [TOK_WORLD_SEP, op_tok, e1, r1, e2, r2, TOK_EQ]
+            # Strictly resolved 2-hop chain (NO stale next_hop, NO single-hop fallback!)
+            e, r1, r2, _mid, ans = rng.choice(hop_cands_by_w[wi])
+            seq = [TOK_WORLD_SEP, TOK_HOP2, e, r1, r2, TOK_EQ]
             t_pos = len(seq)
             seq.append(ans)
             toks[i], masks[i] = _pack_seq(seq, t_pos, ans)
+            case_tags.append("hop2")
+            ans_list.append(int(ans))
 
-        else:  # know_conflict
-            # Balanced 1/3 clean, 1/3 missing (TOK_UNK), 1/3 explicit conflict (higher auth vs tied TOK_UNK)
-            mode = i % 3
-            if mode == 0 and clean_keys:
+        elif domain == "know_apply":
+            # Grounded composition of demonstrated ops: `ans = op2(op1(v1, v2), v1)`!
+            # Train demonstrates `(op, op)` for all 3 ops + single-op (via `op1==op2`); dev/test holds out `op1 != op2`!
+            (e1, r1) = rng.choice(clean_keys)
+            (e2, r2) = rng.choice(clean_keys)
+            v1 = w.conflicts[(e1, r1)]
+            v2 = w.conflicts[(e2, r2)]
+            if heldout_rules:
+                op1, op2 = rng.choice(heldout_op_pairs)
+                case_tags.append("heldout_comp")
+            else:
+                # 50% single-op-like `(op, op)` / 50% varied demonstrated pairs from `(ADD, SUB, MAX)`
+                op1, op2 = rng.choice(train_op_pairs)
+                case_tags.append("train_op")
+            mid_v = _apply_prim_op(op1, v1, v2)
+            ans = _apply_prim_op(op2, mid_v, v1)
+            seq = [TOK_WORLD_SEP, op1, op2, e1, r1, e2, r2, TOK_EQ]
+            t_pos = len(seq)
+            seq.append(ans)
+            toks[i], masks[i] = _pack_seq(seq, t_pos, ans)
+            ans_list.append(int(ans))
+
+        else:  # know_conflict (resolved lookup & abstention: exact 50% numeric [25% clean + 25% override] / 50% TOK_UNK [25% missing + 25% tied])
+            clean_only, override_only, miss_only, tied_only = conflict_parts_by_w[wi]
+            u = rng.random()
+            if u < 0.25 and clean_only:
+                e, r = rng.choice(clean_only)
+                ans = w.conflicts[(e, r)]
+                case_tags.append("clean")
+            elif u < 0.50 and override_only:
+                e, r = rng.choice(override_only)
+                ans = w.conflicts[(e, r)]
+                case_tags.append("override")
+            elif u < 0.75 and miss_only:
+                e, r = rng.choice(miss_only)
+                ans = TOK_UNK
+                case_tags.append("missing")
+            elif tied_only:
+                e, r = rng.choice(tied_only)
+                ans = TOK_UNK
+                case_tags.append("tie_conflict")
+            elif miss_only:
+                e, r = rng.choice(miss_only)
+                ans = TOK_UNK
+                case_tags.append("missing")
+            else:
                 e, r = rng.choice(clean_keys)
                 ans = w.conflicts[(e, r)]
-            elif mode == 1 and w.missing_keys:
-                e, r = rng.choice(w.missing_keys)
-                ans = TOK_UNK
-            else:
-                tied = [k for k, v in w.conflicts.items() if v == TOK_UNK and k in w.facts]
-                if tied:
-                    e, r = rng.choice(tied)
-                    ans = TOK_UNK
-                elif w.missing_keys:
-                    e, r = rng.choice(w.missing_keys)
-                    ans = TOK_UNK
-                else:
-                    e, r = rng.choice(clean_keys)
-                    ans = w.conflicts[(e, r)]
+                case_tags.append("clean")
             seq = [TOK_WORLD_SEP, TOK_CONFLICT_Q, e, r, TOK_EQ]
             t_pos = len(seq)
             seq.append(ans)
             toks[i], masks[i] = _pack_seq(seq, t_pos, ans)
+            ans_list.append(int(ans))
 
-    # Valid output slice for evaluation: know_conflict includes TOK_UNK (60), others 0..16
+    # Empirical majority-class shortcut baseline (exact, never hardcoded!)
+    ans_cnt = Counter(ans_list)
+    emp_shortcut = float(max(ans_cnt.values()) / max(1, len(ans_list))) if ans_list else 0.0
     if domain == "know_conflict":
         valid_tokens = tuple(range(VAL_LO, VAL_HI)) + (TOK_UNK,)
         chance = 1.0 / len(valid_tokens)
-        shortcut = 0.50  # always predicting TOK_UNK gets ~50% max on balanced clean/missing/tied
+        sname = "resolved_abstention_majority"
     else:
         valid_tokens = tuple(range(VAL_LO, VAL_HI))
         chance = 1.0 / 16.0
-        shortcut = 1.0 / 16.0
+        sname = "empirical_majority_16"
 
     return {
         "tokens": toks,
         "mask": masks,
         "world_ids": w_ids,
         "needs_store": needs_store,
+        "case_tags": case_tags,
         "valid_tokens": valid_tokens,
         "valid_slice": (VAL_LO, TOK_UNK + 1) if domain == "know_conflict" else (VAL_LO, VAL_HI),
         "axis": domain,
         "chance": float(chance),
-        "shortcut_name": "majority_or_unk" if domain == "know_conflict" else "uniform_16",
-        "shortcut_acc": float(shortcut),
+        "shortcut_name": sname,
+        "shortcut_acc": float(emp_shortcut),
         "diagnostic_only": False,
     }
 
@@ -858,14 +941,19 @@ def build_or_load_stream_v9(
     arena_mix: str = "v5_reasoning",
     know_frac: float = 0.25,
     n_train_worlds: int = 32,
-) -> tuple[np.ndarray, np.ndarray, WorldStorePack, str]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, WorldStorePack, str]:
     """Build deterministic training stream mixing 75% Evo8 legacy tasks + 25% Evo9 interchangeable worlds!
+
+    Carries explicit per-position `loss_masks` (`True` on all legacy positions; exact answer-position mask
+    on knowledge rows, ignoring all 52–58 PAD positions!) so legacy CE and knowledge answer CE are
+    normalized separately (`0.75 * leg_ce + 0.25 * know_ce`) without PAD dilution!
 
     Returns:
       - `batches`:    `[steps, batch_size, 64]` int64 tokens
       - `world_ids`:  `[steps, batch_size]` int64 world index (`-1` for legacy episodes with NO external answers!)
+      - `loss_masks`: `[steps, batch_size, 64]` bool (all True for legacy; exact answer position for knowledge!)
       - `world_pack`: `WorldStorePack` for the `n_train_worlds` disjoint training worlds
-      - `stream_hash`: deterministic SHA-256 hex digest
+      - `stream_hash`: full-stream SHA-256 hex digest over ALL tokens, world_ids, and loss_masks
     """
     cache_dir.mkdir(parents=True, exist_ok=True)
     # 1. Load exact legacy stream (keeps 100% comparability on legacy tasks!)
@@ -873,8 +961,7 @@ def build_or_load_stream_v9(
         cache_dir, seed=seed, steps=steps, batch_size=batch_size, arena_mix=arena_mix
     )
 
-    # 2. Build disjoint training worlds (curriculum: easy small stores -> larger stores across steps!)
-    # Use seed-isolated world pack so train worlds NEVER overlap dev (930k) or test (960k)!
+    # 2. Build disjoint training worlds (seed-isolated from dev 930k, test 960k, smoke 990k!)
     train_base = 800_000 + (seed % 10_000) * 10
     n_know_per_batch = max(1, int(round(batch_size * know_frac)))
     rng = random.Random(train_base + 55)
@@ -899,19 +986,21 @@ def build_or_load_stream_v9(
         active_facts_per_world=int(np.mean([len(w.raw_records) for w in worlds])),
     )
 
-    # Build cached knowledge rows mixed cleanly into last `n_know_per_batch` slots of every training batch!
-    tag = f"v9stream_s{seed}_st{steps}_b{batch_size}_kf{int(round(100*know_frac))}_{arena_mix}"
+    # Versioned cache key carrying tokens, world_ids, AND explicit knowledge loss masks!
+    tag = f"v92masked_s{seed}_st{steps}_b{batch_size}_kf{int(round(100*know_frac))}_w{n_train_worlds}_{arena_mix}"
     tok_p = cache_dir / f"{tag}_tok.npy"
     wid_p = cache_dir / f"{tag}_wid.npy"
-    if tok_p.exists() and wid_p.exists():
+    msk_p = cache_dir / f"{tag}_msk.npy"
+    if tok_p.exists() and wid_p.exists() and msk_p.exists():
         batches = np.load(tok_p)
         wids = np.load(wid_p)
+        loss_masks = np.load(msk_p)
     else:
         batches = np.array(leg_arr, copy=True)
         wids = np.full((steps, batch_size), -1, dtype=np.int64)
-        # Progressive curriculum across steps: start easy (direct/assoc), ramp multihop/apply/conflict!
+        loss_masks = np.ones((steps, batch_size, SEQ_LEN_V9), dtype=bool)
         tot_know = steps * n_know_per_batch
-        per_dom = max(32, tot_know // 5 + 32)
+        per_dom = max(64, tot_know // 5 + 64)
         pools = {
             dom: _gen_knowledge_domain_batch(dom, worlds, per_dom, rng, heldout_rules=False)
             for dom in KNOWLEDGE_TASKS_V9
@@ -924,18 +1013,22 @@ def build_or_load_stream_v9(
             elif prog < 0.60:
                 dom_weights = (0.20, 0.20, 0.25, 0.20, 0.15)
             else:
-                dom_weights = (0.16, 0.16, 0.28, 0.24, 0.16)  # matches agreed 4/4/7/6/4 fitness proportions!
+                dom_weights = (0.16, 0.16, 0.28, 0.24, 0.16)
             for bi in range(batch_size - n_know_per_batch, batch_size):
                 dom = rng.choices(KNOWLEDGE_TASKS_V9, weights=dom_weights, k=1)[0]
                 idx = cursors[dom] % pools[dom]["tokens"].shape[0]
                 cursors[dom] += 1
                 batches[st_i, bi] = pools[dom]["tokens"][idx]
                 wids[st_i, bi] = pools[dom]["world_ids"][idx]
+                loss_masks[st_i, bi] = pools[dom]["mask"][idx]
         np.save(tok_p, batches)
         np.save(wid_p, wids)
+        np.save(msk_p, loss_masks)
 
     h = hashlib.sha256()
+    h.update(ARENA_V9_VERSION.encode("utf-8"))
     h.update(leg_sha.encode("utf-8"))
-    h.update(batches[: min(4, steps)].tobytes())
-    h.update(wids[: min(4, steps)].tobytes())
-    return batches, wids, pack, h.hexdigest()[:16]
+    h.update(batches.tobytes())
+    h.update(wids.tobytes())
+    h.update(loss_masks.tobytes())
+    return batches, wids, loss_masks, pack, h.hexdigest()[:16]

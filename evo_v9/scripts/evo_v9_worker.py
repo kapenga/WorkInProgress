@@ -342,11 +342,13 @@ def evaluate_knowledge_suite_v9(
         "skipped_reads": int(agg_reg.get("skipped_reads", 0.0)),
         "value_gated_reads": int(agg_reg.get("value_gated_reads", 0.0)),
         "bytes_read": int(agg_reg.get("bytes_read", 0.0)),
+        "materialized_gather_bytes": int(agg_reg.get("materialized_gather_bytes", 0.0)),
         "scratch_writes": int(agg_reg.get("scratch_writes", 0.0)),
         "physical_read_frac": round(float(phys / tot_sites), 4) if agg_reg.get("total_read_sites", 0.0) > 0 else 0.0,
         "skipped_read_frac": round(float(agg_reg.get("skipped_reads", 0.0) / tot_sites), 4) if agg_reg.get("total_read_sites", 0.0) > 0 else 0.0,
         "value_gated_frac": round(float(agg_reg.get("value_gated_reads", 0.0) / max(1.0, phys)), 4) if phys > 0 else 0.0,
         "bytes_read_per_tok": round(float(agg_reg.get("bytes_read", 0.0) / tot_sites), 1) if agg_reg.get("total_read_sites", 0.0) > 0 else 0.0,
+        "materialized_gather_bytes_per_tok": round(float(agg_reg.get("materialized_gather_bytes", 0.0) / tot_sites), 1) if agg_reg.get("total_read_sites", 0.0) > 0 else 0.0,
         "store_logical_bytes": int(world_store.logical_bytes),
         "store_active_bytes": int(world_store.active_bytes),
         "store_index_bytes": int(world_store.index_bytes),
@@ -433,22 +435,95 @@ def eval_world_swap_test_v9(
     }
 
 
+def compute_mixed_ce_loss_v9(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    wids: torch.Tensor,
+    loss_mask: torch.Tensor,
+    know_loss_weight: float = 0.25,
+) -> torch.Tensor:
+    """Separately normalized causal next-token CE: 75% legacy full-seq CE + 25% knowledge answer-only CE!
+    Ignores all 52–58 PAD tokens on knowledge rows; branch-free and CUDA-Graph capturable."""
+    ce_all = F.cross_entropy(logits.flatten(0, 1), targets.flatten(), reduction="none").view_as(targets)
+    is_know_row = (wids >= 0).unsqueeze(1).expand_as(targets)
+    leg_m = ((~is_know_row) & loss_mask).float()
+    know_m = (is_know_row & loss_mask).float()
+    leg_cnt = leg_m.sum()
+    know_cnt = know_m.sum()
+    leg_ce = (ce_all * leg_m).sum() / leg_cnt.clamp_min(1.0)
+    know_ce = (ce_all * know_m).sum() / know_cnt.clamp_min(1.0)
+    has_leg = (leg_cnt > 0.5).float()
+    has_know = (know_cnt > 0.5).float()
+    w_leg = (1.0 - know_loss_weight) * has_leg
+    w_know = know_loss_weight * has_know
+    return (w_leg * leg_ce + w_know * know_ce) / (w_leg + w_know).clamp_min(1e-6)
+
+
+def build_worker_optimizer_v9(
+    net: torch.nn.Module,
+    lr,
+    use_graph: bool,
+    device: torch.device,
+) -> tuple[list[torch.nn.Parameter], torch.optim.Optimizer]:
+    """Construct worker AdamW registering ALL trainable parameters (never drops late-activating experts!)."""
+    if use_graph:
+        # Plain non-routed graph captured into CUDA Graph: params with active grad path on batch 0
+        params = [p for p in net.parameters() if p.requires_grad and p.grad is not None]
+        if not params:
+            params = [p for p in net.parameters() if p.requires_grad]
+    else:
+        # Dynamic-sparse eager execution (switchboard/register/CPU): ALWAYS include every trainable parameter!
+        params = [p for p in net.parameters() if p.requires_grad]
+    use_fused = (device.type == "cuda")
+    opt = torch.optim.AdamW(
+        params,
+        lr=lr,
+        betas=(0.9, 0.98),
+        weight_decay=0.01,
+        fused=use_fused,
+        capturable=(use_graph and use_fused),
+    )
+    return params, opt
+
+
 @torch.no_grad()
-def _measure_batch1_latency_ms(net: torch.nn.Module, world_store: DeviceWorldStore | None, device: torch.device) -> float:
+def _measure_batch1_latency_ms(net: torch.nn.Module, world_store: DeviceWorldStore | None, device: torch.device) -> dict[str, float]:
+    """Measure BOTH true stateful batch-1 single-token autoregressive decode AND 16-token prefill latency."""
     net.eval()
-    t1 = torch.randint(0, 64, (1, 16), device=device, dtype=torch.long)
     w1 = torch.zeros((1,), device=device, dtype=torch.long)
-    # Warmup
+
+    # 1) 16-token parallel prefill (explicitly labelled prefill!)
+    t16 = torch.randint(0, 64, (1, 16), device=device, dtype=torch.long)
     for _ in range(3):
-        _call_forward_v9(net, t1, world_store, w1)
+        _call_forward_v9(net, t16, world_store, w1)
     if device.type == "cuda":
         torch.cuda.synchronize(device)
-    t0 = time.monotonic()
+    t_p0 = time.monotonic()
     for _ in range(10):
-        _call_forward_v9(net, t1, world_store, w1)
+        _call_forward_v9(net, t16, world_store, w1)
     if device.type == "cuda":
         torch.cuda.synchronize(device)
-    return round(float((time.monotonic() - t0) * 1000.0 / (10.0 * 16.0)), 4)
+    prefill_ms_tok = (time.monotonic() - t_p0) * 1000.0 / (10.0 * 16.0)
+
+    # 2) True batch-1 single-token stateful decode (1 token per forward carrying recurrent + scratch state!)
+    t_tok = torch.randint(0, 64, (1, 1), device=device, dtype=torch.long)
+    st = None
+    for _ in range(4):
+        _, st = _call_forward_v9(net, t_tok, world_store, w1, init_state=st, return_final_state=True)
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    n_dec = 32
+    t_d0 = time.monotonic()
+    for _ in range(n_dec):
+        _, st = _call_forward_v9(net, t_tok, world_store, w1, init_state=st, return_final_state=True)
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    decode_ms_tok = (time.monotonic() - t_d0) * 1000.0 / float(n_dec)
+
+    return {
+        "batch1_decode_ms_per_tok": round(float(decode_ms_tok), 4),
+        "prefill_16tok_ms_per_tok": round(float(prefill_ms_tok), 4),
+    }
 
 
 def _evaluate_and_validate_v9(
@@ -596,8 +671,11 @@ def _evaluate_and_validate_v9(
     # 3. Decisive Paired World-Swap Test + Evo8 Distance-Resolved Recurrent State Probes!
     swap_probe = eval_world_swap_test_v9(net, swap_bench, device=device)
     mem_probe = eval_functional_memory_probes_v7(net, legacy_suite, device=device)
-    if job.get("final", False) or meta["has_switchboard"] or meta["uses_register"]:
-        k_tel["batch1_latency_ms"] = _measure_batch1_latency_ms(net, know_store_dev, device)
+    if job.get("final", False) or meta["has_switchboard"] or meta["uses_register"] or str(meta["kind"]).startswith("yardstick"):
+        lat_d = _measure_batch1_latency_ms(net, know_store_dev, device)
+        k_tel["batch1_decode_ms_per_tok"] = lat_d["batch1_decode_ms_per_tok"]
+        k_tel["prefill_16tok_ms_per_tok"] = lat_d["prefill_16tok_ms_per_tok"]
+        k_tel["batch1_latency_ms"] = lat_d["batch1_decode_ms_per_tok"]
 
     r1_l_mean = float(np.mean([leg_task_acc[k] for k in RUNG1_FAST_TASKS if k in leg_task_acc]))
     r1_k_mean = float(np.mean([k_acc[k] for k in RUNG1_KNOW_TASKS_V9 if k in k_acc])) if k_acc else 0.0
@@ -645,11 +723,13 @@ class SlotV9:
     init_loss: float
     tokens: torch.Tensor
     wids: torch.Tensor
+    loss_mask: torch.Tensor
     lr_buf: torch.Tensor
     loss_buf: torch.Tensor
     opt: torch.optim.Optimizer
     graph: torch.cuda.CUDAGraph | None  # None = dynamic-sparse stream mode (switchboard/register!)
     solo_tps: float
+    useful_tps: float = 0.0
     loss_40: float = 999.0
     loss_90: float = 999.0
     loss_mid: float = 999.0
@@ -662,6 +742,7 @@ def build_slot_v9(
     job: dict,
     batches_gpu: torch.Tensor,
     wids_gpu: torch.Tensor,
+    masks_gpu: torch.Tensor,
     train_store_dev: DeviceWorldStore,
     stream_hash: str,
     lr_sched: torch.Tensor,
@@ -677,14 +758,17 @@ def build_slot_v9(
     net, meta = _build_organism_v9(job, seed=seed, device=device)
     tokens = batches_gpu[0].clone()
     wids = wids_gpu[0].clone()
+    loss_mask = masks_gpu[0].clone()
     B, T = tokens.shape
 
-    # Strict prefix causality check (with actual external world store!)
+    # Strict prefix causality check on BOTH legacy rows ([:4]) AND actual knowledge rows ([-4:])!
     with torch.no_grad():
-        other = tokens[:8].clone()
+        chk_t = torch.cat((tokens[:4], tokens[-4:]), dim=0)
+        chk_w = torch.cat((wids[:4], wids[-4:]), dim=0)
+        other = chk_t.clone()
         other[:, 7:] = (other[:, 7:] + 1) % 64
-        la = _call_forward_v9(net, tokens[:8], train_store_dev, wids[:8])[:, :8]
-        lb = _call_forward_v9(net, other, train_store_dev, wids[:8])[:, :8]
+        la = _call_forward_v9(net, chk_t, train_store_dev, chk_w)[:, :8]
+        lb = _call_forward_v9(net, other, train_store_dev, chk_w)[:, :8]
         if not (bool(torch.isfinite(la).all().item()) and bool(torch.isfinite(lb).all().item())):
             del net
             return _abort_row_v9(job, meta, stream_hash, dev_name, gpu_slot, 0, "step0_fwd_nan")
@@ -706,28 +790,28 @@ def build_slot_v9(
 
     stream.wait_stream(torch.cuda.current_stream(device))
     with torch.cuda.stream(stream):
-        net.zero_grad(set_to_none=False)
-        ref_loss = F.cross_entropy(_call_forward_v9(net, tokens, train_store_dev, wids).flatten(0, 1), tokens.flatten())
+        net.zero_grad(set_to_none=True)
+        ref_loss = compute_mixed_ce_loss_v9(_call_forward_v9(net, tokens, train_store_dev, wids), tokens, wids, loss_mask)
         ref_loss.backward()
-        params = [p for p in net.parameters() if p.grad is not None]
+        present_grads = [p for p in net.parameters() if p.requires_grad and p.grad is not None]
         init_loss = float(ref_loss.item())
-        if not params:
+        if not present_grads:
             step0_finite, grad_norm_pos = False, False
         else:
-            step0_finite = math.isfinite(init_loss) and all(bool(torch.isfinite(p.grad).all().item()) for p in params)
-            grad_norm_pos = step0_finite and any(float(p.grad.abs().max().item()) > 0.0 for p in params)
+            step0_finite = math.isfinite(init_loss) and all(bool(torch.isfinite(p.grad).all().item()) for p in present_grads)
+            grad_norm_pos = step0_finite and any(float(p.grad.abs().max().item()) > 0.0 for p in present_grads)
 
         if step0_finite and grad_norm_pos:
-            opt = torch.optim.AdamW(params, lr=lr_buf if use_graph else 1.2e-3, betas=(0.9, 0.98), weight_decay=0.01, fused=True, capturable=use_graph)
+            params, opt = build_worker_optimizer_v9(net, lr=lr_buf if use_graph else 1.2e-3, use_graph=use_graph, device=device)
             if use_graph:
                 for _ in range(2):
                     opt.zero_grad(set_to_none=False)
-                    loss = F.cross_entropy(_call_forward_v9(net, tokens, train_store_dev, wids).flatten(0, 1), tokens.flatten())
+                    loss = compute_mixed_ce_loss_v9(_call_forward_v9(net, tokens, train_store_dev, wids), tokens, wids, loss_mask)
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=False)
                     opt.step()
         else:
-            opt = None
+            params, opt = [], None
     stream.synchronize()
 
     if not step0_finite:
@@ -747,7 +831,7 @@ def build_slot_v9(
         with torch.cuda.stream(stream):
             with torch.cuda.graph(graph, stream=stream):
                 opt.zero_grad(set_to_none=False)
-                loss_buf = F.cross_entropy(_call_forward_v9(net, tokens, train_store_dev, wids).flatten(0, 1), tokens.flatten())
+                loss_buf = compute_mixed_ce_loss_v9(_call_forward_v9(net, tokens, train_store_dev, wids), tokens, wids, loss_mask)
                 loss_buf.backward()
                 torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=False)
                 opt.step()
@@ -763,13 +847,18 @@ def build_slot_v9(
         with torch.cuda.stream(stream):
             if graph is not None:
                 tokens.copy_(batches_gpu[bi], non_blocking=True)
+                wids.copy_(wids_gpu[bi], non_blocking=True)
+                loss_mask.copy_(masks_gpu[bi], non_blocking=True)
                 lr_buf.copy_(lr_sched[step_idx - 1], non_blocking=True)
                 graph.replay()
             else:
                 for pg in opt.param_groups:
                     pg["lr"] = float(lr_sched[step_idx - 1].item())
-                opt.zero_grad(set_to_none=False)
-                loss_b = F.cross_entropy(_call_forward_v9(net, batches_gpu[bi], train_store_dev, wids_gpu[bi]).flatten(0, 1), batches_gpu[bi].flatten())
+                opt.zero_grad(set_to_none=True)
+                loss_b = compute_mixed_ce_loss_v9(
+                    _call_forward_v9(net, batches_gpu[bi], train_store_dev, wids_gpu[bi]),
+                    batches_gpu[bi], wids_gpu[bi], masks_gpu[bi],
+                )
                 loss_b.backward()
                 torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=False)
                 opt.step()
@@ -777,6 +866,8 @@ def build_slot_v9(
     torch.cuda.synchronize(device)
     burst_elapsed = max(1e-6, time.monotonic() - t_b0)
     solo_tps = float((n_burst * B * T) / burst_elapsed)
+    useful_frac = float(masks_gpu[0].float().mean().item())
+    useful_tps = solo_tps * useful_frac
     early_nan = not bool(torch.isfinite(loss_buf).item())
 
     is_ref = meta["kind"] in ("yardstick_v6", "yardstick_evo8")
@@ -790,8 +881,8 @@ def build_slot_v9(
     return SlotV9(
         job=job, meta=meta, rung=rung, seed=seed, steps=steps, arena_mix=arena_mix, stream_hash=stream_hash,
         stream=stream, net=net, params=params, param_count=param_count, init_loss=init_loss,
-        tokens=tokens, wids=wids, lr_buf=lr_buf, loss_buf=loss_buf, opt=opt, graph=graph,
-        solo_tps=solo_tps, nan_abort=early_nan, abort_reason="early_nan" if early_nan else None,
+        tokens=tokens, wids=wids, loss_mask=loss_mask, lr_buf=lr_buf, loss_buf=loss_buf, opt=opt, graph=graph,
+        solo_tps=solo_tps, useful_tps=useful_tps, nan_abort=early_nan, abort_reason="early_nan" if early_nan else None,
     )
 
 
@@ -799,6 +890,7 @@ def run_wave_gpu_v9(
     wave_jobs: list[dict],
     batches_gpu: torch.Tensor,
     wids_gpu: torch.Tensor,
+    masks_gpu: torch.Tensor,
     train_store_dev: DeviceWorldStore,
     stream_hash: str,
     lr_sched: torch.Tensor,
@@ -816,7 +908,7 @@ def run_wave_gpu_v9(
 
     for job in wave_jobs:
         try:
-            res = build_slot_v9(job, batches_gpu, wids_gpu, train_store_dev, stream_hash, lr_sched, device)
+            res = build_slot_v9(job, batches_gpu, wids_gpu, masks_gpu, train_store_dev, stream_hash, lr_sched, device)
         except Exception as exc:
             if isinstance(exc, torch.OutOfMemoryError) or "out of memory" in str(exc).lower():
                 for s in slots:
@@ -850,6 +942,7 @@ def run_wave_gpu_v9(
         bi = (step_idx - 1) % batches_gpu.shape[0]
         b_t = batches_gpu[bi]
         w_t = wids_gpu[bi]
+        m_t = masks_gpu[bi]
         lr_t = lr_sched[step_idx - 1]
         lr_val = float(lr_t.item()) if any(s.graph is None for s in slots) else 0.0
         active_any = False
@@ -860,13 +953,15 @@ def run_wave_gpu_v9(
             with torch.cuda.stream(s.stream):
                 if s.graph is not None:
                     s.tokens.copy_(b_t, non_blocking=True)
+                    s.wids.copy_(w_t, non_blocking=True)
+                    s.loss_mask.copy_(m_t, non_blocking=True)
                     s.lr_buf.copy_(lr_t, non_blocking=True)
                     s.graph.replay()
                 else:
                     for pg in s.opt.param_groups:
                         pg["lr"] = lr_val
-                    s.opt.zero_grad(set_to_none=False)
-                    lb = F.cross_entropy(_call_forward_v9(s.net, b_t, train_store_dev, w_t).flatten(0, 1), b_t.flatten())
+                    s.opt.zero_grad(set_to_none=True)
+                    lb = compute_mixed_ce_loss_v9(_call_forward_v9(s.net, b_t, train_store_dev, w_t), b_t, w_t, m_t)
                     lb.backward()
                     torch.nn.utils.clip_grad_norm_(s.params, 1.0, error_if_nonfinite=False)
                     s.opt.step()
@@ -950,6 +1045,7 @@ def run_wave_gpu_v9(
                     "wave_slots": wave_n,
                     "allocated_gpu_seconds": round(float(wave_elapsed) / max(1, wave_n), 4),
                     "tokens_per_second": float(s.solo_tps),
+                    "useful_tokens_per_second": float(s.useful_tps),
                     "init_loss": float(s.init_loss),
                     "loss_40": float(s.loss_40) if math.isfinite(s.loss_40) else final_loss,
                     "loss_90": float(s.loss_90) if math.isfinite(s.loss_90) else final_loss,
@@ -987,6 +1083,7 @@ def run_job_seq_v9(
     job: dict,
     batches_cpu: np.ndarray,
     wids_cpu: np.ndarray,
+    masks_cpu: np.ndarray,
     train_store_dev: DeviceWorldStore,
     stream_hash: str,
     legacy_suite: dict,
@@ -1013,17 +1110,19 @@ def run_job_seq_v9(
     wids0 = torch.as_tensor(wids_cpu[0], device=device, dtype=torch.long)
     B, T = tokens0.shape
 
+    # Strict prefix causality check on BOTH legacy rows ([:4]) AND knowledge rows ([-4:])!
     with torch.no_grad():
-        other = tokens0[:8].clone()
+        chk_t = torch.cat((tokens0[:4], tokens0[-4:]), dim=0)
+        chk_w = torch.cat((wids0[:4], wids0[-4:]), dim=0)
+        other = chk_t.clone()
         other[:, 7:] = (other[:, 7:] + 1) % 64
-        la = _call_forward_v9(net, tokens0[:8], train_store_dev, wids0[:8])[:, :8]
-        lb = _call_forward_v9(net, other, train_store_dev, wids0[:8])[:, :8]
+        la = _call_forward_v9(net, chk_t, train_store_dev, chk_w)[:, :8]
+        lb = _call_forward_v9(net, other, train_store_dev, chk_w)[:, :8]
         if not (bool(torch.isfinite(la).all().item()) and bool(torch.isfinite(lb).all().item())):
             return _abort_row_v9(job, meta, stream_hash, dev_name, gpu_slot, param_count, "step0_fwd_nan")
         assert float((la - lb).abs().max().item()) == 0.0
 
-    params = [p for p in net.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(params, lr=1.2e-3, betas=(0.9, 0.98), weight_decay=0.01)
+    params, opt = build_worker_optimizer_v9(net, lr=1.2e-3, use_graph=False, device=device)
     lr_sched = make_lr_schedule_v4(steps, 1.2e-3, torch.device("cpu"))
 
     t0 = time.monotonic()
@@ -1039,8 +1138,9 @@ def run_job_seq_v9(
         bi = (step_idx - 1) % batches_cpu.shape[0]
         bt = torch.as_tensor(batches_cpu[bi], device=device, dtype=torch.long)
         bw = torch.as_tensor(wids_cpu[bi], device=device, dtype=torch.long)
+        bm = torch.as_tensor(masks_cpu[bi], device=device, dtype=torch.bool)
         opt.zero_grad(set_to_none=True)
-        loss = F.cross_entropy(_call_forward_v9(net, bt, train_store_dev, bw).flatten(0, 1), bt.flatten())
+        loss = compute_mixed_ce_loss_v9(_call_forward_v9(net, bt, train_store_dev, bw), bt, bw, bm)
         lv = float(loss.item())
         if step_idx == 1:
             init_loss = lv
@@ -1070,6 +1170,7 @@ def run_job_seq_v9(
 
     elapsed = max(1e-6, time.monotonic() - t0)
     tps = float((steps * B * T) / elapsed)
+    useful_tps = tps * float(masks_cpu[0].mean())
     slope = max(0.0, loss_mid - final_loss) if math.isfinite(loss_mid) else 0.0
     row = _provenance_fields_v9(job, meta)
     row.update({
@@ -1084,6 +1185,7 @@ def run_job_seq_v9(
         "wave_slots": 1,
         "allocated_gpu_seconds": round(float(elapsed), 4),
         "tokens_per_second": tps,
+        "useful_tokens_per_second": useful_tps,
         "init_loss": init_loss,
         "loss_40": loss_40 if math.isfinite(loss_40) else final_loss,
         "loss_90": loss_90 if math.isfinite(loss_90) else final_loss,
@@ -1100,6 +1202,13 @@ def run_job_seq_v9(
         device, min(256, max(32, B)), stream_hash, dev_name, gpu_slot, param_count,
         tps, init_loss, loss_40, loss_90, steps, elapsed, wave_slots=1,
     )
+
+
+def compute_legacy_eval_offset_v9(split: str, is_final: bool, seed_offset: int) -> int:
+    """Strictly separate disposable `smoke` legacy eval seeds from production `dev` and `test`."""
+    if split == "smoke":
+        return (750_000 if is_final else 700_000) + int(seed_offset)
+    return int(seed_offset)
 
 
 def main() -> None:
@@ -1125,7 +1234,8 @@ def main() -> None:
     def get_eval(arena_mix: str, eval_n: int | None, is_final: bool, seed_offset: int, split: str):
         k = (arena_mix, eval_n, bool(is_final), int(seed_offset), split)
         if k not in eval_cache:
-            leg = build_eval_suite_v5(final=bool(is_final), n_per_task=eval_n, arena_mix=arena_mix, seed_offset=int(seed_offset))
+            leg_offset = compute_legacy_eval_offset_v9(split, bool(is_final), int(seed_offset))
+            leg = build_eval_suite_v5(final=bool(is_final), n_per_task=eval_n, arena_mix=arena_mix, seed_offset=leg_offset)
             pt, pm, _ = build_rung0_probe_batch(leg, device=device)
             kn_n = eval_n if eval_n is not None else 128
             k_suite, k_pack, sw_bench = build_knowledge_suite_v9(split=split, n_per_task=kn_n, seed_offset=int(seed_offset))
@@ -1135,19 +1245,19 @@ def main() -> None:
     def get_stream(job: dict):
         k = (job["stream_cache_dir"], int(job["seed"]), int(job["steps"]), int(job.get("batch_size", 128)), str(job.get("arena_mix", "v5_reasoning")))
         if k not in stream_cache:
-            arr, wids, pack, sha = build_or_load_stream_v9(Path(k[0]), seed=k[1], steps=k[2], batch_size=k[3], arena_mix=k[4])
-            stream_cache[k] = (arr, wids, pack.to_device(device), sha)
+            arr, wids, msks, pack, sha = build_or_load_stream_v9(Path(k[0]), seed=k[1], steps=k[2], batch_size=k[3], arena_mix=k[4])
+            stream_cache[k] = (arr, wids, msks, pack.to_device(device), sha)
         return stream_cache[k]
 
     if device.type == "cpu" or args.streams <= 1:
         for job in pending:
-            arr, wids, tstore, sha = get_stream(job)
+            arr, wids, msks, tstore, sha = get_stream(job)
             is_f = bool(job.get("final", False))
             soff = int(job.get("test_seed_offset", 0)) if is_f else 0
             spl = str(job.get("split", "test" if is_f else "dev"))
             leg, pt, pm, ks, kdev, swb = get_eval(str(job.get("arena_mix", "v5_reasoning")), job.get("eval_n"), is_f, soff, spl)
             try:
-                row = run_job_seq_v9(job, arr, wids, tstore, sha, leg, ks, kdev, swb, pt, pm, device)
+                row = run_job_seq_v9(job, arr, wids, msks, tstore, sha, leg, ks, kdev, swb, pt, pm, device)
             except Exception as exc:
                 tb = traceback.format_exc().strip().splitlines()[-3:]
                 _append_worker_error_v9(Path(job["path"]), f"SEQ_ERR id={job.get('canonical_key')} | {type(exc).__name__}: {exc} | {' // '.join(tb)}")
@@ -1166,9 +1276,10 @@ def main() -> None:
 
     for gk, grp in groups.items():
         rung, seed, steps, batch_size, arena_mix, eval_n, is_final, soff, spl = gk
-        arr, wids, tstore, sha = get_stream(grp[0])
+        arr, wids, msks, tstore, sha = get_stream(grp[0])
         batches_gpu = torch.as_tensor(np.array(arr, copy=True), device=device, dtype=torch.long)
         wids_gpu = torch.as_tensor(np.array(wids, copy=True), device=device, dtype=torch.long)
+        masks_gpu = torch.as_tensor(np.array(msks, copy=True), device=device, dtype=torch.bool)
         lr_sched = make_lr_schedule_v4(steps, 1.2e-3, device)
         leg, pt, pm, ks, kdev, swb = get_eval(arena_mix, eval_n, is_final, soff, spl)
 
@@ -1178,7 +1289,7 @@ def main() -> None:
         while idx < len(grp):
             chunk = grp[idx : idx + wave_sz]
             try:
-                run_wave_gpu_v9(chunk, batches_gpu, wids_gpu, tstore, sha, lr_sched, leg, ks, kdev, swb, pt, pm, device)
+                run_wave_gpu_v9(chunk, batches_gpu, wids_gpu, masks_gpu, tstore, sha, lr_sched, leg, ks, kdev, swb, pt, pm, device)
                 idx += len(chunk)
             except torch.OutOfMemoryError:
                 torch.cuda.empty_cache()
@@ -1190,7 +1301,7 @@ def main() -> None:
                     g_meta = {"id": str(bad.get("canonical_key", "oom")), "kind": str(bad.get("kind", "genesis_v9")), "uses_register": False, "has_switchboard": False, "has_2pass_feedback": False, "active_params": 0, "anatomy": {"anatomy_class": "oom"}, "diagram": "", "total_state_floats": 0}
                     save_atomic(Path(bad["path"]), _abort_row_v9(bad, g_meta, sha, torch.cuda.get_device_name(device), os.environ.get("CUDA_VISIBLE_DEVICES", "cuda"), 0, "cuda_oom"))
                     idx += 1
-        del batches_gpu, wids_gpu, lr_sched
+        del batches_gpu, wids_gpu, masks_gpu, lr_sched
         torch.cuda.empty_cache()
 
 

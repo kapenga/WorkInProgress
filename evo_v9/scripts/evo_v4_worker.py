@@ -78,6 +78,16 @@ def capture_graph_v4(net, tokens: torch.Tensor):
     return graph, loss, params, max_gerr, float(ref_loss.item())
 
 
+def _repeat_aux_state(st, rep: int):
+    if st is None:
+        return None
+    if isinstance(st, dict):
+        return {k: v.repeat_interleave(rep, dim=0) for k, v in st.items()}
+    if isinstance(st, (tuple, list)):
+        return type(st)(_repeat_aux_state(v, rep) for v in st)
+    return st.repeat_interleave(rep, dim=0)
+
+
 @torch.no_grad()
 def _eval_bool_fixed15(net, fixed15, device: torch.device, max_rows: int = 64) -> float:
     """Fixed-prefix k=15 independent-branch reconstruction accuracy (exact token alignment, zero skipped final obs)."""
@@ -94,7 +104,7 @@ def _eval_bool_fixed15(net, fixed15, device: torch.device, max_rows: int = 64) -
     psi_p, st_p = state
     n_q = fx_q.shape[1]  # 17 unseen queries
     psi_rep = psi_p.repeat_interleave(n_q, dim=0)
-    st_rep = st_p.repeat_interleave(n_q, dim=0) if st_p is not None else None
+    st_rep = _repeat_aux_state(st_p, n_q)
     # Feed each query input x_q independently starting from the exact frozen k=15 state!
     q_toks = torch.as_tensor(fx_q[:n].reshape(-1, 1), device=device, dtype=torch.long)
     q_logits = net.forward_logits(q_toks, init_state=(psi_rep, st_rep))[:, 0, BOOL_0 : BOOL_0 + 2]
@@ -114,7 +124,7 @@ def _eval_prog_branch(net, item: dict, device: torch.device, max_rows: int = 128
     _, (psi_p, st_p) = net.forward_logits(pref_t, return_final_state=True)
     # Branch 3 queries [QRY, E0], [QRY, E1], [QRY, E2] independently from the same pre-reveal state!
     psi_rep = psi_p.repeat_interleave(3, dim=0)
-    st_rep = st_p.repeat_interleave(3, dim=0) if st_p is not None else None
+    st_rep = _repeat_aux_state(st_p, 3)
     q_seq = torch.tensor([[QRY, ENT_BASE + 0], [QRY, ENT_BASE + 1], [QRY, ENT_BASE + 2]], device=device, dtype=torch.long).repeat(n, 1)
     q_logits = net.forward_logits(q_seq, init_state=(psi_rep, st_rep))[:, -1, 0:32]
     preds = q_logits.argmax(dim=-1).view(n, 3)

@@ -233,7 +233,10 @@ def _quarantine_row_v9(job: dict, reason: str) -> None:
         "wave_slots": 1,
         "allocated_gpu_seconds": 0.0,
         "tokens_per_second": 0.0,
+        "useful_tokens_per_second": 0.0,
         "batch1_ms_per_tok": 0.0,
+        "batch1_decode_ms_per_tok": 0.0,
+        "prefill_16tok_ms_per_tok": 0.0,
         "init_loss": 999.0,
         "loss_40": 999.0,
         "loss_90": 999.0,
@@ -241,7 +244,9 @@ def _quarantine_row_v9(job: dict, reason: str) -> None:
         "final_loss": 999.0,
         "slope": 0.0,
         "val_bpt": 99.0,
+        "know_probe_bpt": 99.0,
         "val_raw64_acc": 0.0,
+        "rung1_legacy_mean": 0.0,
         "rung1_mean": 0.0,
         "rung1_know_mean": 0.0,
         "quality_q": 0.0,
@@ -426,7 +431,12 @@ def aggregate_complete_r2_v9(rows: list[dict], req_seeds: list[int], require_fin
         rt_rows = [r.get("reg_telemetry") for r in stable_grp if isinstance(r.get("reg_telemetry"), dict) and r["reg_telemetry"]]
         rt_agg = {}
         if rt_rows:
-            for rk in ("physical_read_frac", "skipped_read_frac", "value_gated_frac", "bytes_read_per_tok", "scratch_writes", "sw_bypass_frac", "batch1_latency_ms"):
+            for rk in (
+                "physical_read_frac", "skipped_read_frac", "value_gated_frac",
+                "bytes_read_per_tok", "materialized_gather_bytes_per_tok",
+                "scratch_writes", "sw_bypass_frac",
+                "batch1_latency_ms", "batch1_decode_ms_per_tok", "prefill_16tok_ms_per_tok",
+            ):
                 rt_agg[rk] = float(statistics.mean(float(rt.get(rk, 0.0)) for rt in rt_rows))
 
         mp_rows = [r.get("memory_probe") for r in stable_grp if isinstance(r.get("memory_probe"), dict) and r["memory_probe"]]
@@ -466,7 +476,10 @@ def aggregate_complete_r2_v9(rows: list[dict], req_seeds: list[int], require_fin
             "raw_overall": _m("quality_q", 0.0),
             "val_bpt": _m("val_bpt", 99.0),
             "tokens_per_second": _m("tokens_per_second", 0.0),
-            "batch1_latency_ms": float(rt_agg.get("batch1_latency_ms", 0.0)),
+            "useful_tokens_per_second": _m("useful_tokens_per_second", _m("tokens_per_second", 0.0)),
+            "batch1_latency_ms": float(rt_agg.get("batch1_decode_ms_per_tok", rt_agg.get("batch1_latency_ms", 0.0))),
+            "batch1_decode_ms_per_tok": float(rt_agg.get("batch1_decode_ms_per_tok", rt_agg.get("batch1_latency_ms", 0.0))),
+            "prefill_16tok_ms_per_tok": float(rt_agg.get("prefill_16tok_ms_per_tok", 0.0)),
             "parameters": int(rep.get("parameters", 0)),
             "active_parameters": int(rep.get("active_parameters", rep.get("parameters", 0))),
             "total_state_floats": int(rep.get("total_state_floats", g.total_state_floats)),
@@ -580,6 +593,21 @@ def _make_job_v9(
     }
 
 
+def _r1_combined_score(r: dict) -> float:
+    """Single-mix R1 score matching quality `Q` weights (0.75 legacy + 0.25 knowledge) with ZERO double-mixing."""
+    if "rung1_legacy_mean" in r:
+        return 0.75 * float(r.get("rung1_legacy_mean", 0.0)) + 0.25 * float(r.get("rung1_know_mean", 0.0))
+    return float(r.get("rung1_mean", 0.0))
+
+
+def _is_read_capable(r: dict) -> bool:
+    """True strictly when the graph has at least one live `reg_read` (direct or switchboard branch) — excludes write-only graphs."""
+    an = r.get("anatomy") or {}
+    if "n_reg_reads" in an:
+        return int(an.get("n_reg_reads", 0)) > 0
+    return bool(r.get("uses_register", False))
+
+
 def _select_r0_to_r1_v9(
     r0_rows: list[dict],
     rng: random.Random,
@@ -588,12 +616,14 @@ def _select_r0_to_r1_v9(
     k_div: int,
     k_audit: int,
 ) -> list[tuple[dict, str]]:
-    """Promote from R0 -> R1 balancing BPT, learning slope, structural/register diversity, and random cutoff audit."""
+    """Promote from R0 -> R1 balancing BPT, learning slope, read-capable knowledge probe, structural diversity, and random cutoff audit."""
     usable = [r for r in r0_rows if r.get("stable") and r.get("kind") == "genesis_v9" and not r.get("audit_panel")]
     chosen: list[tuple[dict, str]] = []
     seen: set[str] = set()
 
     def _take(pool: list[dict], k: int, role: str):
+        if k <= 0:
+            return
         cnt = 0
         for r in pool:
             if r["id"] in seen:
@@ -610,10 +640,15 @@ def _select_r0_to_r1_v9(
     by_slope = sorted(usable, key=lambda r: (-float(r.get("slope", 0.0)), float(r.get("val_bpt", 99.0)), r["id"]))
     _take(by_slope, k_slope, "r0_slope")
 
-    # Diversity slots: explicitly guarantee best zero-register, best register, best switchboard, best 2-pass, and rare anatomy!
+    # Diversity slots: protect read-capable knowledge probe (lowest know_probe_bpt, excluding write-only!),
+    # zero-register, switchboard, 2-pass feedback, strict 1-vector, and multi-node loops!
+    by_know_probe = sorted(
+        [r for r in usable if _is_read_capable(r)],
+        key=lambda r: (float(r.get("know_probe_bpt", r.get("val_bpt", 99.0))), float(r.get("val_bpt", 99.0)), r["id"]),
+    )
     div_buckets = [
+        ("r0_reader_know", by_know_probe),
         ("r0_noreg", [r for r in by_bpt if not r.get("uses_register")]),
-        ("r0_reg", [r for r in by_bpt if r.get("uses_register")]),
         ("r0_switch", [r for r in by_bpt if r.get("has_switchboard")]),
         ("r0_2pass", [r for r in by_bpt if r.get("has_2pass_feedback")]),
         ("r0_strict1v", [r for r in by_bpt if r.get("anatomy", {}).get("is_strict_single_vector")]),
@@ -647,7 +682,7 @@ def select_r2_promotions_v9(
     k_total: int = 8,
     max_per_root: int = 2,
 ) -> list[tuple[dict, str]]:
-    """Deficit-fair R1 -> R2 merit promotion protecting raw R1 quality, knowledge, zero-register, switchboard, 2-pass, and anatomy classes."""
+    """Deficit-fair R1 -> R2 merit promotion using single-mix R1 score (`0.75 legacy + 0.25 know`) and protecting read-capable, zero-register, switchboard, 2-pass, and anatomy classes."""
     pool = [r for r in r1_rows if r.get("stable") and r.get("kind") == "genesis_v9" and not r.get("audit_panel") and r["id"] not in already_r2]
     if not pool:
         return []
@@ -667,20 +702,21 @@ def select_r2_promotions_v9(
             root_uses[rf] += 1
         out.append((r, role))
 
-    # 1) Top R1 combined score (`0.65 * rung1_mean + 0.35 * rung1_know_mean`)
-    by_comb = sorted(pool, key=lambda r: (-(0.65 * float(r.get("rung1_mean", 0.0)) + 0.35 * float(r.get("rung1_know_mean", 0.0))), r["id"]))
+    # 1) Top single-mix R1 score (`0.75 * legacy + 0.25 * know`)
+    by_comb = sorted(pool, key=lambda r: (-_r1_combined_score(r), r["id"]))
     for r in by_comb:
         if len(out) >= max(1, k_total // 2):
             break
         if _can(r):
             _pick(r, "r2_top_r1")
 
-    # 2) Guaranteed slots: best Knowledge R1, best Zero-Register R1, best Switchboard R1, best 2-Pass R1
+    # 2) Guaranteed slots: best Read-Capable Knowledge R1, best Overall Knowledge R1, best Zero-Register R1, best Switchboard R1, best 2-Pass R1
     specials = [
-        ("r2_top_know", sorted(pool, key=lambda r: (-float(r.get("rung1_know_mean", 0.0)), -float(r.get("rung1_mean", 0.0)), r["id"]))),
-        ("r2_top_noreg", sorted([r for r in pool if not r.get("uses_register")], key=lambda r: (-float(r.get("rung1_mean", 0.0)), r["id"]))),
-        ("r2_top_switch", sorted([r for r in pool if r.get("has_switchboard")], key=lambda r: (-(0.65 * float(r.get("rung1_mean", 0.0)) + 0.35 * float(r.get("rung1_know_mean", 0.0))), r["id"]))),
-        ("r2_top_2pass", sorted([r for r in pool if r.get("has_2pass_feedback")], key=lambda r: (-(0.65 * float(r.get("rung1_mean", 0.0)) + 0.35 * float(r.get("rung1_know_mean", 0.0))), r["id"]))),
+        ("r2_top_reader", sorted([r for r in pool if _is_read_capable(r)], key=lambda r: (-float(r.get("rung1_know_mean", 0.0)), -_r1_combined_score(r), r["id"]))),
+        ("r2_top_know", sorted(pool, key=lambda r: (-float(r.get("rung1_know_mean", 0.0)), -_r1_combined_score(r), r["id"]))),
+        ("r2_top_noreg", sorted([r for r in pool if not r.get("uses_register")], key=lambda r: (-_r1_combined_score(r), r["id"]))),
+        ("r2_top_switch", sorted([r for r in pool if r.get("has_switchboard")], key=lambda r: (-_r1_combined_score(r), r["id"]))),
+        ("r2_top_2pass", sorted([r for r in pool if r.get("has_2pass_feedback")], key=lambda r: (-_r1_combined_score(r), r["id"]))),
     ]
     for role, sp in specials:
         if len(out) >= k_total:
@@ -789,10 +825,10 @@ def select_species_parents_v9(
     r1_selected: list[dict] = []
     seen_r1: set[str] = set(seen_r2)
     r1_usable = [r for r in r1_rows if r.get("stable") and r.get("kind") == "genesis_v9"]
-    r1_by_comb = sorted(r1_usable, key=lambda r: (-(0.65 * float(r.get("rung1_mean", 0.0)) + 0.35 * float(r.get("rung1_know_mean", 0.0))), r["id"]))
+    r1_by_comb = sorted(r1_usable, key=lambda r: (-_r1_combined_score(r), r["id"]))
     r1_niches = [
         ("r1_top", r1_by_comb, 4),
-        ("r1_know", sorted(r1_usable, key=lambda r: (-float(r.get("rung1_know_mean", 0.0)), r["id"])), 2),
+        ("r1_reader_know", sorted([r for r in r1_usable if _is_read_capable(r)], key=lambda r: (-float(r.get("rung1_know_mean", 0.0)), -_r1_combined_score(r), r["id"])), 2),
         ("r1_noreg", [r for r in r1_by_comb if not r.get("uses_register")], 2),
         ("r1_switch", [r for r in r1_by_comb if r.get("has_switchboard")], 2),
         ("r1_2pass", [r for r in r1_by_comb if r.get("has_2pass_feedback")], 2),
@@ -1096,6 +1132,11 @@ def build_finalist_manifest_v9(
         seen.add(r["id"])
         for rf in set(r.get("root_founders") or [r["id"]]):
             root_uses[rf] += 1
+        ws = r.get("world_swap_probe") or {}
+        demo_swap = bool(
+            _is_read_capable(r)
+            and float(ws.get("both_correct_frac", 0.0)) > float(ws.get("disabled_reads_acc", 0.0)) + 0.05
+        )
         selected.append({
             "id": r["id"],
             "kind": "genesis_v9",
@@ -1105,6 +1146,8 @@ def build_finalist_manifest_v9(
             "dev_evo8_legacy": round(float(r["evo8_legacy_overall"]), 5),
             "dev_tps": round(float(r["tokens_per_second"]), 1),
             "uses_register": bool(r["uses_register"]),
+            "n_reg_reads": int(r.get("anatomy", {}).get("n_reg_reads", 0)),
+            "demonstrated_swap_reader": demo_swap,
             "has_switchboard": bool(r["has_switchboard"]),
             "has_2pass_feedback": bool(r["has_2pass_feedback"]),
             "anatomy_class": r["anatomy_class"],
@@ -1116,12 +1159,19 @@ def build_finalist_manifest_v9(
             "genome": r["genome"],
         })
 
+    def _reader_rank_key(r: dict):
+        ws = r.get("world_swap_probe") or {}
+        both = float(ws.get("both_correct_frac", 0.0))
+        dis = float(ws.get("disabled_reads_acc", 0.0))
+        demo = 1 if (both > dis + 0.05) else 0
+        return (-demo, -(both - dis), -both, -r["quality_q"], r["id"])
+
     # 1) Guaranteed diversity finalists (always represented if present in confirmed R2!)
     guaranteed = [
         ("best_quality_q", sorted(confirmed_r2, key=lambda r: (-r["quality_q"], r["id"]))),
         ("fast_fitness", sorted(confirmed_r2, key=lambda r: (-r["fitness"], -r["tokens_per_second"], r["id"]))),
         ("zero_register", sorted([r for r in confirmed_r2 if not r["uses_register"]], key=lambda r: (-r["quality_q"], r["id"]))),
-        ("register_using", sorted([r for r in confirmed_r2 if r["uses_register"]], key=lambda r: (-r["quality_q"], r["id"]))),
+        ("register_using", sorted([r for r in confirmed_r2 if _is_read_capable(r)], key=_reader_rank_key)),
         ("switchboard_routed", sorted([r for r in confirmed_r2 if r["has_switchboard"]], key=lambda r: (-r["quality_q"], r["id"]))),
         ("two_pass_feedback", sorted([r for r in confirmed_r2 if r["has_2pass_feedback"]], key=lambda r: (-r["quality_q"], r["id"]))),
     ]
@@ -1172,8 +1222,8 @@ def main() -> None:
     ap.add_argument("--r0-seed", type=int, default=3101)
     ap.add_argument("--r1-seed", type=int, default=3101)
     ap.add_argument("--r2-seeds", type=int, nargs="+", default=[3201, 3202])
-    ap.add_argument("--confirm-seeds", type=int, nargs="+", default=[3501, 3502])
-    ap.add_argument("--test-seed-offset", type=int, default=90000)
+    ap.add_argument("--confirm-seeds", type=int, nargs="+", default=[3601, 3602])
+    ap.add_argument("--test-seed-offset", type=int, default=120000)
     ap.add_argument("--max-state", type=int, default=2048)
     ap.add_argument("--primitive-lib", type=str, default="evo9", choices=("evo9", "extended", "core"))
     ap.add_argument("--arena-mix", type=str, default="v5_reasoning")
@@ -1233,6 +1283,7 @@ def main() -> None:
         "audit_per_arm": int(args.audit_per_arm),
         "max_per_root": int(args.max_per_root),
         "final_top_k": int(args.final_top_k),
+        "eval_n": args.eval_n,
         "smoke_split": bool(args.smoke_split),
         "allow_register": not bool(args.no_register),
         "allow_feedback": not bool(args.no_feedback),
@@ -1240,9 +1291,13 @@ def main() -> None:
         "seed": int(args.seed),
     }
     strict_keys = (
-        "arena_version", "arena_mix", "primitive_lib", "max_state", "wave_size",
+        "arena_version", "arena_mix", "primitive_lib", "max_state",
+        "soup_waves", "mixed_gens", "wave_size",
         "r0_steps", "r1_steps", "r2_steps", "batch_size", "r0_seed", "r1_seed",
-        "r2_seeds", "confirm_seeds", "test_seed_offset", "smoke_split",
+        "r2_seeds", "confirm_seeds", "test_seed_offset",
+        "markov_refit_every", "r2_promo_every", "r2_promo_k",
+        "audit_every", "audit_per_arm", "max_per_root", "final_top_k",
+        "eval_n", "smoke_split",
         "allow_register", "allow_feedback", "allow_switchboard", "seed",
     )
     if cfg_path.exists():
@@ -1349,7 +1404,7 @@ def main() -> None:
                 wm = read_json(wm_path)
             else:
                 if total_elapsed_hours() >= soup_budget_h and w >= 1:
-                    checkpoint_state(soup_done=True)
+                    checkpoint_state(soup_done=True, post_soup_rng=_save_rng(rng))
                     break
                 r0_jobs = []
                 local_seen: set[str] = set()
@@ -1445,10 +1500,12 @@ def main() -> None:
 
             wm["done"] = True
             write_json(wm_path, wm)
-            checkpoint_state()
+            checkpoint_state(post_soup_rng=_save_rng(rng))
 
         if not run_state.get("soup_done"):
-            checkpoint_state(soup_done=True)
+            checkpoint_state(soup_done=True, post_soup_rng=_save_rng(rng))
+        if run_state.get("post_soup_rng") is not None:
+            rng = _load_rng(run_state["post_soup_rng"])
 
         # ------------------------------------------------------------------
         # Stage 2: Continuous Mixed-Source Evolution (6 Sources + 3-Tier Markov + 3-Arm Audit!)
@@ -1679,6 +1736,11 @@ def main() -> None:
         # ------------------------------------------------------------------
         # Stage 3: Frozen Finalist Manifest + Fresh Untouched `final=True` TEST
         # ------------------------------------------------------------------
+        if not args.smoke_split:
+            if int(args.test_seed_offset) < 10000:
+                raise RuntimeError(f"Production final TEST requires disjoint --test-seed-offset >= 10000 (got {args.test_seed_offset})")
+            if not set(int(s) for s in args.confirm_seeds).isdisjoint(set(int(s) for s in args.r2_seeds)):
+                raise RuntimeError(f"Production --confirm-seeds {args.confirm_seeds} must be disjoint from --r2-seeds {args.r2_seeds}")
         fm_path = root / "final_manifest.json"
         if fm_path.exists():
             final_manifest = read_json(fm_path)

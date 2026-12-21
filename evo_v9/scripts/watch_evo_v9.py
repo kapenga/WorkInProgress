@@ -23,7 +23,7 @@ import statistics
 import time
 
 from evo_v9_genesis import ANATOMY_CLASSES_V9, GenesisGraphV9, analyze_anatomy_v9
-from run_evo9_nmlabs import aggregate_complete_r2_v9, compute_founder_diversity_metrics
+from run_evo9_nmlabs import _r1_combined_score, aggregate_complete_r2_v9, compute_founder_diversity_metrics
 
 
 def _rjson(p: Path):
@@ -195,7 +195,11 @@ def _agg_any_complete(rows: list[dict], req_seeds: list[int], allowed_ids: set[s
         rt_rows = [r.get("reg_telemetry") for r in stable_grp if isinstance(r.get("reg_telemetry"), dict) and r["reg_telemetry"]]
         rt = {
             k: (float(statistics.mean(float(w.get(k, 0.0)) for w in rt_rows)) if rt_rows else 0.0)
-            for k in ("physical_read_frac", "skipped_read_frac", "value_gated_frac", "bytes_read_per_tok", "sw_bypass_frac", "batch1_latency_ms")
+            for k in (
+                "physical_read_frac", "skipped_read_frac", "value_gated_frac",
+                "bytes_read_per_tok", "materialized_gather_bytes_per_tok",
+                "sw_bypass_frac", "batch1_latency_ms", "batch1_decode_ms_per_tok", "prefill_16tok_ms_per_tok",
+            )
         }
         mp_rows = [r.get("memory_probe") for r in stable_grp if isinstance(r.get("memory_probe"), dict) and r["memory_probe"]]
         mp = {
@@ -220,7 +224,9 @@ def _agg_any_complete(rows: list[dict], req_seeds: list[int], allowed_ids: set[s
             "knowledge_mean": axes.get("knowledge_mean", 0.0),
             "val_bpt": _m("val_bpt", 99.0),
             "tokens_per_second": _m("tokens_per_second"),
-            "batch1_ms_per_tok": float(rt.get("batch1_latency_ms", 0.0)),
+            "useful_tokens_per_second": _m("useful_tokens_per_second", _m("tokens_per_second")),
+            "batch1_ms_per_tok": float(rt.get("batch1_decode_ms_per_tok", rt.get("batch1_latency_ms", 0.0))),
+            "prefill_16tok_ms_per_tok": float(rt.get("prefill_16tok_ms_per_tok", 0.0)),
             "parameters": int(rep.get("parameters", 0)),
             "active_parameters": int(rep.get("active_parameters", rep.get("parameters", 0))),
             "total_state_floats": int(rep.get("total_state_floats", 0)),
@@ -276,20 +282,22 @@ def render_report_v9(run_dir: Path) -> str:
     lines.append("")
 
     # 1) Read-Only Reference Yardsticks
-    lines.append("## Read-Only Reference Yardsticks (Zero-Register, Never Bred or Markov-Fit)")
-    lines.append("| Reference | Reg | Status | Q | Fitness | Evo8 Leg | Know | R / M / A | P / S / tok/s | b1 ms |")
-    lines.append("|---|---|---|---:|---:|---:|---:|---|---|---:|")
+    lines.append("## Read-Only Reference Yardsticks (Zero-Register, Never Bred or Markov-Fit; Evo8 refs run on shared Evo9 token bus)")
+    lines.append("| Reference | Kind | Reg | Status | Q | Fitness | Evo8 Leg | Know | R / M / A | P / S / tok/s (useful) | b1 dec / pref ms |")
+    lines.append("|---|---|---|---|---:|---:|---:|---:|---|---|---|")
     for r in (conf_ys + prov_ys):
         st_s = f"OK ({r['n_stable']}/{r['n_req']})" if r["n_failed"] == 0 and r["n_stable"] >= r["n_req"] else f"PART ({r['n_stable']}/{r['n_req']},{r['n_failed']}f)"
         ax = r["axes"]
+        kind_lbl = "Evo9-bus" if r["kind"] == "yardstick_evo8" else "v6-ref"
         lines.append(
-            f"| `{r['id']}` | No | {st_s} | **{100.0*r['quality_q']:.2f}%** | {100.0*r['fitness']:.2f}% | "
+            f"| `{r['id']}` | `{kind_lbl}` | No | {st_s} | **{100.0*r['quality_q']:.2f}%** | {100.0*r['fitness']:.2f}% | "
             f"{100.0*r['evo8_legacy_overall']:.2f}% | {100.0*r['knowledge_mean']:.1f}% | "
             f"{100.0*ax.get('reasoning',0):.1f} / {100.0*ax.get('memory',0):.1f} / {100.0*ax.get('adaptability',0):.1f} | "
-            f"{r['parameters']/1e6:.2f}M / {r['total_state_floats']} / {r['tokens_per_second']/1e3:.0f}k | {r['batch1_ms_per_tok']:.2f} |"
+            f"{r['parameters']/1e6:.2f}M / {r['total_state_floats']} / {r['tokens_per_second']/1e3:.0f}k ({r['useful_tokens_per_second']/1e3:.0f}k) | "
+            f"{r['batch1_ms_per_tok']:.2f} / {r['prefill_16tok_ms_per_tok']:.2f} |"
         )
     if not (conf_ys or prov_ys):
-        lines.append("| *(pending)* | — | — | — | — | — | — | — | — | — |")
+        lines.append("| *(pending)* | — | — | — | — | — | — | — | — | — | — |")
     lines.append("")
 
     # 2) Continuous 6-Source Proposal Productivity & Founder Diversity
@@ -308,7 +316,7 @@ def render_report_v9(run_dir: Path) -> str:
         s0_ok = [r for r in s0 if r.get("stable")]
         s1 = [r for r in r1_rows if r.get("proposal_source") == src and r.get("stable")]
         s2 = [r for r in conf_r2 if r.get("proposal_source") == src]
-        b1 = f"{100.0*max((0.65*r.get('rung1_mean',0)+0.35*r.get('rung1_know_mean',0)) for r in s1):.2f}%" if s1 else "N/A"
+        b1 = f"{100.0*max(_r1_combined_score(r) for r in s1):.2f}%" if s1 else "N/A"
         b2q = f"**{100.0*max(r['quality_q'] for r in s2):.2f}%**" if s2 else "N/A"
         b2f = f"{100.0*max(r['fitness'] for r in s2):.2f}%" if s2 else "N/A"
         cred = f"{100.0*len(s0_ok)/max(1,len(s0)):.0f}%" if s0 else "N/A"
@@ -329,7 +337,7 @@ def render_report_v9(run_dir: Path) -> str:
                 a0 = [r for r in r0_rows if r.get("audit_panel") and int(r.get("audit_round", 0)) == ard and r.get("audit_arm") == arm]
                 a0_ok = [r for r in a0 if r.get("stable")]
                 a1 = [r for r in r1_rows if r.get("audit_panel") and int(r.get("audit_round", 0)) == ard and r.get("audit_arm") == arm and r.get("stable")]
-                a1_vals = [0.65 * float(r.get("rung1_mean", 0.0)) + 0.35 * float(r.get("rung1_know_mean", 0.0)) for r in a1]
+                a1_vals = [_r1_combined_score(r) for r in a1]
                 planned_ids = [r["id"] for r in a0]
                 ok_qs = []
                 n_fail = 0
@@ -368,8 +376,8 @@ def render_report_v9(run_dir: Path) -> str:
             reg_p = sk.get("uses_register", {}).get("1", 0.0)
             fb_p = sk.get("has_2pass_feedback", {}).get("1", 0.0)
             sw_p = sk.get("has_switchboard", {}).get("1", 0.0)
-            top_t = td.get("top_learned_transitions", [])[:3]
-            tt_s = "; ".join(f"`{x['context']}->{x['op']}` (lift={x['log_lift']:+.2f}, r={x['roots']})" for x in top_t) or "none yet"
+            top_t = td.get("top_discoveries", {}).get("pairs", [])[:3]
+            tt_s = "; ".join(f"`{x['ctx']}->{x['val']}` (lift={x['lift']:.2f}x, r={x['roots']})" for x in top_t) or "none yet"
             lines.append(f"- **`{tname}`**: P(reg)={100*reg_p:.0f}%, P(2pass)={100*fb_p:.0f}%, P(switch)={100*sw_p:.0f}% | Top: {tt_s}")
         lines.append("")
 
@@ -401,17 +409,21 @@ def render_report_v9(run_dir: Path) -> str:
 
     # 5) Confirmed Rung-2 Leaderboard (Side-by-Side Q, Fitness, Evo8 Legacy, World-Swap & Register Telemetry!)
     lines.append("## Top 15 Confirmed Rung-2 Architectures (Complete Seed Sets — Ranked by Quality `Q`)")
-    lines.append("| # | ID | Src | Flags | Q | Fit | Evo8 Leg | Know | Swap Both/Unch | Reg Rd/Skip/B | Mem d9-32 | P(Act/Tot) / S / tok/s |")
-    lines.append("|---:|---|---|---|---:|---:|---:|---:|---|---|---|---:|")
+    lines.append("| # | ID | Src | Flags | Q | Fit | Evo8 Leg | Know | Swap Both/Unch/Dis | Reg Rd/Skip/LogB(MatB) | Mem d9-32 | P(Act/Tot) / S / tok/s (useful) |")
+    lines.append("|---:|---|---|---|---:|---:|---:|---:|---|---|---|---|")
     for idx, r in enumerate(conf_r2[:15], 1):
         fl = ("R" if r["uses_register"] else "-") + ("S" if r["has_switchboard"] else "-") + ("F" if r["has_2pass_feedback"] else "-")
         ws = r.get("world_swap_probe", {})
-        sw_s = f"{100*ws.get('both_correct_frac',0):.0f}%/{100*ws.get('unchanged_stability',0):.0f}%" if ws else "—"
+        sw_s = f"{100*ws.get('both_correct_frac',0):.0f}%/{100*ws.get('unchanged_stability',0):.0f}%/{100*ws.get('disabled_reads_acc',0):.0f}%" if ws else "—"
         rt = r.get("reg_telemetry", {})
-        rt_s = f"{100*rt.get('physical_read_frac',0):.0f}%/{100*rt.get('skipped_read_frac',0):.0f}%/{rt.get('bytes_read_per_tok',0):.0f}B" if r["uses_register"] else "no-reg"
+        rt_s = (
+            f"{100*rt.get('physical_read_frac',0):.0f}%/{100*rt.get('skipped_read_frac',0):.0f}%/"
+            f"{rt.get('bytes_read_per_tok',0):.0f}({rt.get('materialized_gather_bytes_per_tok',0):.0f})B"
+        ) if r["uses_register"] else "no-reg"
         mp = r.get("memory_probe", {})
         mp_s = f"{100*mp.get('persist_d9_32_swap_drop',0):+.1f}" if mp else "—"
-        p_str = f"{r['active_parameters']/1e6:.2f}/{r['parameters']/1e6:.2f}M / {r['total_state_floats']} / {r['tokens_per_second']/1e3:.0f}k"
+        u_tps = r.get("useful_tokens_per_second", r["tokens_per_second"])
+        p_str = f"{r['active_parameters']/1e6:.2f}/{r['parameters']/1e6:.2f}M / {r['total_state_floats']} / {r['tokens_per_second']/1e3:.0f}k ({u_tps/1e3:.0f}k)"
         lines.append(
             f"| {idx} | `{r['id']}` | `{r['proposal_source'][:10]}` | `{fl}` | **{100.0*r['quality_q']:.2f}%** | "
             f"{100.0*r['fitness']:.2f}% | {100.0*r['evo8_legacy_overall']:.2f}% | {100.0*r['knowledge_mean']:.1f}% | "
@@ -441,18 +453,18 @@ def render_report_v9(run_dir: Path) -> str:
                 slots_map[x["id"]] = "reference"
         conf_t, prov_t = _agg_any_complete(test_rows, confirm_seeds, allowed_ids=allowed, require_final=True)
         lines.append(f"## Fresh Untouched Final Confirmation TEST (`final=True`, `split={'smoke' if cfg.get('smoke_split') else 'test'}`, seeds={confirm_seeds})")
-        lines.append("| ID | Slot | Flags | Status | TEST Q | TEST Fit | Evo8 Leg | Know | Swap Both/Unch/Dis | P(Act/Tot) / S / tok/s | b1 ms |")
-        lines.append("|---|---|---|---|---:|---:|---:|---:|---|---|---:|")
+        lines.append("| ID | Slot | Flags | Status | TEST Q | TEST Fit | Evo8 Leg | Know | Swap Both/Unch/Dis | P(Act/Tot) / S / tok/s (useful) | b1 dec / pref ms |")
+        lines.append("|---|---|---|---|---:|---:|---:|---:|---|---|---|")
         for r in (conf_t + prov_t):
             st_s = f"OK ({r['n_stable']}/{r['n_req']})" if r["n_failed"] == 0 and r["n_stable"] >= r["n_req"] else f"PROV ({r['n_stable']}/{r['n_req']},{r['n_failed']}f)"
             fl = ("R" if r["uses_register"] else "-") + ("S" if r["has_switchboard"] else "-") + ("F" if r["has_2pass_feedback"] else "-")
             ws = r.get("world_swap_probe", {})
             sw_s = f"{100*ws.get('both_correct_frac',0):.0f}%/{100*ws.get('unchanged_stability',0):.0f}%/{100*ws.get('disabled_reads_acc',0):.0f}%" if ws else "—"
-            p_str = f"{r['active_parameters']/1e6:.2f}/{r['parameters']/1e6:.2f}M / {r['total_state_floats']} / {r['tokens_per_second']/1e3:.0f}k"
+            p_str = f"{r['active_parameters']/1e6:.2f}/{r['parameters']/1e6:.2f}M / {r['total_state_floats']} / {r['tokens_per_second']/1e3:.0f}k ({r['useful_tokens_per_second']/1e3:.0f}k)"
             lines.append(
                 f"| `{r['id']}` | `{slots_map.get(r['id'], r['promo_role'])}` | `{fl}` | {st_s} | **{100.0*r['quality_q']:.2f}%** | "
                 f"{100.0*r['fitness']:.2f}% | {100.0*r['evo8_legacy_overall']:.2f}% | {100.0*r['knowledge_mean']:.1f}% | "
-                f"{sw_s} | {p_str} | {r['batch1_ms_per_tok']:.2f} |"
+                f"{sw_s} | {p_str} | {r['batch1_ms_per_tok']:.2f} / {r['prefill_16tok_ms_per_tok']:.2f} |"
             )
         lines.append("")
 

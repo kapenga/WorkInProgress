@@ -77,6 +77,11 @@ from evo_v9_worlds import (
 
 REGISTER_OPS_V9: tuple[str, ...] = ("reg_read", "reg_write")
 ANATOMY_CLASSES_V9: tuple[str, ...] = ANATOMY_CLASSES_V8
+
+
+def _is_cuda_capturing(device: torch.device) -> bool:
+    """Device-guarded CUDA Graph capture predicate (100% CPU-portable even when CUDA is hidden!)."""
+    return (device.type == "cuda") and torch.cuda.is_current_stream_capturing()
 ALL_OPS_V9: tuple[str, ...] = ALL_OPS_V8 + REGISTER_OPS_V9
 ORDERED_PORT_OPS_V9: tuple[str, ...] = ORDERED_PORT_OPS_V8 + ("reg_write",)
 BRANCH_OPS_V9: tuple[str, ...] = ("identity", "linear", "silu", "tanh", "cos", "relu", "reg_read")
@@ -263,7 +268,9 @@ class GenesisGraphV9:
 
         active_edges = _enforce_arity_and_canonicalize_v9(clean_nodes, raw_edges)
 
-        # Prune dead nodes not on any directed path INPUT -> OUTPUT
+        # Prune dead nodes not on any directed path INPUT -> OUTPUT.
+        # Represent causal write->future-read scratch dependencies so live `reg_write` nodes feeding
+        # live `reg_read` nodes (or switchboards containing `reg_read`) are NEVER pruned away!
         fwd_adj: dict[int, list[int]] = defaultdict(list)
         rev_adj: dict[int, list[int]] = defaultdict(list)
         for e in active_edges:
@@ -271,6 +278,16 @@ class GenesisGraphV9:
             rev_adj[e.dst].append(e.src)
 
         reach_fwd = _bfs({0}, fwd_adj)
+        sb_reg_nodes = {sb.node_idx for sb in self.switchboards if "reg_read" in sb.branch_ops and 0 < sb.node_idx < N - 1}
+        write_nodes = [i for i in range(1, N - 1) if clean_nodes[i].op == "reg_write" and i in reach_fwd]
+        read_nodes = [i for i in range(1, N - 1) if (clean_nodes[i].op == "reg_read" or i in sb_reg_nodes) and i in reach_fwd]
+        # Only backward reachability traverses causal write->read scratch dependencies:
+        # every surviving node MUST still have real incoming edges from INPUT!
+        for wn in write_nodes:
+            for rn in read_nodes:
+                if wn != rn:
+                    rev_adj[rn].append(wn)
+
         reach_bwd = _bfs({N - 1}, rev_adj)
         live = (reach_fwd & reach_bwd) | {0, N - 1}
         live_sorted = sorted(live)
@@ -649,9 +666,10 @@ class SparseRegisterReadV9(nn.Module):
         self.register_buffer("pub_val_basis", torch.tensor(PUBLIC_VAL_BASIS, dtype=torch.float32), persistent=False)
         self.out_proj = nn.Linear(REG_VAL_DIM + 64 + 2, out_dim, bias=True)
         self.norm = nn.RMSNorm(out_dim) if bound == "rmsnorm" else None
-        # Soft initial temperatures so leaf gradients flow smoothly at step 0, sharpening as addressing locks on!
-        self.log_t0 = nn.Parameter(torch.tensor(math.log(2.5)))
-        self.log_t1 = nn.Parameter(torch.tensor(math.log(2.5)))
+        # Upper BSP routing uses fixed deterministic hypercube temperatures (no zero-gradient dead params!);
+        # Leaf softmax sharpness `log_tl` is learned directly via end-to-end CE gradients!
+        self.t0_const = 4.0
+        self.t1_const = 4.0
         self.log_tl = nn.Parameter(torch.tensor(math.log(2.0)))
 
     def forward_read(
@@ -665,12 +683,12 @@ class SparseRegisterReadV9(nn.Module):
         disable_reads: bool = False,
         stats_acc: dict | None = None,
     ) -> torch.Tensor:
-        """`x` has shape `[B, T, D]` or `[B, D]` (or `[N_sel, D]` inside a sparse switchboard!)."""
+        """True O(1) sparse 3-level lookup: compacts ONLY active non-skipped positions BEFORE gathering,
+        NEVER materializes/casts whole 4 MiB worlds, and returns exact 0.0 on legacy/skipped rows!"""
         orig_ndim = x.ndim
         dt = x.dtype
         device = x.device
-        # Run tiny 16-D sparse register routing & bus projections in FP32 so small initial address-alignment
-        # gradients are NEVER lost to bf16 mantissa quantization!
+        capturing = _is_cuda_capturing(device)
         with torch.amp.autocast("cuda", enabled=False):
             x_f = x.float()
             if orig_ndim == 2:
@@ -678,136 +696,155 @@ class SparseRegisterReadV9(nn.Module):
             else:
                 x3 = x_f               # [B, T, D]
             B, T, _ = x3.shape
-            n_toks = B * T
+            M = B * T
 
             # Causal read-skip decision & value gate
             r_prob = torch.sigmoid(self.skip_head(x3)).squeeze(-1)  # [B, T]
             v_gate = torch.sigmoid(self.val_gate(x3))               # [B, T, out_dim]
 
             if disable_reads or (world_store is None and scratch_k is None):
-                if stats_acc is not None:
-                    stats_acc["skipped_reads"] = stats_acc.get("skipped_reads", 0) + n_toks
-                    stats_acc["total_read_sites"] = stats_acc.get("total_read_sites", 0) + n_toks
+                if stats_acc is not None and not capturing:
+                    stats_acc["skipped_reads"] = stats_acc.get("skipped_reads", 0) + M
+                    stats_acc["total_read_sites"] = stats_acc.get("total_read_sites", 0) + M
                 z = torch.zeros((B, T, self.out_dim), device=device, dtype=dt)
                 return z.squeeze(1) if orig_ndim == 2 else z
 
             q_key = F.normalize(self.q_proj(x3), dim=-1, eps=1e-6)  # [B, T, 16]
 
-            # Determine which (b, t) positions actually perform a physical ROM read:
             # Legacy episodes (`world_id < 0`) NEVER touch external ROM!
             if world_ids is not None and world_store is not None:
                 has_world = (world_ids >= 0).unsqueeze(1).expand(B, T)
-                safe_wid = world_ids.clamp(0, world_store.keys.shape[0] - 1)
             else:
                 has_world = torch.zeros((B, T), device=device, dtype=torch.bool)
-                safe_wid = None
 
-            # Physical skip threshold: during training keep smooth differentiable gate on all world tokens so
-            # noisy early reads NEVER permanently kill q_proj gradient; during eval physically skip r_prob < 0.25!
+            # During training keep smooth differentiable gate on all world tokens so noisy early reads
+            # never kill q_proj; during eval physically skip `r_prob < 0.25` (0 bytes gathered!).
             if self.training:
                 phys_mask = has_world
             else:
                 phys_mask = has_world & (r_prob >= 0.25)
-            # Avoid GPU->CPU `.item()` host sync inside recurrent loops unless telemetry is explicitly requested!
-            want_stats = (stats_acc is not None) and (not torch.cuda.is_current_stream_capturing())
-            if want_stats or (not self.training and device.type == "cpu"):
-                n_phys = int(phys_mask.sum().item())
-            else:
-                n_phys = n_toks if (world_store is not None and safe_wid is not None) else 0
 
             rom_val = torch.zeros((B, T, REG_VAL_DIM), device=device, dtype=torch.float32)
             rom_conf = torch.zeros((B, T, 1), device=device, dtype=torch.float32)
             bytes_per_lookup = 0
+            n_phys = 0
+            mat_gather_bytes = 0
 
-            if world_store is not None and safe_wid is not None and n_phys > 0:
-                n_l0, n_l1, n_leaf = world_store.n_l0, world_store.n_l1, world_store.n_leaf
-                # Strict O(1) sparse BSP probe: on full 4 MiB store (64x32x32) touches <= 4 leaf pages (0.195% of 4 MiB)!
-                # On compact 512-slot active worlds (4x4x32), explores up to 16 pages in training, 4 pages in eval!
-                is_large_store = (n_l0 * n_l1) > 32
-                k0_sel = min(4, n_l0)
-                k1_sel = min(4 if (is_large_store or not self.training) else (k0_sel * n_l1), k0_sel * n_l1)
-                bytes_per_lookup = (n_l0 + k0_sel * n_l1) * REG_KEY_DIM * 2 + (k1_sel * n_leaf) * REG_SLOT_BYTES
+            if world_store is not None and world_ids is not None:
+                # Compact ONLY active eligible positions BEFORE indexing the external store!
+                # Zero intermediate tensors ever scale as `B * 65,536`!
+                phys_flat = phys_mask.reshape(M)
+                active_idx = torch.nonzero(phys_flat, as_tuple=False).squeeze(-1)
+                n_phys = int(active_idx.numel())
 
-                t0 = self.log_t0.clamp(-0.5, 3.2).exp()
-                t1 = self.log_t1.clamp(-0.5, 3.2).exp()
-                tl = self.log_tl.clamp(-0.5, 3.8).exp()
+                if n_phys > 0:
+                    n_l0, n_l1, n_leaf = world_store.n_l0, world_store.n_l1, world_store.n_leaf
+                    W_store = int(world_store.keys.shape[0])
+                    is_large_store = (n_l0 * n_l1) > 128
+                    if self.training and not is_large_store:
+                        # Smooth full-table training over the compact 512-slot store so q_proj always gets
+                        # a clean gradient from the true slot at random init; eval() ALWAYS runs strict top-4/top-4!
+                        k0_sel = n_l0
+                        k1_sel = n_l0 * n_l1
+                    else:
+                        k0_sel = min(4, n_l0)
+                        k1_sel = min(4, k0_sel * n_l1)
+                    bytes_per_lookup = (n_l0 + k0_sel * n_l1) * REG_KEY_DIM * 2 + (k1_sel * n_leaf) * REG_SLOT_BYTES
 
-                # Level 0: occupancy-masked BSP routing over `n_l0` super-pages (NEVER scans 65k slots!)
-                l0_k = world_store.l0_keys.index_select(0, safe_wid).float()  # [B, n_l0, 16]
-                occ0 = (l0_k.abs().sum(dim=-1) > 1e-3).unsqueeze(1)           # [B, 1, n_l0]
-                s0 = (torch.einsum("btd,bgd->btg", q_key, l0_k) * t0).masked_fill(~occ0, -1e4)
-                p0 = F.softmax(s0, dim=-1)
-                top0_p, top0_i = torch.topk(p0, k=k0_sel, dim=-1)             # [B, T, k0]
+                    q_act = q_key.reshape(M, REG_KEY_DIM)[active_idx]  # [N_act, 16]
+                    w_act = world_ids.unsqueeze(1).expand(B, T).reshape(M)[active_idx].clamp(0, W_store - 1)  # [N_act]
+                    tl = self.log_tl.clamp(-0.5, 3.8).exp()
 
-                # Level 1: gather ONLY the selected `k0` super-pages' L1 BSP anchors!
-                l1_all = world_store.l1_keys.index_select(0, safe_wid).float()  # [B, n_l0, n_l1, 16]
-                b_idx = torch.arange(B, device=device).view(B, 1, 1)
-                l1_sel = l1_all[b_idx, top0_i]                                  # [B, T, k0, n_l1, 16]
-                occ1 = (l1_sel.abs().sum(dim=-1) > 1e-3)                        # [B, T, k0, n_l1]
-                s1 = (torch.einsum("btd,btkmd->btkm", q_key, l1_sel) * t1).masked_fill(~occ1, -1e4)
-                p1_in = F.softmax(s1, dim=-1) * occ1.float()
-                p1_joint = (top0_p.unsqueeze(-1) * p1_in).reshape(B, T, k0_sel * n_l1)
-                top1_p, top1_flat_i = torch.topk(p1_joint, k=k1_sel, dim=-1)    # [B, T, k1]
+                    # Level 0: direct slice ONLY active rows' L0 directory `[N_act, n_l0, 16]` (2 KiB/tok on 4 MiB!)
+                    l0_raw = world_store.l0_keys[w_act]  # [N_act, n_l0, 16] fp16/fp32
+                    mat_gather_bytes += int(l0_raw.numel() * l0_raw.element_size())
+                    l0_k = l0_raw.float()
+                    occ0 = (l0_k.abs().sum(dim=-1) > 1e-3)  # [N_act, n_l0]
+                    s0 = (torch.einsum("nd,ngd->ng", q_act, l0_k) * self.t0_const).masked_fill(~occ0, -1e4)
+                    p0 = F.softmax(s0, dim=-1)
+                    top0_p, top0_i = torch.topk(p0, k=k0_sel, dim=-1)  # [N_act, k0]
 
-                k0_pos = top1_flat_i // n_l1
-                g1_id = top1_flat_i % n_l1
-                g0_id = torch.gather(top0_i, -1, k0_pos)
-                page_id = g0_id * n_l1 + g1_id                                  # [B, T, k1]
+                    # Level 1: direct fancy-index ONLY selected `k0` super-pages `[N_act, k0, n_l1, 16]` (4 KiB/tok!)
+                    l1_raw = world_store.l1_keys[w_act.unsqueeze(1), top0_i]  # [N_act, k0, n_l1, 16]
+                    mat_gather_bytes += int(l1_raw.numel() * l1_raw.element_size())
+                    l1_sel = l1_raw.float()
+                    occ1 = (l1_sel.abs().sum(dim=-1) > 1e-3)
+                    s1 = (torch.einsum("nd,nkmd->nkm", q_act, l1_sel) * self.t1_const).masked_fill(~occ1, -1e4)
+                    p1_in = F.softmax(s1, dim=-1) * occ1.float()
+                    p1_joint = (top0_p.unsqueeze(-1) * p1_in).reshape(n_phys, k0_sel * n_l1)
+                    _, top1_flat_i = torch.topk(p1_joint, k=k1_sel, dim=-1)  # [N_act, k1]
 
-                # Level 2 (Leaf): gather ONLY `k1` leaf pages (occupancy-masked so empty slots NEVER steal softmax mass!)
-                keys_paged = world_store.keys.index_select(0, safe_wid).view(B, n_l0 * n_l1, n_leaf, REG_KEY_DIM).float()
-                vals_paged = world_store.vals.index_select(0, safe_wid).view(B, n_l0 * n_l1, n_leaf, REG_VAL_DIM).float()
-                leaf_k = keys_paged[b_idx, page_id]                             # [B, T, k1, n_leaf, 16]
-                leaf_v = vals_paged[b_idx, page_id]                             # [B, T, k1, n_leaf, 16]
-                occ_l = (leaf_k.abs().sum(dim=-1) > 1e-3)                       # [B, T, k1, n_leaf]
+                    k0_pos = top1_flat_i // n_l1
+                    g1_id = top1_flat_i % n_l1
+                    g0_id = torch.gather(top0_i, -1, k0_pos)
+                    page_id = g0_id * n_l1 + g1_id  # [N_act, k1]
 
-                sim_raw = torch.einsum("btd,btkld->btkl", q_key, leaf_k)        # [B, T, k1, n_leaf]
-                # Exact occupancy-masked leaf softmax (non-vanishing O(1) magnitude; BSP anchors are aligned with k!)
-                joint_s = (sim_raw * tl).masked_fill(~occ_l, -1e4).reshape(B, T, k1_sel * n_leaf)
-                has_any_occ = occ_l.any(dim=(-1, -2)).unsqueeze(-1).float()     # [B, T, 1]
-                w_leaf = F.softmax(joint_s, dim=-1) * has_any_occ
-                rom_val = torch.einsum("btn,btnd->btd", w_leaf, leaf_v.reshape(B, T, k1_sel * n_leaf, REG_VAL_DIM))
-                best_sim = sim_raw.masked_fill(~occ_l, -1.0).amax(dim=(-1, -2)).unsqueeze(-1)
-                rom_conf = torch.sigmoid((best_sim - 0.55) * 10.0) * has_any_occ
+                    # Level 2 (Leaf): zero-copy paged view -> direct fancy-index ONLY `k1` leaf pages (8 KiB/tok!)
+                    keys_paged_v = world_store.keys.view(W_store, n_l0 * n_l1, n_leaf, REG_KEY_DIM)
+                    vals_paged_v = world_store.vals.view(W_store, n_l0 * n_l1, n_leaf, REG_VAL_DIM)
+                    lk_raw = keys_paged_v[w_act.unsqueeze(1), page_id]  # [N_act, k1, n_leaf, 16]
+                    lv_raw = vals_paged_v[w_act.unsqueeze(1), page_id]  # [N_act, k1, n_leaf, 16]
+                    mat_gather_bytes += int(lk_raw.numel() * lk_raw.element_size() + lv_raw.numel() * lv_raw.element_size())
+                    leaf_k = lk_raw.float()
+                    leaf_v = lv_raw.float()
+                    occ_l = (leaf_k.abs().sum(dim=-1) > 1e-3)  # [N_act, k1, n_leaf]
 
-                # Smooth differentiable gate during training (never kills q_proj!); exact physical skip mask at eval!
-                if self.training:
-                    gate_st = r_prob * has_world.float()
-                else:
-                    gate_st = phys_mask.float() * r_prob
-                rom_val = rom_val * gate_st.unsqueeze(-1)
-                rom_conf = rom_conf * gate_st.unsqueeze(-1)
+                    sim_raw = torch.einsum("nd,nkld->nkl", q_act, leaf_k)  # [N_act, k1, n_leaf]
+                    joint_s = (sim_raw * tl).masked_fill(~occ_l, -1e4).reshape(n_phys, k1_sel * n_leaf)
+                    has_any_occ = occ_l.any(dim=(-1, -2)).unsqueeze(-1).float()  # [N_act, 1]
+                    w_leaf = F.softmax(joint_s, dim=-1) * has_any_occ
+                    val_act = torch.einsum("nm,nmd->nd", w_leaf, leaf_v.reshape(n_phys, k1_sel * n_leaf, REG_VAL_DIM))
+                    best_sim = sim_raw.masked_fill(~occ_l, -1.0).amax(dim=(-1, -2)).unsqueeze(-1)
+                    conf_act = torch.sigmoid((best_sim - 0.55) * 10.0) * has_any_occ
+
+                    r_act = r_prob.reshape(M)[active_idx].unsqueeze(-1)
+                    val_act = val_act * r_act
+                    conf_act = conf_act * r_act
+
+                    rom_val_flat = rom_val.reshape(M, REG_VAL_DIM).clone()
+                    rom_conf_flat = rom_conf.reshape(M, 1).clone()
+                    rom_val_flat[active_idx] = val_act
+                    rom_conf_flat[active_idx] = conf_act
+                    rom_val = rom_val_flat.view(B, T, REG_VAL_DIM)
+                    rom_conf = rom_conf_flat.view(B, T, 1)
 
             # Merge causal per-episode writable scratch (`t' < t`) if provided (overrides ROM on strong key match!)
             out_val = rom_val
             out_conf = rom_conf
+            has_scratch_any = torch.zeros((B, T), device=device, dtype=torch.bool)
             if scratch_k is not None and scratch_v is not None and scratch_valid is not None:
                 # scratch_k: [B, K_s, 16], scratch_v: [B, K_s, 16], scratch_valid: [B, K_s]
-                sk_sim = torch.einsum("btd,bkd->btk", q_key, scratch_k.float())
-                sk_sim = sk_sim.masked_fill(scratch_valid.unsqueeze(1) <= 0.5, -1e4)
-                sk_w = F.softmax(sk_sim * 10.0, dim=-1) * (scratch_valid.unsqueeze(1) > 0.5).float()
-                sk_best = sk_sim.amax(dim=-1, keepdim=True)
-                sk_conf = torch.sigmoid((sk_best - 0.65) * 10.0) * (scratch_valid.sum(dim=-1, keepdim=True).unsqueeze(1) > 0.5).float()
-                sk_val = torch.einsum("btk,bkd->btd", sk_w, scratch_v.float())
-                out_val = (1.0 - sk_conf) * out_val + sk_conf * sk_val
-                out_conf = torch.maximum(out_conf, sk_conf)
+                has_valid_row = (scratch_valid.sum(dim=-1, keepdim=True) > 0.5)  # [B, 1]
+                has_scratch_any = has_valid_row.expand(B, T)
+                if bool(has_valid_row.any().item()):
+                    sk_sim = torch.einsum("btd,bkd->btk", q_key, scratch_k.float())
+                    sk_sim = sk_sim.masked_fill(scratch_valid.unsqueeze(1) <= 0.5, -1e4)
+                    sk_w = F.softmax(sk_sim * 10.0, dim=-1) * (scratch_valid.unsqueeze(1) > 0.5).float()
+                    sk_best = sk_sim.amax(dim=-1, keepdim=True)
+                    sk_conf = torch.sigmoid((sk_best - 0.65) * 10.0) * has_valid_row.unsqueeze(1).float()
+                    sk_val = torch.einsum("btk,bkd->btd", sk_w, scratch_v.float())
+                    out_val = (1.0 - sk_conf) * out_val + sk_conf * sk_val
+                    out_conf = torch.maximum(out_conf, sk_conf)
 
-            if stats_acc is not None and (not torch.cuda.is_current_stream_capturing()):
-                stats_acc["total_read_sites"] = stats_acc.get("total_read_sites", 0) + n_toks
+            if stats_acc is not None and not capturing:
+                stats_acc["total_read_sites"] = stats_acc.get("total_read_sites", 0) + M
                 stats_acc["physical_reads"] = stats_acc.get("physical_reads", 0) + n_phys
-                stats_acc["skipped_reads"] = stats_acc.get("skipped_reads", 0) + (n_toks - n_phys)
+                stats_acc["skipped_reads"] = stats_acc.get("skipped_reads", 0) + (M - n_phys)
                 stats_acc["bytes_read"] = stats_acc.get("bytes_read", 0) + n_phys * bytes_per_lookup
+                stats_acc["materialized_gather_bytes"] = stats_acc.get("materialized_gather_bytes", 0) + mat_gather_bytes
                 if n_phys > 0:
                     vg_mean = v_gate.mean(dim=-1)
                     n_vg = int((phys_mask & (vg_mean < 0.25)).sum().item())
                     stats_acc["value_gated_reads"] = stats_acc.get("value_gated_reads", 0) + n_vg
 
+            # Strictly zero out inactive/legacy rows (zero bias leak -> exact 0.0 parity with store=None!)
+            active_any = (phys_mask | has_scratch_any).unsqueeze(-1).float()
             found_flag = (out_conf > 0.5).float()
             bus_dec = torch.einsum("btd,vd->btv", out_val, self.pub_val_basis)
             feat = torch.cat((out_val, bus_dec, out_conf, found_flag), dim=-1)
-            y = self.out_proj(feat) * v_gate
+            y = self.out_proj(feat) * v_gate * active_any
             if self.bound == "rmsnorm" and self.norm is not None:
-                y = self.norm(y)
+                y = self.norm(y) * active_any
             elif self.bound == "tanh_clamp":
                 y = 4.0 * torch.tanh(y / 4.0)
             y = y.to(dt)
@@ -952,7 +989,7 @@ class SwitchboardModuleV9(nn.Module):
         else:
             top1_p, top1_idx = probs.max(dim=-1)  # UNNORMALIZED probability -> exact gradient to router!
 
-        if stats_acc is not None and (not torch.cuda.is_current_stream_capturing()):
+        if stats_acc is not None and (not _is_cuda_capturing(x.device)):
             bc = torch.bincount(top1_idx, minlength=self.n_branches).detach().cpu().tolist()
             prev_bc = stats_acc.get("sw_branch_counts", [0] * self.n_branches)
             if len(prev_bc) == self.n_branches:
@@ -973,7 +1010,7 @@ class SwitchboardModuleV9(nn.Module):
         sv_flat = scratch_v.unsqueeze(1).expand(B, T, -1, -1).reshape(N, SCRATCH_ACTIVE_SLOTS, REG_VAL_DIM) if scratch_v is not None else None
         svld_flat = scratch_valid.unsqueeze(1).expand(B, T, -1).reshape(N, SCRATCH_ACTIVE_SLOTS) if scratch_valid is not None else None
 
-        if (not sparse_mode) or torch.cuda.is_current_stream_capturing():
+        if (not sparse_mode) or _is_cuda_capturing(x.device):
             # Dense correctness reference (or static-shape fallback if ever inside graph capture)
             outs = []
             for e, br in enumerate(self.branches):
@@ -1042,6 +1079,11 @@ class CompiledGenesisV9(nn.Module):
         self.delayed_nodes = sorted(self.max_delay.keys())
         self.state_slices: list[tuple[int, int, int]] = [(u, self.max_delay[u], g.nodes[u].dim) for u in self.delayed_nodes]
         self.total_state_floats = g.total_state_floats
+        self.scratch_state_floats = (
+            SCRATCH_ACTIVE_SLOTS * (REG_KEY_DIM + REG_VAL_DIM + 1) + 1
+            if any(nd.op == "reg_write" for nd in g.nodes)
+            else 0
+        )
         self.uses_register = g.uses_register
         self.has_switchboard = g.has_switchboard
         self.has_2pass_feedback = g.has_2pass_feedback
@@ -1231,17 +1273,28 @@ class CompiledGenesisV9(nn.Module):
         e_tab = torch.cat((b_emb, self.tok_emb.weight.float()[32:]), dim=0) + self.bus_in_proj(self.pub_tok_bus).float()
         init_hist = self._unpack_init_hist(init_state, B, device, dt)
 
-        stats_acc: dict | None = {} if (return_diag and not torch.cuda.is_current_stream_capturing()) else None
+        stats_acc: dict | None = {} if (return_diag and not _is_cuda_capturing(device)) else None
 
-        # Per-episode tiny causal scratch buffer (ONLY allocated if graph has `reg_write`, ZERO 4 MiB copy!)
+        # Per-episode tiny causal scratch buffer carried cleanly across streaming chunks (`init_state[1]`),
+        # cloned on unpack so branched replays never alias parent state, and reset on fresh episodes (`init_state=None`)!
         has_writer = len(self.reg_write_mods) > 0
+        self.scratch_state_floats = (
+            SCRATCH_ACTIVE_SLOTS * (REG_KEY_DIM + REG_VAL_DIM + 1) + 1 if has_writer else 0
+        )
         if has_writer:
-            sk = torch.zeros((B, SCRATCH_ACTIVE_SLOTS, REG_KEY_DIM), device=device, dtype=torch.float32)
-            sv = torch.zeros((B, SCRATCH_ACTIVE_SLOTS, REG_VAL_DIM), device=device, dtype=torch.float32)
-            svld = torch.zeros((B, SCRATCH_ACTIVE_SLOTS), device=device, dtype=torch.float32)
-            s_ptr = 0
+            prev_sc = init_state[1] if (init_state is not None and len(init_state) > 1 and isinstance(init_state[1], dict)) else None
+            if prev_sc is not None:
+                sk = prev_sc["sk"].to(device=device, dtype=torch.float32).clone()
+                sv = prev_sc["sv"].to(device=device, dtype=torch.float32).clone()
+                svld = prev_sc["svld"].to(device=device, dtype=torch.float32).clone()
+                s_ptr = prev_sc["s_ptr"].to(device=device, dtype=torch.long).clone()
+            else:
+                sk = torch.zeros((B, SCRATCH_ACTIVE_SLOTS, REG_KEY_DIM), device=device, dtype=torch.float32)
+                sv = torch.zeros((B, SCRATCH_ACTIVE_SLOTS, REG_VAL_DIM), device=device, dtype=torch.float32)
+                svld = torch.zeros((B, SCRATCH_ACTIVE_SLOTS), device=device, dtype=torch.float32)
+                s_ptr = torch.zeros((B,), device=device, dtype=torch.long)
         else:
-            sk, sv, svld, s_ptr = None, None, None, 0
+            sk, sv, svld, s_ptr = None, None, None, None
 
         fb_active = (self.fb_gene is not None and self.fb_gene.enabled)
         fb_zero_ctrl = disable_feedback or (self.fb_gene is not None and self.fb_gene.disable_fb_control)
@@ -1320,15 +1373,15 @@ class CompiledGenesisV9(nn.Module):
 
                         src_act = cur_t[self.fb_gene.src_node]
                         dst_prev = cur_t[self.fb_gene.dst_node]
-                        if fb_zero_ctrl:
-                            fb_delta = torch.zeros_like(dst_prev)
+                        # Always execute fb_proj (+ fb_gate) so `fb_zero_ctrl` is tightly compute-matched!
+                        fb_raw = self.fb_proj(src_act)
+                        if self.fb_gate is not None:
+                            g_fb = torch.sigmoid(self.fb_gate(torch.cat((src_act, dst_prev), dim=-1)))
+                            fb_delta = g_fb * fb_raw
                         else:
-                            fb_raw = self.fb_proj(src_act)
-                            if self.fb_gate is not None:
-                                g_fb = torch.sigmoid(self.fb_gate(torch.cat((src_act, dst_prev), dim=-1)))
-                                fb_delta = g_fb * fb_raw
-                            else:
-                                fb_delta = fb_raw
+                            fb_delta = fb_raw
+                        if fb_zero_ctrl:
+                            fb_delta = fb_delta.detach() * 0.0
 
                         # Pass 2 over feedback subgraph using shared weights (injects fb_delta at dst_node)
                         for u in fb_sub:
@@ -1359,19 +1412,24 @@ class CompiledGenesisV9(nn.Module):
                         ring[u].append(cur_t[u])
                         if len(ring[u]) > self.max_delay[u]:
                             ring[u].pop(0)
-                    if has_writer and pending_writes and sk is not None and sv is not None and svld is not None:
+                    if has_writer and pending_writes and sk is not None and sv is not None and svld is not None and s_ptr is not None:
+                        b_ar = torch.arange(B, device=device)
                         for wk, wv, wg in pending_writes:
-                            slot_idx = s_ptr % SCRATCH_ACTIVE_SLOTS
-                            s_ptr += 1
-                            # Clone to avoid in-place autograd version errors across time!
-                            sk = sk.clone()
-                            sv = sv.clone()
-                            svld = svld.clone()
-                            sk[:, slot_idx, :] = wk
-                            sv[:, slot_idx, :] = wv
-                            svld[:, slot_idx] = (wg >= 0.5).float() + (wg - wg.detach())
-                            if stats_acc is not None:
-                                stats_acc["scratch_writes"] = stats_acc.get("scratch_writes", 0) + int((wg >= 0.5).sum().item())
+                            # Closed-gate semantics (`wg < 0.5`): skip write cleanly — NEVER advance cursor or invalidate slots!
+                            do_w = (wg >= 0.5)  # [B] bool
+                            if bool(do_w.any().item()):
+                                slot_idx = s_ptr % SCRATCH_ACTIVE_SLOTS  # [B] per-row isolated cursor!
+                                sk = sk.clone()
+                                sv = sv.clone()
+                                svld = svld.clone()
+                                w_mask = do_w.unsqueeze(-1).float()
+                                st_valid = do_w.float() + (wg - wg.detach()) * do_w.float()
+                                sk[b_ar, slot_idx] = w_mask * wk + (1.0 - w_mask) * sk[b_ar, slot_idx]
+                                sv[b_ar, slot_idx] = w_mask * wv + (1.0 - w_mask) * sv[b_ar, slot_idx]
+                                svld[b_ar, slot_idx] = do_w.float() * st_valid + (1.0 - do_w.float()) * svld[b_ar, slot_idx]
+                                s_ptr = (s_ptr + do_w.long()) % SCRATCH_ACTIVE_SLOTS
+                                if stats_acc is not None:
+                                    stats_acc["scratch_writes"] = stats_acc.get("scratch_writes", 0) + int(do_w.sum().item())
 
                 for u in self.core_order:
                     seq_vals[u] = torch.stack(core_out_lists[u], dim=1)
@@ -1395,8 +1453,18 @@ class CompiledGenesisV9(nn.Module):
 
         out_state = None
         if return_final_state:
+            sc_out = (
+                {
+                    "sk": sk.detach().clone(),
+                    "sv": sv.detach().clone(),
+                    "svld": svld.detach().clone(),
+                    "s_ptr": s_ptr.detach().clone(),
+                }
+                if (has_writer and sk is not None and sv is not None and svld is not None and s_ptr is not None)
+                else None
+            )
             if self.total_state_floats == 0:
-                out_state = (torch.zeros((B, 0), device=device, dtype=torch.float32), None)
+                out_state = (torch.zeros((B, 0), device=device, dtype=torch.float32), sc_out)
             else:
                 chunks = []
                 for u, md, d in self.state_slices:
@@ -1406,7 +1474,7 @@ class CompiledGenesisV9(nn.Module):
                     else:
                         tail = torch.cat((init_hist[u][:, -(md - T) :, :], su), dim=1)
                     chunks.append(tail.reshape(B, md * d).float())
-                out_state = (torch.cat(chunks, dim=-1), None)
+                out_state = (torch.cat(chunks, dim=-1), sc_out)
 
         diag = None
         if return_diag:
@@ -2021,16 +2089,16 @@ _EVO8_REF_DICTS: dict[str, dict] = {
             {"src": 2, "dst": 3, "delay": 0, "etype": "direct", "port": 0},
             {"src": 0, "dst": 4, "delay": 0, "etype": "linear", "port": 0},
             {"src": 4, "dst": 4, "delay": 1, "etype": "direct", "port": 1},
-            {"src": 4, "dst": 5, "delay": 1, "etype": "linear", "port": 0},
+            {"src": 4, "dst": 5, "delay": 0, "etype": "linear", "port": 0},
             {"src": 3, "dst": 5, "delay": 1, "etype": "direct", "port": 1},
             {"src": 1, "dst": 6, "delay": 0, "etype": "linear", "port": 0},
             {"src": 1, "dst": 6, "delay": 1, "etype": "direct", "port": 1},
-            {"src": 0, "dst": 7, "delay": 0, "etype": "direct", "port": 0},
             {"src": 6, "dst": 7, "delay": 0, "etype": "direct", "port": 0},
-            {"src": 4, "dst": 8, "delay": 0, "etype": "direct", "port": 0},
+            {"src": 1, "dst": 7, "delay": 4, "etype": "direct", "port": 0},
+            {"src": 2, "dst": 8, "delay": 0, "etype": "direct", "port": 0},
+            {"src": 4, "dst": 8, "delay": 0, "etype": "linear", "port": 0},
             {"src": 5, "dst": 8, "delay": 0, "etype": "direct", "port": 0},
             {"src": 6, "dst": 8, "delay": 0, "etype": "direct", "port": 0},
-            {"src": 7, "dst": 8, "delay": 0, "etype": "direct", "port": 0},
             {"src": 3, "dst": 8, "delay": 2, "etype": "linear", "port": 0},
             {"src": 7, "dst": 8, "delay": 2, "etype": "linear", "port": 0},
         ],
