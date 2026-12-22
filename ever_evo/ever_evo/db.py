@@ -25,7 +25,7 @@ from typing import Any, Iterator
 import uuid
 
 from ever_evo import EVER_EVO_SCHEMA_VERSION
-from ever_evo.config import BudgetPolicy, canonical_json, canonical_sha256
+from ever_evo.config import BudgetPolicy, canonical_json, canonical_sha256, protocol_fingerprint_from_dict
 
 BLUEPRINT_STATUSES: tuple[str, ...] = (
     "observed",
@@ -350,6 +350,38 @@ class EverEvoStore:
                     f"Immutable campaign/promotion policies cannot change mid-workspace."
                 )
 
+    def verify_or_bind_eval_contract(
+        self,
+        contract: dict[str, Any],
+        *,
+        _conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any]:
+        """Bind the workspace's discovery EvaluationContract before any write and reject incompatible resumes.
+
+        Raises `ValueError` if a subsequent run attempts to change split, steps, batch_size, eval_n,
+        arena_mix, optimizer, precision, world_policy, or eval_protocol_version in the same workspace.
+        """
+        fp = protocol_fingerprint_from_dict(contract)
+        bound = {**dict(contract), "protocol_fingerprint": fp}
+        with self.tx(_conn) as conn:
+            saved = self.get_kv("discovery_eval_contract", None, _conn=conn)
+            if saved is None:
+                self.set_kv("discovery_eval_contract", bound, _conn=conn)
+                return bound
+            saved_fp = protocol_fingerprint_from_dict(saved)
+            if saved_fp != fp:
+                diffs = {
+                    k: {"saved": saved.get(k), "requested": bound.get(k)}
+                    for k in ("eval_protocol_version", "split", "arena_mix", "steps", "batch_size", "eval_n", "optimizer", "precision", "world_policy")
+                    if saved.get(k) != bound.get(k)
+                }
+                raise ValueError(
+                    f"Discovery evaluation contract mismatch on workspace '{self.db_path.parent.name}': "
+                    f"saved_fp={saved_fp[:12]} vs requested_fp={fp[:12]} diffs={diffs}. "
+                    f"Start a separate workspace instead of mixing incompatible evaluation protocols!"
+                )
+            return dict(saved)
+
     def record_hardware_timing(self, profile_key: str, seconds: float, steps: int) -> None:
         """Maintain rolling observed seconds-per-step pricing for realistic budget estimates."""
         if seconds <= 0.0 or steps <= 0:
@@ -627,6 +659,7 @@ class EverEvoStore:
         reason: str = "initial_registration",
         evidence_ids: list[str] | None = None,
         is_fixture: bool = False,
+        _conn: sqlite3.Connection | None = None,
     ) -> tuple[str, int, bool]:
         """Idempotently register a blueprint with strict identity collision rejection.
 
@@ -638,7 +671,7 @@ class EverEvoStore:
         if status not in BLUEPRINT_STATUSES:
             raise ValueError(f"Invalid blueprint status '{status}'; expected one of {BLUEPRINT_STATUSES}")
         now = utc_now()
-        with self.tx() as conn:
+        with self.tx(_conn) as conn:
             existing_id = conn.execute(
                 "SELECT blueprint_id, version, canonical_hash, is_fixture FROM blueprints WHERE blueprint_id=? AND version=?",
                 (str(blueprint_id), int(version)),
@@ -1092,6 +1125,81 @@ class EverEvoStore:
         ).fetchone()
         return float(row["used"])
 
+    def _check_budget_caps(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        bucket: str,
+        additional_gpu_s: float,
+        budget_policy: BudgetPolicy,
+        now_epoch: float,
+    ) -> tuple[bool, str]:
+        """Verify all rolling budget caps (total, AI cap, exploration floor, and reserved AI review room)."""
+        if budget_policy.allow_unbounded_budget:
+            return True, ""
+        since_ep = (
+            max(0.0, float(now_epoch) - float(budget_policy.budget_window_seconds))
+            if budget_policy.budget_window_seconds > 0
+            else 0.0
+        )
+        add = float(additional_gpu_s)
+        used_all = self._bucket_committed_in_window(conn, bucket=None, since_epoch=since_ep)
+        if used_all + add > float(budget_policy.total_search_gpu_seconds) + 1e-9:
+            return False, (
+                f"Aggregate search budget exhausted: used={used_all:.2f}s + requested={add:.2f}s > "
+                f"window_total={budget_policy.total_search_gpu_seconds:.2f}s"
+            )
+        if str(bucket) == "ai_trial":
+            used_ai = self._bucket_committed_in_window(conn, bucket="ai_trial", since_epoch=since_ep)
+            if used_ai + add > budget_policy.ai_trial_cap_gpu_seconds + 1e-9:
+                return False, (
+                    f"AI trial budget cap exceeded: used={used_ai:.2f}s + requested={add:.2f}s > "
+                    f"cap={budget_policy.ai_trial_cap_gpu_seconds:.2f}s"
+                )
+        else:
+            if budget_policy.reserve_ai_review_room:
+                used_ai = self._bucket_committed_in_window(conn, bucket="ai_trial", since_epoch=since_ep)
+                used_non_ai = used_all - used_ai
+                if used_non_ai + add > budget_policy.non_ai_search_cap_gpu_seconds + 1e-9:
+                    return False, (
+                        f"AI review room ({budget_policy.max_ai_trial_gpu_frac:.0%}) protected: "
+                        f"non-AI used={used_non_ai:.2f}s + requested={add:.2f}s > "
+                        f"allowed={budget_policy.non_ai_search_cap_gpu_seconds:.2f}s"
+                    )
+        if str(bucket) != "exploration":
+            used_exp = self._bucket_committed_in_window(conn, bucket="exploration", since_epoch=since_ep)
+            used_non_exp = used_all - used_exp
+            if used_non_exp + add > budget_policy.non_exploration_cap_gpu_seconds + 1e-9:
+                return False, (
+                    f"Independent exploration floor (>= {budget_policy.min_exploration_gpu_frac:.0%}) protected: "
+                    f"non-exploration used={used_non_exp:.2f}s + requested={add:.2f}s > "
+                    f"allowed={budget_policy.non_exploration_cap_gpu_seconds:.2f}s"
+                )
+        if budget_policy.reserve_ai_review_room and str(bucket) not in ("exploration", "ai_trial"):
+            used_exp = self._bucket_committed_in_window(conn, bucket="exploration", since_epoch=since_ep)
+            used_ai = self._bucket_committed_in_window(conn, bucket="ai_trial", since_epoch=since_ep)
+            used_other = used_all - used_exp - used_ai
+            other_cap = float(
+                budget_policy.total_search_gpu_seconds
+                * max(0.0, 1.0 - budget_policy.min_exploration_gpu_frac - budget_policy.max_ai_trial_gpu_frac)
+            )
+            if used_other + add > other_cap + 1e-9:
+                return False, (
+                    f"Protected exploration ({budget_policy.min_exploration_gpu_frac:.0%}) + AI room "
+                    f"({budget_policy.max_ai_trial_gpu_frac:.0%}) cap: other search used={used_other:.2f}s + "
+                    f"requested={add:.2f}s > allowed={other_cap:.2f}s"
+                )
+        return True, ""
+
+    def _load_active_budget_policy(self, conn: sqlite3.Connection) -> BudgetPolicy | None:
+        raw = self.get_kv("active_budget_policy", None, _conn=conn)
+        if isinstance(raw, dict) and raw:
+            try:
+                return BudgetPolicy.from_dict(raw)
+            except Exception:
+                return None
+        return None
+
     def reserve_budget(
         self,
         *,
@@ -1106,13 +1214,15 @@ class EverEvoStore:
         now_epoch: float | None = None,
         _conn: sqlite3.Connection | None = None,
     ) -> bool:
-        """Idempotently reserve GPU-seconds. Enforces bucket cap, rolling window, aggregate limit, and exploration floor."""
+        """Idempotently reserve GPU-seconds. Enforces bucket cap, rolling window, aggregate limit, exploration floor, and AI room."""
         t_now = time.time() if now_epoch is None else float(now_epoch)
         now = utc_now()
         with self.tx(_conn) as conn:
             existing = conn.execute("SELECT charge_key FROM budget_ledger WHERE charge_key=?", (str(charge_key),)).fetchone()
             if existing is not None:
                 return False
+            if budget_policy is not None:
+                self.set_kv("active_budget_policy", budget_policy.to_dict(), _conn=conn)
             since_ep = (
                 max(0.0, t_now - float(budget_policy.budget_window_seconds))
                 if (budget_policy is not None and budget_policy.budget_window_seconds > 0)
@@ -1124,29 +1234,13 @@ class EverEvoStore:
                     raise RuntimeError(
                         f"Budget exhausted for bucket '{bucket}': used={used_b:.2f}s + requested={reserved_gpu_s:.2f}s > cap={cap_gpu_s:.2f}s"
                     )
-            if budget_policy is not None and not budget_policy.allow_unbounded_budget:
-                used_all = self._bucket_committed_in_window(conn, bucket=None, since_epoch=since_ep)
-                if used_all + float(reserved_gpu_s) > float(budget_policy.total_search_gpu_seconds) + 1e-9:
-                    raise RuntimeError(
-                        f"Aggregate search budget exhausted: used={used_all:.2f}s + requested={reserved_gpu_s:.2f}s > "
-                        f"window_total={budget_policy.total_search_gpu_seconds:.2f}s"
-                    )
-                if str(bucket) == "ai_trial":
-                    used_ai = self._bucket_committed_in_window(conn, bucket="ai_trial", since_epoch=since_ep)
-                    if used_ai + float(reserved_gpu_s) > budget_policy.ai_trial_cap_gpu_seconds + 1e-9:
-                        raise RuntimeError(
-                            f"AI trial budget cap exceeded: used={used_ai:.2f}s + requested={reserved_gpu_s:.2f}s > "
-                            f"cap={budget_policy.ai_trial_cap_gpu_seconds:.2f}s"
-                        )
-                if str(bucket) != "exploration":
-                    used_exp = self._bucket_committed_in_window(conn, bucket="exploration", since_epoch=since_ep)
-                    used_non_exp = used_all - used_exp
-                    if used_non_exp + float(reserved_gpu_s) > budget_policy.non_exploration_cap_gpu_seconds + 1e-9:
-                        raise RuntimeError(
-                            f"Independent exploration floor (>= {budget_policy.min_exploration_gpu_frac:.0%}) protected: "
-                            f"non-exploration used={used_non_exp:.2f}s + requested={reserved_gpu_s:.2f}s > "
-                            f"allowed={budget_policy.non_exploration_cap_gpu_seconds:.2f}s"
-                        )
+            if budget_policy is not None:
+                ok_cap, reason_cap = self._check_budget_caps(
+                    conn, bucket=str(bucket), additional_gpu_s=float(reserved_gpu_s),
+                    budget_policy=budget_policy, now_epoch=t_now,
+                )
+                if not ok_cap:
+                    raise RuntimeError(reason_cap)
 
             conn.execute(
                 """
@@ -1255,22 +1349,156 @@ class EverEvoStore:
         finally:
             conn.close()
 
+    def physical_gpu_seconds_summary(self, *, concurrency_fallback: int = 1) -> dict[str, float]:
+        """Estimate physical GPU-seconds from union of overlapping active job intervals per physical GPU slot.
+
+        Distinguishes worker-lane-seconds (sum of individual job durations across concurrent lanes) from
+        physical GPU-seconds (union of busy wall time per physical GPU slot).
+        """
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT physical_gpu_slot, started_epoch, finished_epoch, actual_gpu_s "
+                "FROM jobs WHERE status IN ('completed', 'failed') AND actual_gpu_s > 0"
+            ).fetchall()
+        finally:
+            conn.close()
+        lane_s = sum(float(r["actual_gpu_s"]) for r in rows)
+        by_slot: dict[int, list[tuple[float, float]]] = {}
+        for r in rows:
+            s0, s1 = float(r["started_epoch"]), float(r["finished_epoch"])
+            if s0 > 0.0 and s1 > s0:
+                by_slot.setdefault(int(r["physical_gpu_slot"]), []).append((s0, s1))
+        phys_wall_s = 0.0
+        for ivs in by_slot.values():
+            ivs.sort()
+            cur_s, cur_e = ivs[0]
+            for a, b in ivs[1:]:
+                if a <= cur_e:
+                    cur_e = max(cur_e, b)
+                else:
+                    phys_wall_s += cur_e - cur_s
+                    cur_s, cur_e = a, b
+            phys_wall_s += cur_e - cur_s
+        eff_phys = phys_wall_s if phys_wall_s > 0.0 else (lane_s / max(1, int(concurrency_fallback)))
+        return {
+            "worker_lane_seconds": round(lane_s, 4),
+            "physical_gpu_wall_seconds": round(phys_wall_s, 4),
+            "estimated_physical_gpu_seconds": round(eff_phys, 4),
+        }
+
+    def budget_window_status(
+        self,
+        budget_policy: BudgetPolicy,
+        *,
+        now_epoch: float | None = None,
+        concurrency_per_gpu: int = 1,
+    ) -> dict[str, Any]:
+        """Report remaining lane-second budgets, physical GPU-seconds, and when rolling budget refreshes."""
+        t_now = time.time() if now_epoch is None else float(now_epoch)
+        bsum = self.budget_summary(window_seconds=budget_policy.budget_window_seconds, now_epoch=t_now)
+        used_all = sum(float(v["committed_gpu_s"]) for v in bsum.values())
+        used_ai = float(bsum.get("ai_trial", {}).get("committed_gpu_s", 0.0))
+        used_exp = float(bsum.get("exploration", {}).get("committed_gpu_s", 0.0))
+        used_non_ai = used_all - used_ai
+        phys = self.physical_gpu_seconds_summary(concurrency_fallback=concurrency_per_gpu)
+
+        next_avail_s = 0.0
+        if not budget_policy.allow_unbounded_budget and budget_policy.budget_window_seconds > 0:
+            since_ep = max(0.0, t_now - float(budget_policy.budget_window_seconds))
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT MIN(created_epoch) AS oldest FROM budget_ledger WHERE created_epoch >= ? AND "
+                    "(CASE WHEN settled=1 THEN actual_gpu_s ELSE reserved_gpu_s END) > 0",
+                    (since_ep,),
+                ).fetchone()
+            finally:
+                conn.close()
+            if row is not None and row["oldest"] is not None:
+                next_avail_s = max(0.0, (float(row["oldest"]) + float(budget_policy.budget_window_seconds)) - t_now)
+
+        return {
+            "budget_unit": budget_policy.budget_unit,
+            "window_seconds": float(budget_policy.budget_window_seconds),
+            "total_cap_lane_seconds": float(budget_policy.total_search_gpu_seconds),
+            "committed_lane_seconds": round(used_all, 4),
+            "remaining_total_lane_seconds": round(max(0.0, budget_policy.total_search_gpu_seconds - used_all), 4),
+            "ai_cap_lane_seconds": round(budget_policy.ai_trial_cap_gpu_seconds, 4),
+            "ai_committed_lane_seconds": round(used_ai, 4),
+            "ai_remaining_lane_seconds": round(max(0.0, budget_policy.ai_trial_cap_gpu_seconds - used_ai), 4),
+            "non_ai_cap_lane_seconds": round(budget_policy.non_ai_search_cap_gpu_seconds, 4),
+            "non_ai_committed_lane_seconds": round(used_non_ai, 4),
+            "exploration_committed_lane_seconds": round(used_exp, 4),
+            "reserve_ai_review_room": bool(budget_policy.reserve_ai_review_room),
+            "next_budget_available_in_seconds": round(next_avail_s, 2),
+            "physical_gpu_accounting": phys,
+        }
+
     # ------------------------------------------------------------------
     # Persistent Asynchronous Job Queue (Fenced Leases, Heartbeat, Dedup!)
     # ------------------------------------------------------------------
-    def has_eval_signature(self, eval_contract_sha256: str) -> bool:
-        """Check whether an executable graph + evaluation contract already exists (pending, leased, or completed)."""
+    def has_eval_signature(self, eval_contract_sha256: str, *, include_failed: bool = False) -> bool:
+        """Check whether an executable graph + evaluation contract already exists in the queue."""
         if not eval_contract_sha256:
             return False
+        statuses = "('pending', 'leased', 'completed', 'failed')" if include_failed else "('pending', 'leased', 'completed')"
         conn = self._connect()
         try:
             r = conn.execute(
-                "SELECT 1 FROM jobs WHERE eval_contract_sha256=? AND status IN ('pending', 'leased', 'completed') LIMIT 1",
+                f"SELECT 1 FROM jobs WHERE eval_contract_sha256=? AND status IN {statuses} LIMIT 1",
                 (str(eval_contract_sha256),),
             ).fetchone()
             return r is not None
         finally:
             conn.close()
+
+    def count_runnable_jobs(self, *, kinds: tuple[str, ...] | None = None, now_epoch: float | None = None) -> int:
+        """Count pending jobs (or expired leased jobs eligible for reclamation) matching `kinds`."""
+        t_now = time.time() if now_epoch is None else float(now_epoch)
+        where = ["((status = 'pending' AND attempts < max_attempts) OR (status = 'leased' AND lease_expires_epoch < ?))"]
+        params: list[Any] = [t_now]
+        if kinds:
+            ph = ",".join("?" for _ in kinds)
+            where.append(f"kind IN ({ph})")
+            params.extend(str(k) for k in kinds)
+        conn = self._connect()
+        try:
+            r = conn.execute(f"SELECT COUNT(*) AS n FROM jobs WHERE {' AND '.join(where)}", params).fetchone()
+            return int(r["n"]) if r is not None else 0
+        finally:
+            conn.close()
+
+    def reclaim_worker_leases(
+        self,
+        worker_id: str,
+        error_text: str,
+        *,
+        now_epoch: float | None = None,
+    ) -> list[str]:
+        """Immediately reclaim any active leases belonging to a dead/killed/timed-out subprocess worker."""
+        t_now = time.time() if now_epoch is None else float(now_epoch)
+        reclaimed: list[str] = []
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT job_id, attempt_id, started_epoch, estimated_gpu_s FROM jobs WHERE status='leased' AND worker_id=?",
+                (str(worker_id),),
+            ).fetchall()
+        finally:
+            conn.close()
+        for r in rows:
+            elapsed = max(0.0, t_now - float(r["started_epoch"])) if float(r["started_epoch"]) > 0 else float(r["estimated_gpu_s"])
+            if self.fail_job(
+                str(r["job_id"]),
+                str(worker_id),
+                str(error_text),
+                actual_gpu_s=round(elapsed, 4),
+                attempt_id=str(r["attempt_id"]),
+                now_epoch=t_now,
+            ):
+                reclaimed.append(str(r["job_id"]))
+        return reclaimed
 
     def enqueue_job(
         self,
@@ -1355,6 +1583,16 @@ class EverEvoStore:
                     )
                 next_st = "failed" if int(er["attempts"]) >= int(er["max_attempts"]) else "pending"
                 err_txt = "lease_expired_max_attempts" if next_st == "failed" else "lease_reclaimed"
+                if next_st == "pending":
+                    act_pol = self._load_active_budget_policy(conn)
+                    if act_pol is not None:
+                        ok_r, r_err = self._check_budget_caps(
+                            conn, bucket=str(er["bucket"]), additional_gpu_s=0.0,
+                            budget_policy=act_pol, now_epoch=t_now,
+                        )
+                        if not ok_r:
+                            next_st = "failed"
+                            err_txt = f"retry_budget_cap_exceeded:{r_err}"
                 conn.execute(
                     """
                     UPDATE jobs SET status=?, error_text=?, worker_id='', attempt_id='',
@@ -1373,10 +1611,28 @@ class EverEvoStore:
                 ph = ",".join("?" for _ in kinds)
                 where.append(f"kind IN ({ph})")
                 params.extend(str(k) for k in kinds)
-            row = conn.execute(
-                f"SELECT * FROM jobs WHERE {' AND '.join(where)} ORDER BY priority ASC, created_utc ASC, job_id ASC LIMIT 1",
+            act_pol = self._load_active_budget_policy(conn)
+            cand_rows = conn.execute(
+                f"SELECT * FROM jobs WHERE {' AND '.join(where)} ORDER BY priority ASC, created_utc ASC, job_id ASC",
                 params,
-            ).fetchone()
+            ).fetchall()
+            row = None
+            for cand_r in cand_rows:
+                # Re-check budget caps before admitting ANY retry attempt!
+                if int(cand_r["attempts"]) >= 1 and act_pol is not None:
+                    ok_r, r_err = self._check_budget_caps(
+                        conn, bucket=str(cand_r["bucket"]), additional_gpu_s=0.0,
+                        budget_policy=act_pol, now_epoch=t_now,
+                    )
+                    if not ok_r:
+                        conn.execute(
+                            "UPDATE jobs SET status='failed', error_text=?, finished_epoch=?, updated_utc=? WHERE job_id=?",
+                            (f"retry_budget_cap_exceeded:{r_err}"[:1000], t_now, now_s, cand_r["job_id"]),
+                        )
+                        self.settle_budget(f"job:{cand_r['job_id']}", 0.0, _conn=conn)
+                        continue
+                row = cand_r
+                break
             if row is None:
                 return None
 
@@ -1499,19 +1755,7 @@ class EverEvoStore:
 
             att_no = int(row["attempts"])
             next_st = "failed" if (permanent or att_no >= int(row["max_attempts"])) else "pending"
-            conn.execute(
-                """
-                UPDATE jobs SET status=?, error_text=?, actual_gpu_s=actual_gpu_s+?,
-                                worker_id='', attempt_id='', lease_expires_epoch=0.0,
-                                finished_epoch=?, updated_utc=?
-                WHERE job_id=? AND status='leased' AND worker_id=? AND attempt_id=?
-                """,
-                (
-                    next_st, str(error_text)[:1000], float(max(0.0, actual_gpu_s)),
-                    t_now if next_st == "failed" else 0.0, now_s,
-                    str(job_id), str(worker_id), str(row["attempt_id"]),
-                ),
-            )
+            eff_err = str(error_text)[:1000]
             if float(actual_gpu_s) > 0.0:
                 self.record_attempt_charge(
                     charge_key=f"attempt:{job_id}:a{att_no}",
@@ -1523,6 +1767,31 @@ class EverEvoStore:
                     now_epoch=t_now,
                     _conn=conn,
                 )
+            # Re-check all active rolling budget caps BEFORE keeping a retry reservation pending!
+            if next_st == "pending":
+                act_pol = self._load_active_budget_policy(conn)
+                if act_pol is not None:
+                    ok_r, r_err = self._check_budget_caps(
+                        conn, bucket=str(row["bucket"]), additional_gpu_s=0.0,
+                        budget_policy=act_pol, now_epoch=t_now,
+                    )
+                    if not ok_r:
+                        next_st = "failed"
+                        eff_err = f"retry_budget_cap_exceeded:{r_err}"[:1000]
+
+            conn.execute(
+                """
+                UPDATE jobs SET status=?, error_text=?, actual_gpu_s=actual_gpu_s+?,
+                                worker_id='', attempt_id='', lease_expires_epoch=0.0,
+                                finished_epoch=?, updated_utc=?
+                WHERE job_id=? AND status='leased' AND worker_id=? AND attempt_id=?
+                """,
+                (
+                    next_st, eff_err, float(max(0.0, actual_gpu_s)),
+                    t_now if next_st == "failed" else 0.0, now_s,
+                    str(job_id), str(worker_id), str(row["attempt_id"]),
+                ),
+            )
             if next_st == "failed":
                 # Permanently failed: release the reserved estimate on `job:{job_id}` (actual attempts remain billed!)
                 self.settle_budget(f"job:{job_id}", 0.0, _conn=conn)

@@ -325,8 +325,8 @@ class EverEvoGraph:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
-    def canonical_hash(self) -> str:
-        """Executable graph identity independent of human name/parent metadata."""
+    def representation_hash(self) -> str:
+        """Unexpanded representation hash (preserves composite component wrapping for provenance)."""
         core = {
             "schema_version": self.schema_version,
             "nodes": [n.to_dict() for n in self.nodes],
@@ -335,11 +335,55 @@ class EverEvoGraph:
         }
         return canonical_sha256(core)
 
+    @property
+    def executable_hash(self) -> str:
+        """Fully lowered executable graph identity: equivalent wrapped, expanded, and renamed graphs match identically!
+
+        Preserves exact lowered node dims/ops/bounds/init_modes/use_pub_bus, ordered edge ports,
+        delays, edge types, and `is_access_disabled_control`.
+        """
+        if any(n.op == "component" for n in self.nodes):
+            try:
+                exp = expand_all_components(self, _for_hashing=True)
+            except Exception:
+                return self.representation_hash
+        else:
+            exp = self
+        norm_nodes = [
+            {
+                "dim": int(n.dim),
+                "op": str(n.op),
+                "bound": str(n.bound),
+                "init_mode": str(n.init_mode),
+                "use_pub_bus": bool(n.use_pub_bus) if n.op in ("reg_read", "vreg_read") else None,
+            }
+            for n in exp.nodes
+        ]
+        norm_edges = sorted(
+            [e.to_dict() for e in exp.edges],
+            key=lambda x: (x["dst"], x["port"], x["delay"], x["src"], x["etype"]),
+        )
+        core = {
+            "schema_version": self.schema_version,
+            "executable_lowered": True,
+            "nodes": norm_nodes,
+            "edges": norm_edges,
+            "is_access_disabled_control": bool(self.is_access_disabled_control),
+        }
+        return canonical_sha256(core)
+
+    @property
+    def canonical_hash(self) -> str:
+        """Canonical scheduling/deduplication identity == fully lowered `executable_hash`."""
+        return self.executable_hash
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "name": self.name,
             "canonical_hash": self.canonical_hash,
+            "executable_hash": self.executable_hash,
+            "representation_hash": self.representation_hash,
             "nodes": [n.to_dict() for n in self.nodes],
             "edges": [e.to_dict() for e in self.edges],
             "parent_ids": list(self.parent_ids),
@@ -367,7 +411,7 @@ class EverEvoGraph:
 # ---------------------------------------------------------------------------
 # Graph Expansion & Compositional Edits (Lossless Before Mutation!)
 # ---------------------------------------------------------------------------
-def expand_component(graph: EverEvoGraph, comp_idx: int) -> tuple[EverEvoGraph, dict[str, Any]]:
+def expand_component(graph: EverEvoGraph, comp_idx: int, *, _for_hashing: bool = False) -> tuple[EverEvoGraph, dict[str, Any]]:
     """Expand a composite (`op == 'component'`) node into editable internal primitive nodes.
 
     Returns `(expanded_graph, mapping)` where `mapping` records the exact node/edge correspondence
@@ -435,11 +479,11 @@ def expand_component(graph: EverEvoGraph, comp_idx: int) -> tuple[EverEvoGraph, 
         edges=tuple(new_edges),
         schema_version=graph.schema_version,
         name=f"{graph.name}_exp{comp_idx}",
-        parent_ids=(graph.canonical_hash,),
+        parent_ids=() if _for_hashing else (graph.canonical_hash,),
         root_founders=graph.root_founders,
         is_access_disabled_control=graph.is_access_disabled_control,
         is_historical_control=graph.is_historical_control,
-        metadata={**graph.metadata, "expanded_component": nd.component_id, "expanded_at_idx": comp_idx},
+        metadata={} if _for_hashing else {**graph.metadata, "expanded_component": nd.component_id, "expanded_at_idx": comp_idx},
     )
     mapping = {
         "comp_idx": comp_idx,
@@ -454,14 +498,14 @@ def expand_component(graph: EverEvoGraph, comp_idx: int) -> tuple[EverEvoGraph, 
     return expanded, mapping
 
 
-def expand_all_components(graph: EverEvoGraph) -> EverEvoGraph:
+def expand_all_components(graph: EverEvoGraph, *, _for_hashing: bool = False) -> EverEvoGraph:
     """Recursively expand all composite component nodes until every node is a primitive."""
     cur = graph
     for _ in range(32):
         c_idx = next((i for i, nd in enumerate(cur.nodes) if nd.op == "component"), None)
         if c_idx is None:
             return cur
-        cur, _ = expand_component(cur, c_idx)
+        cur, _ = expand_component(cur, c_idx, _for_hashing=_for_hashing)
     raise RuntimeError("Exceeded max component expansion depth (possible circular blueprint reference)")
 
 

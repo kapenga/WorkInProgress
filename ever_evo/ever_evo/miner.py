@@ -11,7 +11,7 @@ import math
 import statistics
 from typing import Any
 
-from ever_evo.config import LEGACY_QUARANTINED_PROTOCOL_VERSION, canonical_sha256
+from ever_evo.config import LEGACY_QUARANTINED_PROTOCOL_VERSION, canonical_sha256, protocol_fingerprint_from_dict
 from ever_evo.db import EverEvoStore
 from ever_evo.graph_ir import EverEvoGraph, expand_all_components
 
@@ -201,12 +201,13 @@ def aggregate_dev_architectures(
         include_sealed_holdouts=False,
         include_quarantined=False,
     )
-    by_arch: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_group: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
         proto = r.get("protocol") or {}
         if source_version == "ever_evo" and proto.get("eval_protocol_version") == LEGACY_QUARANTINED_PROTOCOL_VERSION:
             continue
-        by_arch[r["arch_id"]].append(r)
+        pf = protocol_fingerprint_from_dict(proto) if source_version == "ever_evo" else "historical"
+        by_group[(str(r["arch_id"]), pf)].append(r)
 
     if req_seeds is None:
         eff_req_seeds: tuple[int, ...] = (2201, 2202) if source_version == "evo8" else ()
@@ -214,14 +215,15 @@ def aggregate_dev_architectures(
         eff_req_seeds = tuple(int(s) for s in req_seeds)
     req_set = set(eff_req_seeds)
 
-    # For Ever_Evo: prefer multi-seed confirmed when >= 3 multi-seed archs exist, else allow 1-seed provisional mining!
+    # For Ever_Evo: prefer multi-seed confirmed when >= 3 multi-seed archs exist within comparable protocols!
     if source_version == "ever_evo" and not req_set:
         if min_seeds_ever_evo is not None:
             eff_min_seeds = max(1, int(min_seeds_ever_evo))
         else:
             n_multi = sum(
-                1 for grp in by_arch.values()
+                1 for grp in by_group.values()
                 if len({int(r["seed"]) for r in grp if r["stable"]}) >= 2
+                and not any(not r["stable"] for r in grp)
             )
             eff_min_seeds = 2 if n_multi >= 3 else 1
     else:
@@ -230,7 +232,7 @@ def aggregate_dev_architectures(
     confirmed: list[dict[str, Any]] = []
     incomplete: list[dict[str, Any]] = []
 
-    for arch_id, grp in sorted(by_arch.items()):
+    for (arch_id, pf), grp in sorted(by_group.items()):
         by_seed = {int(r["seed"]): r for r in grp if (not req_set or int(r["seed"]) in req_set)}
         st = [by_seed[s] for s in sorted(by_seed) if by_seed[s]["stable"]]
         fl = [by_seed[s] for s in sorted(by_seed) if not by_seed[s]["stable"]]
@@ -258,6 +260,7 @@ def aggregate_dev_architectures(
         rec = {
             "arch_id": arch_id,
             "canonical_hash": rep["canonical_hash"],
+            "protocol_fingerprint": pf,
             "source_version": source_version,
             "rung": rung,
             "exp_ids": [r["exp_id"] for r in st],
@@ -297,42 +300,61 @@ def aggregate_dev_architectures(
 
 
 def trace_ancestry(store: EverEvoStore, arch_id: str, *, source_version: str = "evo8", max_depth: int = 64) -> dict[str, Any]:
-    """Reconstruct complete ancestry DAG from all imported non-sealed rows (R0/R1/R2) for `arch_id`."""
+    """Reconstruct complete ancestry DAG resolving BOTH `arch_id` AND full `canonical_hash` parent links!"""
     all_rows = store.query_experiments(source_version=source_version, include_fixtures=False, include_sealed_holdouts=False)
     by_arch: dict[str, dict[str, Any]] = {}
+    by_hash: dict[str, dict[str, Any]] = {}
     for r in all_rows:
-        aid = r["arch_id"]
+        aid = str(r["arch_id"])
+        ch = str(r.get("canonical_hash") or "")
         prev = by_arch.get(aid)
         if prev is None or int(r["rung"]) > int(prev["rung"]):
             by_arch[aid] = r
+        if ch:
+            prev_h = by_hash.get(ch)
+            if prev_h is None or int(r["rung"]) > int(prev_h["rung"]):
+                by_hash[ch] = r
 
-    if arch_id not in by_arch:
+    root_rec = by_arch.get(arch_id) or by_hash.get(arch_id)
+    if root_rec is None:
         return {"arch_id": arch_id, "found": False, "ancestors": [], "root_founders": [], "edges": []}
 
+    root_aid = str(root_rec["arch_id"])
     visited: set[str] = set()
-    queue: list[tuple[str, int]] = [(arch_id, 0)]
+    queue: list[tuple[str, int]] = [(root_aid, 0)]
     ancestors: list[dict[str, Any]] = []
     lineage_edges: list[tuple[str, str]] = []
     inferred_roots: set[str] = set()
 
     while queue:
-        cur, depth = queue.pop(0)
-        if cur in visited or depth > max_depth:
+        cur_ref, depth = queue.pop(0)
+        r = by_arch.get(cur_ref) or by_hash.get(cur_ref)
+        canonical_node_id = str(r["arch_id"]) if r is not None else str(cur_ref)
+        if canonical_node_id in visited or depth > max_depth:
             continue
-        visited.add(cur)
-        r = by_arch.get(cur)
+        visited.add(canonical_node_id)
         if r is None:
-            inferred_roots.add(cur)
-            ancestors.append({"arch_id": cur, "depth": depth, "found_in_db": False})
+            inferred_roots.add(canonical_node_id)
+            ancestors.append({"arch_id": canonical_node_id, "depth": depth, "found_in_db": False})
             continue
         pids = list(r["parent_ids"])
         rf = list(r["root_founders"])
         if not pids:
-            inferred_roots.add(cur)
+            inferred_roots.add(canonical_node_id)
         for rf_id in rf:
             inferred_roots.add(rf_id)
+        p_score = r["metrics"].get("raw_overall") if source_version == "evo8" else r["metrics"].get("quality_q")
+        resolved_pids: list[str] = []
+        for p in pids:
+            p_rec = by_arch.get(str(p)) or by_hash.get(str(p))
+            p_node_id = str(p_rec["arch_id"]) if p_rec is not None else str(p)
+            resolved_pids.append(p_node_id)
+            lineage_edges.append((p_node_id, canonical_node_id))
+            if p_node_id not in visited:
+                queue.append((p_node_id, depth + 1))
         ancestors.append({
-            "arch_id": cur,
+            "arch_id": canonical_node_id,
+            "canonical_hash": str(r.get("canonical_hash") or ""),
             "depth": depth,
             "found_in_db": True,
             "stage": r["stage"],
@@ -340,21 +362,18 @@ def trace_ancestry(store: EverEvoStore, arch_id: str, *, source_version: str = "
             "origin": r["origin"],
             "rung_max": int(r["rung"]),
             "parent_ids": pids,
+            "resolved_parent_arch_ids": resolved_pids,
             "root_founders": rf,
-            "primary_score": r["metrics"].get("raw_overall"),
+            "primary_score": p_score,
         })
-        for p in pids:
-            lineage_edges.append((p, cur))
-            if p not in visited:
-                queue.append((p, depth + 1))
 
     return {
-        "arch_id": arch_id,
+        "arch_id": root_aid,
         "found": True,
         "depth_reached": max((a["depth"] for a in ancestors), default=0),
         "n_ancestors": len(ancestors),
         "root_founders": sorted(inferred_roots),
-        "declared_root_founders": list(by_arch[arch_id]["root_founders"]),
+        "declared_root_founders": list(root_rec["root_founders"]),
         "edges": [{"parent": u, "child": v} for u, v in lineage_edges],
         "ancestors": ancestors,
     }

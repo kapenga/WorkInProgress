@@ -16,11 +16,12 @@ Commands:
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 from pathlib import Path
 import tempfile
 
-from ever_evo.config import EverEvoConfig, HARDWARE_PRESETS, ResearcherConfig
+from ever_evo.config import BudgetPolicy, EverEvoConfig, HARDWARE_PRESETS, ResearcherConfig, build_eval_protocol_contract
 from ever_evo.db import EverEvoStore
 from ever_evo.executor import benchmark_gpu_concurrency
 from ever_evo.feedback_probe import run_d17194ce_feedback_probe
@@ -114,6 +115,12 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--dim", type=int, default=128)
     p_run.add_argument("--split", choices=("smoke", "dev"), default="smoke")
     p_run.add_argument("--device", default="cpu")
+    p_run.add_argument("--budget-gpu-seconds", type=float, default=36_000.0, help="Rolling search budget in worker-lane-seconds")
+    p_run.add_argument("--budget-window-seconds", type=float, default=86_400.0, help="Rolling wall-clock window in seconds")
+    p_run.add_argument("--review-every-evals", type=int, default=24, help="Trigger automatic Neural Mechanic review every N new evals")
+    p_run.add_argument("--review-every-hours", type=float, default=6.0, help="Trigger automatic Neural Mechanic review every H wall hours")
+    p_run.add_argument("--ai-trial-frac", type=float, default=0.10, help="Max fraction of rolling budget reserved/capped for AI trials")
+    p_run.add_argument("--exploration-floor-frac", type=float, default=0.15, help="Protected minimum fraction for independent exploration")
     p_run.add_argument("--no-ai-review", action="store_true")
 
     # 8. status / drain / pause / resume / journal
@@ -194,20 +201,39 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "run":
         hw = HARDWARE_PRESETS[args.hardware]
         if args.concurrency is not None:
-            from dataclasses import replace
             hw = replace(hw, concurrent_jobs_per_gpu=max(1, int(args.concurrency)))
+        bpol = BudgetPolicy(
+            total_search_gpu_seconds=float(args.budget_gpu_seconds),
+            budget_window_seconds=float(args.budget_window_seconds),
+            min_exploration_gpu_frac=float(args.exploration_floor_frac),
+            max_ai_trial_gpu_frac=float(args.ai_trial_frac),
+            reserve_ai_review_room=(not bool(args.no_ai_review)),
+            review_trigger_new_evals=max(1, int(args.review_every_evals)),
+            review_trigger_hours=max(0.05, float(args.review_every_hours)),
+        )
         cfg = EverEvoConfig(
             workspace_dir=str(args.workspace),
             journal_mode=args.journal_mode,
+            budget=bpol,
             researcher=ResearcherConfig(mode=args.researcher_mode, base_url=args.base_url, model_id=args.model_id),
             hardware=hw,
             default_steps=args.steps,
             default_batch_size=args.batch_size,
         )
-        # Strictly reject scripted proposals in live journals & non-loopback researcher endpoints!
+        # Validate mode, immutable policy, AND discovery evaluation contract BEFORE overwriting config on disk!
         cfg.validate_mode_compatibility()
-        cfg.save()
         st = EverEvoStore(cfg.db_path(), journal_mode=args.journal_mode)
+        eval_contract = build_eval_protocol_contract(
+            split=args.split,
+            steps=args.steps,
+            batch_size=args.batch_size,
+            eval_n=args.eval_n,
+            arena_mix=cfg.arena_mix,
+            precision="bf16_amp" if str(args.device).startswith("cuda") else "fp32",
+        )
+        st.verify_or_bind_eval_contract(eval_contract)
+        st.verify_or_bind_config_hash(cfg.immutable_policy_sha256())
+        cfg.save()
         res = run_continuous_campaign(
             st, cfg, max_rounds=args.rounds, device_str=args.device,
             steps=args.steps, batch_size=args.batch_size, eval_n=args.eval_n, dim=args.dim, split=args.split,

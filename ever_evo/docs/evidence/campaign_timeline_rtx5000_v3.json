@@ -1,0 +1,287 @@
+{
+  "search_only_run": true,
+  "discovery_eval_contract": {
+    "arena_mix": "v5_reasoning",
+    "batch_size": 32,
+    "eval_n": 8,
+    "eval_protocol_version": "ever_evo_eval_v2_ref_scorer",
+    "optimizer": "adamw_wd0.01_clip1.0",
+    "precision": "bf16_amp",
+    "protocol_fingerprint": "5d0ddd751780deb61225178fd0edaa3b941a2ddc96fab50603f058054c9a7179",
+    "split": "smoke",
+    "steps": 15,
+    "world_policy": "ever_evo_disjoint_v2"
+  },
+  "rounds_completed": [
+    {
+      "round": 1,
+      "enqueued": 4,
+      "completed_jobs": 4,
+      "failed_jobs": 0,
+      "worker_slots": 2,
+      "pool_mode": "subprocess_pool",
+      "worker_failures": [],
+      "ai_cycle_status": "not_triggered",
+      "solo_retimed": [
+        "solo_r001_2a9b64d50d"
+      ]
+    },
+    {
+      "round": 2,
+      "enqueued": 5,
+      "completed_jobs": 5,
+      "failed_jobs": 0,
+      "worker_slots": 2,
+      "pool_mode": "subprocess_pool",
+      "worker_failures": [],
+      "ai_cycle_status": "not_triggered",
+      "solo_retimed": [
+        "solo_r002_bdfb71cfda"
+      ]
+    }
+  ],
+  "worker_slots": [
+    {
+      "worker_id": "worker_gpu0_c0",
+      "device": "cuda:0",
+      "physical_gpu_slot": 0
+    },
+    {
+      "worker_id": "worker_gpu0_c1",
+      "device": "cuda:0",
+      "physical_gpu_slot": 0
+    }
+  ],
+  "proposal_source_counts": {
+    "component_composition": 1,
+    "multiseed_confirmation": 1,
+    "primitive_scratch": 2,
+    "shuffled_prior_ctrl": 1,
+    "structural_mutation": 3,
+    "unrelated_crossover": 1
+  },
+  "device_timeline": [
+    {
+      "job_id": "exp_r001_p00_primitive_scratch_s6101",
+      "worker_id": "worker_gpu0_c1",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797976376.1398,
+      "finished_epoch": 1797976383.4932,
+      "duration_s": 7.3534,
+      "actual_gpu_s": 7.3407
+    },
+    {
+      "job_id": "exp_r001_p01_structural_mutation_s6101",
+      "worker_id": "worker_gpu0_c0",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797976376.1488,
+      "finished_epoch": 1797976386.0203,
+      "duration_s": 9.8715,
+      "actual_gpu_s": 9.8607
+    },
+    {
+      "job_id": "exp_r001_p02_structural_mutation_s6101",
+      "worker_id": "worker_gpu0_c1",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797976383.5319,
+      "finished_epoch": 1797976391.0804,
+      "duration_s": 7.5485,
+      "actual_gpu_s": 7.5386
+    },
+    {
+      "job_id": "exp_r001_p03_component_composition_s6101",
+      "worker_id": "worker_gpu0_c0",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797976386.0593,
+      "finished_epoch": 1797976394.0504,
+      "duration_s": 7.9911,
+      "actual_gpu_s": 7.9803
+    },
+    {
+      "job_id": "solo_r001_2a9b64d50d",
+      "worker_id": "worker_gpu0_c0",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797976395.1329,
+      "finished_epoch": 1797976396.5136,
+      "duration_s": 1.3808,
+      "actual_gpu_s": 0.8732
+    },
+    {
+      "job_id": "cfm_r002_0_2a9b64d5_s6102",
+      "worker_id": "worker_gpu0_c1",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797976397.5303,
+      "finished_epoch": 1797976405.2222,
+      "duration_s": 7.6919,
+      "actual_gpu_s": 7.6747
+    },
+    {
+      "job_id": "exp_r002_p00_primitive_scratch_s6101",
+      "worker_id": "worker_gpu0_c0",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797976397.552,
+      "finished_epoch": 1797976405.7448,
+      "duration_s": 8.1928,
+      "actual_gpu_s": 8.1818
+    },
+    {
+      "job_id": "exp_r002_p01_shuffled_prior_ctrl_s6101",
+      "worker_id": "worker_gpu0_c1",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797976405.2348,
+      "finished_epoch": 1797976412.5153,
+      "duration_s": 7.2806,
+      "actual_gpu_s": 7.2716
+    },
+    {
+      "job_id": "exp_r002_p02_structural_mutation_s6101",
+      "worker_id": "worker_gpu0_c0",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797976405.7588,
+      "finished_epoch": 1797976412.5975,
+      "duration_s": 6.8387,
+      "actual_gpu_s": 6.8214
+    },
+    {
+      "job_id": "exp_r002_p03_unrelated_crossover_s6101",
+      "worker_id": "worker_gpu0_c1",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797976412.5277,
+      "finished_epoch": 1797976418.3438,
+      "duration_s": 5.8161,
+      "actual_gpu_s": 5.8083
+    },
+    {
+      "job_id": "solo_r002_bdfb71cfda",
+      "worker_id": "worker_gpu0_c0",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797976419.3995,
+      "finished_epoch": 1797976420.898,
+      "duration_s": 1.4984,
+      "actual_gpu_s": 0.9513
+    }
+  ],
+  "queue": {
+    "completed": 11,
+    "total": 11
+  },
+  "budget": {
+    "evolution": {
+      "n_charges": 3,
+      "reserved_gpu_s": 23.94,
+      "actual_gpu_s": 19.9013,
+      "committed_gpu_s": 19.9013
+    },
+    "exploration": {
+      "n_charges": 5,
+      "reserved_gpu_s": 11.98,
+      "actual_gpu_s": 40.9021,
+      "committed_gpu_s": 40.9021
+    },
+    "validation": {
+      "n_charges": 1,
+      "reserved_gpu_s": 7.98,
+      "actual_gpu_s": 7.6747,
+      "committed_gpu_s": 7.6747
+    }
+  },
+  "budget_window": {
+    "budget_unit": "worker_lane_seconds",
+    "window_seconds": 86400.0,
+    "total_cap_lane_seconds": 36000.0,
+    "committed_lane_seconds": 68.4781,
+    "remaining_total_lane_seconds": 35931.5219,
+    "ai_cap_lane_seconds": 3600.0,
+    "ai_committed_lane_seconds": 0.0,
+    "ai_remaining_lane_seconds": 3600.0,
+    "non_ai_cap_lane_seconds": 36000.0,
+    "non_ai_committed_lane_seconds": 68.4781,
+    "exploration_committed_lane_seconds": 40.9021,
+    "reserve_ai_review_room": false,
+    "next_budget_available_in_seconds": 86354.27,
+    "physical_gpu_accounting": {
+      "worker_lane_seconds": 70.3026,
+      "physical_gpu_wall_seconds": 41.6032,
+      "estimated_physical_gpu_seconds": 41.6032
+    }
+  },
+  "solo_timings": {
+    "2a9b64d50d967c4c968aecd2b72d2b7f279101f5c0821d0de4ee334deb094b7a": {
+      "arch_id": "EE_2a9b64d50d96",
+      "attempt_id": "worker_gpu0_c0:a1:5f01e03e99",
+      "canonical_hash": "2a9b64d50d967c4c968aecd2b72d2b7f279101f5c0821d0de4ee334deb094b7a",
+      "concurrent_b1_ms_recorded": 2.0892,
+      "concurrent_train_tps_recorded": 10622.56,
+      "contention_b1_ratio": 1.7091,
+      "device_assigned": "cuda:0",
+      "device_str": "cuda:0",
+      "loaded_checkpoint": true,
+      "measure_seconds": 0.6785,
+      "physical_gpu_slot": 0,
+      "retime_kind": "checkpoint_solo_after_warmup",
+      "retrained": false,
+      "seconds": 0.8732,
+      "setup_seconds": 0.1947,
+      "solo_batch1_decode_ms_per_tok": 1.2224,
+      "solo_infer_tokens_per_second": 30182.99,
+      "stable": true,
+      "worker_id": "worker_gpu0_c0"
+    },
+    "bdfb71cfdad7bf8d0d94d346650c244fc07369d1c1f376cfe9d6ad1eaa3ab12a": {
+      "arch_id": "EE_bdfb71cfdad7",
+      "attempt_id": "worker_gpu0_c0:a1:55d1ce68c5",
+      "canonical_hash": "bdfb71cfdad7bf8d0d94d346650c244fc07369d1c1f376cfe9d6ad1eaa3ab12a",
+      "concurrent_b1_ms_recorded": 2.0584,
+      "concurrent_train_tps_recorded": 8979.68,
+      "contention_b1_ratio": 1.5523,
+      "device_assigned": "cuda:0",
+      "device_str": "cuda:0",
+      "loaded_checkpoint": true,
+      "measure_seconds": 0.7542,
+      "physical_gpu_slot": 0,
+      "retime_kind": "checkpoint_solo_after_warmup",
+      "retrained": false,
+      "seconds": 0.9513,
+      "setup_seconds": 0.1971,
+      "solo_batch1_decode_ms_per_tok": 1.326,
+      "solo_infer_tokens_per_second": 27155.23,
+      "stable": true,
+      "worker_id": "worker_gpu0_c0"
+    }
+  },
+  "paused": false,
+  "draining": false
+}

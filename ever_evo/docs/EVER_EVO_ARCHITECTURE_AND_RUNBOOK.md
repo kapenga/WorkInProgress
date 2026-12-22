@@ -1,16 +1,31 @@
 # NM Labs Ever_Evo -- Architecture, Migration Notes, Evidence Trail & Operations Runbook
 
-**Status:** Second-pass hardened permanent evolutionary research infrastructure (`ever_evo_v2`, resolving all 9 findings + historical attribution issues from Astra's independent v1 launch review `ever_evo_review.md`), built in isolated `ever_evo/` paths inside `igma` and packaged standalone in `WorkInProgress/ever_evo/`. **Continuous production launch on 4x H200 and all reserved holdout evaluations remain strictly on hold pending Astra's independent v2 re-review.** Existing Evo3-Evo10 scripts, live H200 Evo10 discovery, DeepSeek service configuration, and reserved holdouts (`evo8/final_test`, `evo10/transfer_test`, `host_evo6_middle`) were left completely untouched.
+**Status:** Third-pass hardened permanent evolutionary research infrastructure (`ever_evo_v3`, resolving all 10 P1/P2 findings from Astra's independent v2 launch review `ever_evo_v2_review.md` on top of all 9 v1 fixes), built in isolated `ever_evo/` paths inside `igma` and packaged standalone in `WorkInProgress/ever_evo/`. **Continuous production launch on 4x H200 and all reserved holdout evaluations remain strictly on hold pending Astra's independent v3 re-review.** Existing Evo3-Evo10 scripts, live H200 Evo10 discovery, DeepSeek service configuration, and reserved holdouts (`evo8/final_test`, `evo10/transfer_test`, `host_evo6_middle`) were left completely untouched.
 
 ---
 
 ## 1. Source Revisions & Review Fixes Verified
 
-- `igma`: `neon/hilbert-v28` (v1 base `d9c165c` -> v2 hardening commit)
-- `igma-mechanisms`: `ecdf324` (`codex/hilbert-mechanisms`) -- read-only review & unchanged `scripts/check_ever_evo_review.py`
-- `WorkInProgress`: `main` (v1 base `011ccc0` -> v2 standalone package)
+- `igma`: `neon/hilbert-v28` (v1 `d9c165c` -> v2 `81289cb`/`3c6cba3` -> v3 hardening commit)
+- `igma-mechanisms`: read-only review & unchanged `scripts/check_ever_evo_review.py` + `scripts/check_ever_evo_v2_review.py`
+- `WorkInProgress`: `main` (v1 `011ccc0` -> v2 `18c5104`/`1922cc2` -> v3 standalone package)
 
-### Summary of All 9 Astra Launch-Review Fixes + Historical Attributions
+### Summary of All 10 Astra v2 Launch-Review Fixes (v3)
+
+| # | Severity | Astra v2 Finding | Ever_Evo v3 Fix & Verification |
+|---|---|---|---|
+| 1 | P1 | Incompatible protocols merged into confirmations & cross-family promotion | Added `build_eval_protocol_contract` + `store.verify_or_bind_eval_contract` (frozen BEFORE any write; `mixed` blocks smoke->dev with `ValueError`), grouped archive & miner strictly by `(canonical_hash/arch_id, protocol_fingerprint)`, verified protocol + promotion-policy parity & per-host frozen graph hashes in `_collect_prior_validated_host_rows` & `evaluate_validation_batch` (`cross_protocol`: `smoke=validated_specialist`, `dev=validated_specialist`, `families=["hilbert_evo5"]`), and moved `cfg.save()` after compatibility checks in `cli.py` |
+| 2 | P1 | Failed leader blocked all subsequent confirmations | Queried `stable_only=False` in `build_measured_population_archive` to preserve failed seeds as terminal evidence; quarantined any arch with failed seeds into `unstable_entries` out of `entries`/`niches`; filtered attempted contracts (`include_failed=True`) BEFORE applying `max_promote` (`unstable`: `4` confirmations across rounds 2-5, `failed_still_leads=false`, `leader_q=0.3`) |
+| 3 | P1 | Dormant candidates & controls entered ordinary parent pool | Separated evidence visibility from selection eligibility via `is_eligible_discovery_row` (excluding `ai_trial`, `candidate`, `matched_control`, `ablation`, `retime_solo`, `neural_mechanic:*`, and `cycle_id != ""` from breeding/priors/confirmation while keeping all rows searchable via `ResearchToolbox`; `dormant`: `eligible=[]`, `first_parent=null`) |
+| 4 | P1 | Parent links broke & shared founders evaded cap | Resolved BOTH `arch_id` and full `canonical_hash` in `miner.trace_ancestry` (`6/6` = 100% resolved); enforced `select_parents_with_ancestry_cap` across EVERY contributing founder without dropping the cap (`shared=4 <= limit=4`), with guaranteed per-niche slots (`overall`, `fast`, `compact_state`, `retrieval`) and independent `primitive_scratch` backfill; carried actual base `host_id` on mutations and recorded `recipient_host`/`donor_host` on crossovers |
+| 5 | P1 | Two transaction gaps changed history on restart | Committed round reservations + job enqueues + `proposal_source_counts` + `rng_state` + `round_manifest` snapshot inside ONE SQLite transaction (`round_crash`: `queued_before_crash=0`, `clean=resume=9`, `missing=0`, `extra=0`); committed `register_blueprint` + `upsert_hypothesis` + `reserve_budget_batch` + `update_cycle(validated)` inside ONE SQLite transaction (`cycle_crash`: `before="critiqued"`, `resume="completed"`, `jobs=4`, `errors=[]`) |
+| 6 | P1 | Worker failures discarded & hung children blocked `communicate()` | Replaced unbounded `communicate()` with temp-file-backed bounded polling + timeout termination + immediate `reclaim_worker_leases`; skipped empty launches (`count_runnable_jobs == 0`); surfaced partial failures & raised `RuntimeError` visibly when no healthy workers remain (`exit`: `blocked` with stderr); reconciled terminal batch job IDs after every round |
+| 7 | P1 | Malformed researcher reply crash-looped & critic outage reset tokens | Validated field types/ranges (`bypass_node_idx`, `reuse_blueprint_version`, `cited_exp_ids`) and frozen packet membership before conversions, durably rejecting malformed cycles (`malformed`: `attempts=["rejected", "rejected"]`, `db="rejected"`); resumed `queued` cycles from persisted `proposal` & cumulative `token_cost` without re-calling Proposer (`outage`: `returned_tokens=26214 == accounted=26214 <= cap=32768`) |
+| 8 | P1 | Review timing & retry admission conflicted with budget | Exposed budget & review cadence flags in `cli.py` and `start_ever_evo.sh`; explicitly defined `budget_unit="worker_lane_seconds"` alongside `physical_gpu_seconds_summary()` and `next_budget_available_in_seconds`; set default `review_trigger_new_evals=24`, `review_trigger_budget_frac=0.25`, and `reserve_ai_review_room=True` (`trigger`: `reviews=2`, `jobs=80`, `gpu_seconds=36000.0`); persisted `active_budget_policy` so `fail_job` and `lease_next_job` re-check all rolling caps on retries (`retry`: `committed=10.0 == ai_cap`, `leased_again=false`) |
+| 9 | P2 | Equivalent wrapped vs expanded graphs got different hashes | Added `EverEvoGraph.executable_hash` (fully lowered primitive graph preserving dims/ops/bounds/inits/ports/delays/access mode) as `canonical_hash`, retaining `representation_hash` for provenance (`aliases`: `same_hash=true`, `logit_diff=0.0`, `nodes=[6, 11]`) |
+| 10 | P2 | Solo timing & strategy comparisons incomplete | Added `retime_checkpoint_solo` loading trained finalist checkpoints without retraining (reporting warmup-separated solo inference tok/s, batch-1 decode ms/tok, setup vs train seconds, and contention ratio); kept `primitive_scratch` 100% unweighted and added true conditional pair-transition `markov_guided` vs equal-cost `shuffled_prior_ctrl` arms |
+
+### Summary of All 9 Earlier Astra v1 Launch-Review Fixes (Preserved & Re-Verified in v3)
 
 | # | Astra Finding | Ever_Evo v2 Fix & Verification |
 |---|---|---|
@@ -178,19 +193,20 @@ CUDA_VISIBLE_DEVICES=4 python -u scripts/run_ever_evo.py bench-gpu --concurrenci
 ## 9. Honest Verification Accounting
 
 - **What actually ran:**
-  - Full `tests/test_ever_evo.py` (`10/10 OK`: all positive checks + all negative tests + v2 regression tests for all 9 Astra findings & historical attributions).
-  - Astra's unchanged `scripts/check_ever_evo_review.py` against `WorkInProgress/ever_evo` (`exit 0`, all 9 findings verified green).
+  - Full `tests/test_ever_evo.py` (`12/12 OK`: all positive checks, all negative tests, v2 regressions, v3 P1/P2 regressions, AND Astra's requested bounded 4-GPU fault campaign covering automatic review completion, 1 failed scientific seed, 1 child process exit, 1 interrupted critic, and 1 mid-transaction restart).
+  - BOTH unchanged Astra diagnostics against `WorkInProgress/ever_evo`:
+    - `scripts/check_ever_evo_v2_review.py` (`exit 0`, all 13/13 probes passing: `mixed` blocked, `unstable` 4 confirmations / `failed_still_leads=false`, `ancestry` 6/6 resolved & `shared=4 <= 4`, `retry` `committed=10.0` & `leased_again=false`, `trigger` 2 reviews in 36,000s, `exit` blocked cleanly, `cycle_crash` atomic rollback & resume, `malformed` durably rejected, `dormant` excluded from parents, `outage` exact 26,214 tokens, `cross_protocol` `dev=validated_specialist` without cross-protocol merge, `aliases` `same_hash=true`, `round_crash` `missing=0, extra=0`).
+    - `scripts/check_ever_evo_review.py` (`exit 0`, all v1 invariants preserved including `0/19` scorer parity, `mismatched_proposals=0` with automatic review firing cleanly in both `[5]` and `[1, 4]`, and `240/300` unique proposals / `107` unique structural mutations).
   - Full real Evo8 archive import reconciliation (`25,380` rows / `413` complete dev R2 / `26` sealed holdout files excluded) and top-10 ancestry audit (`1` effective lineage, shared crossover `293867eb` & `252a4327`).
   - **Genuine Live Local DeepSeek Two-Pass Proposal Through Production Validator** ([live_deepseek_proposal_v2.json](evidence/live_deepseek_proposal_v2.json)): tested against the real work server (`deepseek-ai/DeepSeek-V4.1-Flash-1017` via tunneled `http://127.0.0.1:8080/v1`, remote `localhost:8001`):
     - `probe-endpoint`: `reachable=True`, `json_mode_ok=True`, `used_json_fallback=False`, `4.8s`.
     - Two-pass cycle (`Proposer -> Fresh-Context Critic -> validate_research_proposal`) on disposable Evo8 dev data (`413` R2 archs, `26` sealed excluded): **`status="validated"`, `verdict="approve"`, `valid=True, errors=[]`, `27s`, `12,349` total tokens (`6,309` Proposer + `6,040` Critic)**.
     - Proposed `bp_mined_gated_add_rmsnorm_delay1_v1` (`gated_add[rand_small]` lag-1 self-loop + `rmsnorm[ones]`), cited 5 verified dev `exp_id`s, honestly flagged single-family ancestry & 4.45x capacity confound, compiled cleanly into `gru_internal_reg` (`6N/8E -> 7N/10E`), froze `trial_contract` on disjoint `world_seed_offset=1901000`, and atomically reserved 4 `ai_trial` budget charges.
-    - Testing live caught an operational prompt-size issue (initial uncompacted evidence packet was `12,326` prompt tokens/pass and tripped the original `8,192` cap) and a contract-alignment issue (proposer invented a 5-arm prose protocol); compacting the packet (`~5.1k` prompt tokens/pass), adding `SCHEDULER_EXECUTION_CONTRACT_V2`, and raising default `max_ai_tokens_per_review` to `32,768` fixed both cleanly.
-  - Complete CLI `demo-offline` 2-cycle run on CPU + disposable RTX 5000 Ada `bench-gpu` (`1 vs 2 vs 3`), `c=2` subprocess-pool production campaign timeline (`9/9` jobs, `0` failures), and RTX 5000 Ada `probe-feedback` runs (`1,800`-step causal aggregate interventions + v2 in-eval BSP `sham_max_abs_logit_diff=0.0` verification).
+  - Complete CLI `demo-offline` 2-cycle run on CPU + disposable RTX 5000 Ada `bench-gpu` (`1 vs 2 vs 3`), `c=2` subprocess-pool production campaign timeline (`campaign_timeline_rtx5000_v2.json` + v3 checkpoint-based solo re-timing & subprocess supervision verification `campaign_timeline_rtx5000_v3.json`), and RTX 5000 Ada `probe-feedback` runs (`1,800`-step causal aggregate interventions + v2 in-eval BSP `sham_max_abs_logit_diff=0.0` verification).
 - **What was simulated:**
   - Offline Neural Mechanic reasoning (`ScriptedResearcherClient`, strictly blocked from `journal_mode='live'`) and the isolated multi-host promotion fixture (`is_fixture=True`).
-  - 4-device multi-GPU work-stealing unit test (`test_07`) using simulated device ordinals on a 1-GPU laptop.
-- **What remains unverified pending H200 / Astra v2 re-review:**
+  - 4-device multi-GPU work-stealing and integrated fault campaign (`test_07`, `test_12`) using simulated device ordinals on a 1-GPU laptop.
+- **What remains unverified pending H200 / Astra v3 re-review:**
   - Disposable 4-GPU H200 concurrency calibration (`bench-gpu` & short 4-GPU campaign timeline on physical H200 slots `4,5,6,7`).
   - Importing the completed H200 Evo10 `runs/h200_evo10_interface_v3` dev run (live run untouched).
   - Optional full 1,800-step v2 in-eval BSP intended-slot counting on H200.

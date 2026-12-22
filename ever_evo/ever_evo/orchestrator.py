@@ -18,6 +18,7 @@ Fixes ALL launch blockers from Astra's independent review:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import json
 from pathlib import Path
 import random
@@ -31,7 +32,9 @@ from ever_evo.config import (
     PromotionPolicy,
     ResearcherConfig,
     allocate_ever_evo_seed_offset,
+    build_eval_protocol_contract,
     canonical_sha256,
+    protocol_fingerprint_from_dict,
     validate_derived_seeds_disjoint,
 )
 from ever_evo.db import EverEvoStore, utc_now
@@ -41,6 +44,7 @@ from ever_evo.evolution import (
     compute_eval_contract_sha256,
     select_multiseed_confirmation_candidates,
 )
+import ever_evo.executor as ex
 from ever_evo.executor import (
     build_matched_capacity_control_graph,
     evaluate_validation_batch,
@@ -124,11 +128,18 @@ def _collect_prior_validated_host_rows(
     exclude_cycle_id: str,
     current_target_host: str,
     planned_seeds: list[int],
-) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Gather prior completed matched trial rows on OTHER hosts for multi-host generalization evidence!"""
+    current_protocol_fingerprint: str,
+    current_promotion_policy_sha: str,
+) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, str]]]:
+    """Gather prior completed matched trial rows on OTHER hosts ONLY when protocol & promotion policy match!
+
+    Also returns `per_host_expected_hashes` so each prior host is validated against its OWN frozen
+    candidate & control graphs. Never merges smoke rows into dev trials!
+    """
     extra_hosts: list[str] = []
     extra_cand: list[dict[str, Any]] = []
     extra_ctrl: list[dict[str, Any]] = []
+    per_host_hashes: dict[str, dict[str, str]] = {}
     for c in store.list_cycles():
         if c["cycle_id"] == exclude_cycle_id or c["status"] != "completed":
             continue
@@ -137,6 +148,14 @@ def _collect_prior_validated_host_rows(
             continue
         if [int(s) for s in (tc.get("planned_seeds") or [])] != planned_seeds:
             continue
+        # Strict protocol & comparison-policy compatibility check (blocks smoke + dev cross-protocol merge!)
+        prior_proto = tc.get("protocol") if isinstance(tc.get("protocol"), dict) and tc["protocol"] else tc
+        prior_pf = protocol_fingerprint_from_dict(prior_proto)
+        if prior_pf != str(current_protocol_fingerprint):
+            continue
+        prior_pol_sha = canonical_sha256(tc.get("promotion_policy") or {})
+        if prior_pol_sha != str(current_promotion_policy_sha):
+            continue
         c_hosts = [h for h in (tc.get("target_hosts") or []) if h != current_target_host]
         if not c_hosts:
             continue
@@ -144,12 +163,16 @@ def _collect_prior_validated_host_rows(
         cand_p = [j["result"] for j in jobs_p if j["status"] == "completed" and j["payload"].get("role") == "candidate"]
         ctrl_p = [j["result"] for j in jobs_p if j["status"] == "completed" and j["payload"].get("role") == "matched_control"]
         if cand_p and ctrl_p:
+            c_hash = str((tc.get("candidate_graph") or {}).get("canonical_hash") or "")
+            b_hash = str((tc.get("control_graph") or {}).get("canonical_hash") or "")
             for h in c_hosts:
                 if h not in extra_hosts:
                     extra_hosts.append(h)
+                if c_hash and b_hash:
+                    per_host_hashes[h] = {"candidate": c_hash, "control": b_hash}
             extra_cand.extend(cand_p)
             extra_ctrl.extend(ctrl_p)
-    return extra_hosts, extra_cand, extra_ctrl
+    return extra_hosts, extra_cand, extra_ctrl, per_host_hashes
 
 
 def run_research_cycle(
@@ -210,14 +233,16 @@ def run_research_cycle(
         return cyc
 
     # ------------------------------------------------------------------
-    # Stage 1: Two-Pass Local Neural Mechanic (+ Bounded Revision Loop!)
+    # Stage 1: Two-Pass Local Neural Mechanic (+ Cumulative Outage Resume!)
     # ------------------------------------------------------------------
     if cyc["status"] == "queued":
         pkt = cyc["evidence_snapshot"]
-        proposal: dict[str, Any] = {}
-        critique: dict[str, Any] = {}
-        pass_logs: list[dict[str, Any]] = []
-        total_tokens = 0
+        # Resume strictly from persisted proposer reply & cumulative token ledger (NEVER regenerate or forget tokens!)
+        proposal: dict[str, Any] = dict(cyc.get("proposal") or {})
+        critique: dict[str, Any] = dict(cyc.get("critique") or {})
+        prev_tc = dict(cyc.get("token_cost") or {})
+        pass_logs: list[dict[str, Any]] = list(prev_tc.get("passes") or [])
+        total_tokens = int(prev_tc.get("total_tokens", 0))
         last_err = ""
         model_used = str(cyc["model_id"])
 
@@ -225,27 +250,37 @@ def run_research_cycle(
             try:
                 revision_feedback: dict[str, Any] | None = None
                 for rev_idx in range(max(0, int(cfg.budget.max_ai_revisions)) + 1):
-                    if total_tokens > int(cfg.budget.max_ai_tokens_per_review):
-                        raise ValueError(f"token budget exceeded before pass: {total_tokens} > {cfg.budget.max_ai_tokens_per_review}")
-                    prop_payload: dict[str, Any] = {
-                        "evidence_packet": pkt,
-                        "target_dim": int(target_dim),
-                        "cycle_id": cycle_id,
-                        "revision_index": rev_idx,
-                    }
-                    if revision_feedback is not None:
-                        prop_payload["prior_proposal"] = proposal
-                        prop_payload["critic_revision_feedback"] = revision_feedback
+                    # Reuse saved proposal on resume after a critic outage (zero duplicate proposer call!)
+                    need_proposer = not (rev_idx == 0 and revision_feedback is None and bool(proposal))
+                    if need_proposer:
+                        if total_tokens >= int(cfg.budget.max_ai_tokens_per_review):
+                            raise ValueError(
+                                f"token budget exceeded before proposer pass: {total_tokens} >= {cfg.budget.max_ai_tokens_per_review}"
+                            )
+                        prop_payload: dict[str, Any] = {
+                            "evidence_packet": pkt,
+                            "target_dim": int(target_dim),
+                            "cycle_id": cycle_id,
+                            "revision_index": rev_idx,
+                        }
+                        if revision_feedback is not None:
+                            prop_payload["prior_proposal"] = proposal
+                            prop_payload["critic_revision_feedback"] = revision_feedback
 
-                    proposal, u1 = client.chat_json(NEURAL_MECHANIC_SYSTEM_PROMPT, prop_payload)
-                    t1 = int((u1 or {}).get("total_tokens", 0))
-                    total_tokens += t1
-                    model_used = str((u1 or {}).get("model_id") or model_used)
-                    pass_logs.append({"role": "proposer", "rev": rev_idx, "usage": u1})
+                        proposal, u1 = client.chat_json(NEURAL_MECHANIC_SYSTEM_PROMPT, prop_payload)
+                        t1 = int((u1 or {}).get("total_tokens", 0))
+                        total_tokens += t1
+                        model_used = str((u1 or {}).get("model_id") or model_used)
+                        pass_logs.append({"role": "proposer", "rev": rev_idx, "usage": u1})
 
                     if proposal.get("action") == "abstain":
                         critique = {"verdict": "abstain", "identified_confounders": [], "cheaper_falsification_test": "none"}
                         break
+
+                    if total_tokens >= int(cfg.budget.max_ai_tokens_per_review):
+                        raise ValueError(
+                            f"token budget exceeded before critic pass: {total_tokens} >= {cfg.budget.max_ai_tokens_per_review}"
+                        )
 
                     # Fresh-context critic pass (zero proposer scratchpad!)
                     critique, u2 = client.chat_json(
@@ -257,7 +292,6 @@ def run_research_cycle(
                     pass_logs.append({"role": "critic", "rev": rev_idx, "usage": u2, "verdict": critique.get("verdict")})
 
                     if critique.get("verdict") == "revise" and rev_idx < int(cfg.budget.max_ai_revisions):
-                        # Only attempt revision if token budget has headroom; otherwise preserve proposal & critique cleanly!
                         if total_tokens >= int(cfg.budget.max_ai_tokens_per_review):
                             break
                         revision_feedback = critique
@@ -288,12 +322,12 @@ def run_research_cycle(
                     proposal=proposal,
                     critique=critique,
                     validation={"endpoint_deferred": str(exc)},
-                    token_cost={"passes": pass_logs, "total_tokens": total_tokens},
+                    token_cost={"passes": pass_logs, "total_tokens": total_tokens, "n_passes": len(pass_logs)},
                 )
                 return store.get_cycle(cycle_id)  # type: ignore[return-value]
             except Exception as exc:
                 last_err = str(exc)
-                if total_tokens > int(cfg.budget.max_ai_tokens_per_review):
+                if total_tokens >= int(cfg.budget.max_ai_tokens_per_review):
                     break
         if last_err:
             store.update_cycle(
@@ -303,7 +337,7 @@ def run_research_cycle(
                 proposal=proposal,
                 critique=critique,
                 validation={"valid": False, "errors": [f"malformed_or_failed_response:{last_err}"]},
-                token_cost={"passes": pass_logs, "total_tokens": total_tokens},
+                token_cost={"passes": pass_logs, "total_tokens": total_tokens, "n_passes": len(pass_logs)},
             )
             return store.get_cycle(cycle_id)  # type: ignore[return-value]
 
@@ -311,7 +345,7 @@ def run_research_cycle(
         return cyc
 
     # ------------------------------------------------------------------
-    # Stage 2: Strict Approval + Deterministic Validation + Atomic Budget Reserve
+    # Stage 2: Strict Approval + Safe Validation + SINGLE ATOMIC DB COMMIT!
     # ------------------------------------------------------------------
     if cyc["status"] == "critiqued":
         proposal = cyc["proposal"]
@@ -328,18 +362,25 @@ def run_research_cycle(
         )
         est_total_gpu_s = eff_est_per_job * n_trial_jobs
 
-        val = validate_research_proposal(
-            store,
-            proposal,
-            campaign_policy=cfg.campaign,
-            budget_policy=cfg.budget,
-            estimated_trial_gpu_s=est_total_gpu_s,
-            token_usage_total=tok_tot,
-            target_dim=target_dim,
-        )
+        try:
+            val = validate_research_proposal(
+                store,
+                proposal,
+                campaign_policy=cfg.campaign,
+                budget_policy=cfg.budget,
+                estimated_trial_gpu_s=est_total_gpu_s,
+                token_usage_total=tok_tot,
+                target_dim=target_dim,
+                evidence_snapshot=cyc.get("evidence_snapshot"),
+            )
+        except Exception as exc:
+            val = {
+                "valid": False,
+                "abstained": False,
+                "errors": [f"validation_exception:{type(exc).__name__}:{exc}"],
+            }
 
         # Require EXPLICIT `verdict == "approve"` from Fresh-Context Critic!
-        # `"revise"`, `"reject"`, `"abstain"`, or unknown verdicts NEVER proceed to trials!
         crit_verdict = str((critique or {}).get("verdict", "")).strip().lower()
         if not val.get("abstained") and crit_verdict != "approve":
             val["valid"] = False
@@ -357,15 +398,16 @@ def run_research_cycle(
             )
             return store.get_cycle(cycle_id)  # type: ignore[return-value]
 
-        # Allocate strictly disjoint Ever_Evo seed namespace & validate BEFORE freezing contract!
+        # Prepare ALL contract artifacts strictly in memory (ZERO DB writes until single atomic tx below!)
         world_seed_off = allocate_ever_evo_seed_offset(split, slot_index=cycle_index)
         validate_derived_seeds_disjoint(split, world_seed_off)
 
         target_host = str(proposal["target_host"])
         host_g = make_internal_register_recurrent_host(target_host, dim=target_dim)
         cand_g = EverEvoGraph.from_dict(val["candidate_graph"])
-
         action = str(proposal["action"])
+
+        bp_spec: BlueprintSpec | None = None
         if action == "request_ablation":
             bp_id = f"ablation_{proposal.get('ablation_kind', 'ablation')}_{cycle_id}"
             bp_ver = 1
@@ -375,44 +417,12 @@ def run_research_cycle(
         else:
             bp_spec = BlueprintSpec.from_dict(val["blueprint"])
             ctrl_g = build_matched_capacity_control_graph(cand_g, target_host=target_host, dim=target_dim, blueprint=bp_spec)
-            bp_id, bp_ver, _ = store.register_blueprint(
-                blueprint_id=bp_spec.blueprint_id,
-                version=bp_spec.version,
-                canonical_hash=bp_spec.canonical_hash,
-                name=bp_spec.name,
-                kind=bp_spec.kind,
-                status="experimental",
-                spec=bp_spec.to_dict(),
-                decision_key=f"register_exp:{cycle_id}:{bp_spec.canonical_hash[:12]}",
-                reason=f"Accepted for matched trial in {cycle_id}",
-                evidence_ids=list(proposal.get("cited_exp_ids") or []),
-                is_fixture=False,
-            )
+            bp_id = bp_spec.blueprint_id
+            bp_ver = bp_spec.version
             bp_hash = bp_spec.canonical_hash
             req_ext_ret = True
 
         hyp_id = f"hyp_{cycle_id}_{bp_hash[:10]}"
-        store.upsert_hypothesis(
-            hypothesis_id=hyp_id,
-            cycle_id=cycle_id,
-            canonical_blueprint_hash=bp_hash,
-            title=str(proposal["proposal_name"]),
-            status="experimental",
-            prediction={
-                "hypothesis_statement": proposal["hypothesis_statement"],
-                "strongest_competing_explanation": proposal["strongest_competing_explanation"],
-                "what_would_change_mind": proposal["what_would_change_mind"],
-                "expected_effect": proposal.get("expected_effect", {}),
-                "failure_criterion": proposal["failure_criterion"],
-                "cited_exp_ids": list(proposal.get("cited_exp_ids") or []),
-                "blueprint_id": bp_id,
-                "blueprint_version": bp_ver,
-                "target_host": target_host,
-                "action": action,
-            },
-            reopen=bool(val.get("reopening_dormant", False)),
-        )
-
         expected_job_ids: list[str] = []
         batch_charges: list[dict[str, Any]] = []
         for sd in unique_seeds:
@@ -428,6 +438,14 @@ def run_research_cycle(
                     "note": f"{cycle_id} {role} on {target_host} seed {sd}",
                 })
 
+        trial_proto = build_eval_protocol_contract(
+            split=split,
+            steps=int(steps),
+            batch_size=int(batch_size),
+            eval_n=int(eval_n),
+            arena_mix=cfg.arena_mix,
+            precision="bf16_amp" if str(device_str).startswith("cuda") else "fp32",
+        )
         trial_contract = {
             "cycle_id": cycle_id,
             "action": action,
@@ -443,7 +461,10 @@ def run_research_cycle(
             "batch_size": int(batch_size),
             "eval_n": int(eval_n),
             "split": split,
+            "arena_mix": cfg.arena_mix,
             "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION,
+            "protocol": trial_proto,
+            "protocol_fingerprint": trial_proto["protocol_fingerprint"],
             "world_seed_offset": int(world_seed_off),
             "graph_diff": _summarize_graph_diff(host_g, cand_g, ctrl_g),
             "candidate_graph": cand_g.to_dict(),
@@ -455,9 +476,50 @@ def run_research_cycle(
         }
         trial_contract["contract_sha256"] = canonical_sha256(trial_contract)
 
-        # Atomic batch budget reservation + cycle state transition in ONE SQLite transaction!
+        # SINGLE ATOMIC TRANSACTION: register_blueprint + upsert_hypothesis + reserve_budget_batch + update_cycle!
+        # Any crash or SystemExit inside rolls back ALL FOUR so resume restarts cleanly from `critiqued`!
         try:
             with store.tx() as conn:
+                if bp_spec is not None:
+                    reg_id, reg_ver, _ = store.register_blueprint(
+                        blueprint_id=bp_spec.blueprint_id,
+                        version=bp_spec.version,
+                        canonical_hash=bp_spec.canonical_hash,
+                        name=bp_spec.name,
+                        kind=bp_spec.kind,
+                        status="experimental",
+                        spec=bp_spec.to_dict(),
+                        decision_key=f"register_exp:{cycle_id}:{bp_spec.canonical_hash[:12]}",
+                        reason=f"Accepted for matched trial in {cycle_id}",
+                        evidence_ids=list(proposal.get("cited_exp_ids") or []),
+                        is_fixture=False,
+                        _conn=conn,
+                    )
+                    trial_contract["blueprint_id"] = reg_id
+                    trial_contract["blueprint_version"] = reg_ver
+                    bp_id, bp_ver = reg_id, reg_ver
+
+                store.upsert_hypothesis(
+                    hypothesis_id=hyp_id,
+                    cycle_id=cycle_id,
+                    canonical_blueprint_hash=bp_hash,
+                    title=str(proposal["proposal_name"]),
+                    status="experimental",
+                    prediction={
+                        "hypothesis_statement": proposal["hypothesis_statement"],
+                        "strongest_competing_explanation": proposal["strongest_competing_explanation"],
+                        "what_would_change_mind": proposal["what_would_change_mind"],
+                        "expected_effect": proposal.get("expected_effect", {}),
+                        "failure_criterion": proposal["failure_criterion"],
+                        "cited_exp_ids": list(proposal.get("cited_exp_ids") or []),
+                        "blueprint_id": bp_id,
+                        "blueprint_version": bp_ver,
+                        "target_host": target_host,
+                        "action": action,
+                    },
+                    reopen=bool(val.get("reopening_dormant", False)),
+                    _conn=conn,
+                )
                 store.reserve_budget_batch(batch_charges, budget_policy=cfg.budget, _conn=conn)
                 store.update_cycle(cycle_id, status="validated", validation=val, trial_contract=trial_contract, _conn=conn)
         except RuntimeError as exc:
@@ -551,25 +613,38 @@ def run_research_cycle(
         cand_rows = [j["result"] for j in jobs_c if j["status"] == "completed" and j["payload"].get("role") == "candidate"]
         ctrl_rows = [j["result"] for j in jobs_c if j["status"] == "completed" and j["payload"].get("role") == "matched_control"]
 
-        # Multi-host generalization accumulation across completed frozen trials for the same blueprint!
+        # Multi-host generalization accumulation across completed frozen trials on IDENTICAL protocol & policy!
         eval_contract = dict(tc)
+        cur_host = str(tc["target_hosts"][0])
+        per_host_expected_hashes: dict[str, dict[str, str]] = {
+            cur_host: {
+                "candidate": str((tc.get("candidate_graph") or {}).get("canonical_hash") or ""),
+                "control": str((tc.get("control_graph") or {}).get("canonical_hash") or ""),
+            }
+        }
+        cur_pf = protocol_fingerprint_from_dict(tc.get("protocol") if isinstance(tc.get("protocol"), dict) and tc["protocol"] else tc)
+        cur_pol_sha = canonical_sha256(tc.get("promotion_policy") or cfg.promotion.to_dict())
         all_cand = list(cand_rows)
         all_ctrl = list(ctrl_rows)
         if tc.get("action") != "request_ablation":
-            extra_hosts, extra_cand, extra_ctrl = _collect_prior_validated_host_rows(
+            extra_hosts, extra_cand, extra_ctrl, extra_hashes = _collect_prior_validated_host_rows(
                 store,
                 blueprint_hash=str(tc["blueprint_canonical_hash"]),
                 exclude_cycle_id=cycle_id,
-                current_target_host=str(tc["target_hosts"][0]),
+                current_target_host=cur_host,
                 planned_seeds=[int(s) for s in tc["planned_seeds"]],
+                current_protocol_fingerprint=cur_pf,
+                current_promotion_policy_sha=cur_pol_sha,
             )
             if extra_hosts:
                 eval_contract["target_hosts"] = sorted(set(tc["target_hosts"]) | set(extra_hosts))
-                # Multi-host contract validates per-host rows cleanly without cross-host hash collision
+                per_host_expected_hashes.update(extra_hashes)
                 eval_contract.pop("candidate_graph", None)
                 eval_contract.pop("control_graph", None)
                 all_cand.extend(extra_cand)
                 all_ctrl.extend(extra_ctrl)
+        eval_contract["per_host_expected_hashes"] = per_host_expected_hashes
+        eval_contract["protocol_fingerprint"] = cur_pf
 
         decision = evaluate_validation_batch(
             contract=eval_contract,
@@ -746,10 +821,13 @@ def render_research_journal(store: EverEvoStore, *, label: str = "") -> str:
     hdr_lbl = label or ("OFFLINE PLUMBING CHECK" if j_mode == "offline_demo" else "LIVE RESEARCH JOURNAL")
     src_counts = store.get_kv("proposal_source_counts", {}) or {}
     bsum = store.budget_summary()
-    total_gpu_s = sum(float(v.get("actual_gpu_s", 0.0)) for v in bsum.values())
+    total_lane_s = sum(float(v.get("actual_gpu_s", 0.0)) for v in bsum.values())
+    phys_s_info = store.physical_gpu_seconds_summary()
+    phys_gpu_s = float(phys_s_info.get("estimated_physical_gpu_seconds", total_lane_s))
     ee_exps = store.query_experiments(source_version="ever_evo", include_fixtures=False, include_sealed_holdouts=False)
     n_uniq_ee = len({r["canonical_hash"] for r in ee_exps})
-    uniq_per_gpu_hr = (n_uniq_ee / (total_gpu_s / 3600.0)) if total_gpu_s > 1e-6 else 0.0
+    uniq_per_phys_gpu_hr = (n_uniq_ee / (phys_gpu_s / 3600.0)) if phys_gpu_s > 1e-6 else 0.0
+    solo_timings = store.get_kv("solo_timings", {}) or {}
 
     lines: list[str] = [
         f"# NM Labs Ever_Evo -- Research Journal ({hdr_lbl})",
@@ -757,7 +835,7 @@ def render_research_journal(store: EverEvoStore, *, label: str = "") -> str:
         f"- **Journal Mode:** `{j_mode}` | **Updated (UTC):** `{utc_now()}` | **DB:** `{store.db_path.name}`",
         f"- **Queue Status:** `{store.queue_summary()}` | **Control Flags:** `paused={store.is_paused()}`, `drain={store.is_draining()}`",
         f"- **Experiment Counts (Measured Dev Only, Holdouts & Fixtures Excluded):** `{store.count_experiments(include_fixtures=False, include_sealed=False)}`",
-        f"- **Evolutionary Throughput:** unique Ever_Evo graphs=`{n_uniq_ee}`, actual GPU-s=`{total_gpu_s:.2f}`, unique graphs/GPU-hr=`{uniq_per_gpu_hr:.1f}`, proposal sources=`{src_counts}`",
+        f"- **Evolutionary Throughput:** unique Ever_Evo graphs=`{n_uniq_ee}`, worker-lane-s=`{total_lane_s:.2f}`, est physical GPU-s=`{phys_gpu_s:.2f}`, unique graphs/phys-GPU-hr=`{uniq_per_phys_gpu_hr:.1f}`, solo_retimed=`{len(solo_timings)}`, proposal sources=`{src_counts}`",
         "",
     ]
 
@@ -965,14 +1043,79 @@ def _should_trigger_review(store: EverEvoStore, cfg: EverEvoConfig, *, force: bo
     rs = dict(store.get_kv("review_state", {}) or {})
     last_evals = int(rs.get("last_review_eval_count", 0))
     last_epoch = float(rs.get("last_review_epoch", 0.0))
+    last_budget_s = float(rs.get("last_review_committed_s", 0.0))
     cur_evals = int(store.count_experiments(include_fixtures=False, include_sealed=False).get("total", 0))
     new_evals = max(0, cur_evals - last_evals)
+    if new_evals == 0:
+        return False
     elapsed_hr = (time.time() - last_epoch) / 3600.0 if last_epoch > 0.0 else 0.0
     if new_evals >= int(cfg.budget.review_trigger_new_evals):
         return True
-    if last_epoch > 0.0 and elapsed_hr >= float(cfg.budget.review_trigger_hours) and new_evals > 0:
+    if last_epoch > 0.0 and elapsed_hr >= float(cfg.budget.review_trigger_hours):
         return True
+    if not cfg.budget.allow_unbounded_budget and cfg.budget.total_search_gpu_seconds > 0.0:
+        bsum = store.budget_summary(window_seconds=cfg.budget.budget_window_seconds)
+        cur_committed = sum(float(v.get("committed_gpu_s", 0.0)) for v in bsum.values())
+        delta_frac = max(0.0, cur_committed - last_budget_s) / float(cfg.budget.total_search_gpu_seconds)
+        if delta_frac >= float(cfg.budget.review_trigger_budget_frac) and new_evals >= 4:
+            return True
     return False
+
+
+def _fit_affordable_round_batch(
+    store: EverEvoStore,
+    budget_policy: BudgetPolicy,
+    batch_charges: list[dict[str, Any]],
+    batch_jobs: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Select the maximal prefix of round jobs that fits cleanly within rolling caps (falling back to protected exploration!)."""
+    if not batch_jobs:
+        return [], []
+    if budget_policy.allow_unbounded_budget:
+        return batch_charges, batch_jobs
+
+    bsum = store.budget_summary(window_seconds=budget_policy.budget_window_seconds)
+    used_all = sum(float(v["committed_gpu_s"]) for v in bsum.values())
+    used_ai = float(bsum.get("ai_trial", {}).get("committed_gpu_s", 0.0))
+    used_exp = float(bsum.get("exploration", {}).get("committed_gpu_s", 0.0))
+    used_non_ai = used_all - used_ai
+    used_non_exp = used_all - used_exp
+    used_other = used_all - used_exp - used_ai
+    other_cap = float(
+        budget_policy.total_search_gpu_seconds
+        * max(0.0, 1.0 - budget_policy.min_exploration_gpu_frac - (budget_policy.max_ai_trial_gpu_frac if budget_policy.reserve_ai_review_room else 0.0))
+    )
+
+    sel_c: list[dict[str, Any]] = []
+    sel_j: list[dict[str, Any]] = []
+    for ch, bj in zip(batch_charges, batch_jobs):
+        cost = float(ch["reserved_gpu_s"])
+        bk = str(ch["bucket"])
+        if used_all + cost > float(budget_policy.total_search_gpu_seconds) + 1e-9:
+            continue
+        if bk != "ai_trial" and budget_policy.reserve_ai_review_room:
+            if used_non_ai + cost > budget_policy.non_ai_search_cap_gpu_seconds + 1e-9:
+                continue
+        if bk != "exploration":
+            if used_non_exp + cost > budget_policy.non_exploration_cap_gpu_seconds + 1e-9:
+                continue
+        if budget_policy.reserve_ai_review_room and bk not in ("exploration", "ai_trial"):
+            if used_other + cost > other_cap + 1e-9:
+                continue
+        sel_c.append(ch)
+        sel_j.append(bj)
+        used_all += cost
+        if bk == "exploration":
+            used_exp += cost
+        else:
+            used_non_exp += cost
+        if bk == "ai_trial":
+            used_ai += cost
+        else:
+            used_non_ai += cost
+        if bk not in ("exploration", "ai_trial"):
+            used_other += cost
+    return sel_c, sel_j
 
 
 def run_continuous_campaign(
@@ -994,18 +1137,33 @@ def run_continuous_campaign(
 ) -> dict[str, Any]:
     """Persistent (`max_rounds=0`) or bounded (`max_rounds>0`) asynchronous multi-GPU campaign.
 
-    Guarantees:
-      - Exact RNG state persistence across stop/resume (0 mismatched proposals between `[5]` and `[1, 4]`!).
-      - Resumes nonterminal research cycles FIRST before scheduling new ones.
-      - Uses genuine measured-parent evolution, unrelated crossover, multi-seed confirmation, persistent
-        niches, and deduplication by executable graph + eval contract.
-      - Dispatches across ALL configured device/lane workers via `MultiDeviceWorkerPool`.
-      - Honors `BudgetPolicy` review triggers (`review_trigger_new_evals`, `review_trigger_hours`),
-        AI 10% cap, aggregate window cap, and >=15% independent exploration floor.
-      - Runs Neural Mechanic reviews in an independent review worker thread so worker GPUs stay fed!
+    Guarantees (v3):
+      - Freezes and verifies the workspace discovery `EvaluationContract` BEFORE any write (`ValueError` on mismatch).
+      - Commits round budget reservations, jobs, proposal counts, RNG state, and round manifest in ONE atomic transaction.
+      - Protects BOTH the >=15% exploration floor AND the 10% AI review room (unless search-only `--no-ai-review`).
+      - Snapshots deterministic evidence BEFORE draining round workers and runs LLM Stage 1 concurrently with GPUs
+        (zero DB race, 100% deterministic across stop/resume boundaries).
+      - Reconciles terminal batch job IDs and surfaces subprocess failures loudly.
+      - Enqueues & executes checkpoint-based `retime_solo` (`c=1`) on round finalists when checkpoints exist.
     """
     cfg.validate_mode_compatibility()
-    store.verify_or_bind_config_hash(cfg.immutable_policy_sha256())
+    eff_budget = cfg.budget if enable_ai_review else replace(cfg.budget, reserve_ai_review_room=False)
+    eff_cfg = replace(cfg, budget=eff_budget)
+    eff_steps = int(steps if steps is not None else eff_cfg.default_steps)
+    eff_bs = int(batch_size if batch_size is not None else eff_cfg.default_batch_size)
+
+    # Freeze & verify immutable policy hash AND discovery EvaluationContract BEFORE any DB write!
+    eval_contract = build_eval_protocol_contract(
+        split=split,
+        steps=eff_steps,
+        batch_size=eff_bs,
+        eval_n=eval_n,
+        arena_mix=eff_cfg.arena_mix,
+        precision="bf16_amp" if str(device_str).startswith("cuda") else "fp32",
+    )
+    bound_contract = store.verify_or_bind_eval_contract(eval_contract)
+    target_pf = str(bound_contract["protocol_fingerprint"])
+    store.verify_or_bind_config_hash(eff_cfg.immutable_policy_sha256())
     seed_initial_library(store, dim=dim)
 
     rng_kv = dict(store.get_kv("rng_state", {}) or {})
@@ -1013,11 +1171,9 @@ def run_continuous_campaign(
     base_seed = int(rng_kv.get("seed", 42001))
     rng = _restore_rng_state(rng_kv.get("py_state"), fallback_seed=base_seed)
 
-    eff_steps = int(steps if steps is not None else cfg.default_steps)
-    eff_bs = int(batch_size if batch_size is not None else cfg.default_batch_size)
     pool = MultiDeviceWorkerPool(
         store,
-        cfg,
+        eff_cfg,
         device_str=device_str,
         allow_simulated_devices=allow_simulated_devices,
         use_subprocesses=use_subprocesses,
@@ -1030,6 +1186,7 @@ def run_continuous_campaign(
     if float(rs_init.get("last_review_epoch", 0.0)) <= 0.0:
         rs_init["last_review_epoch"] = time.time()
         rs_init.setdefault("last_review_eval_count", int(store.count_experiments().get("total", 0)))
+        rs_init.setdefault("last_review_committed_s", 0.0)
         store.set_kv("review_state", rs_init)
 
     completed_rounds: list[dict[str, Any]] = []
@@ -1038,9 +1195,29 @@ def run_continuous_campaign(
     unbounded = int(max_rounds) <= 0
     max_cap_rounds = 10_000 if unbounded else int(max_rounds)
 
-    # First: finish any pending/leased jobs from an interrupted prior run before proposing new work!
+    # Drain any leftover pending/leased jobs from an interrupted prior run (skips cleanly if empty!)
     if not (store.is_paused() or store.is_draining()):
         pool.drain_pending(kinds=("train_eval",))
+
+    def _run_review_stage1_sync(cidx: int) -> tuple[ScriptedResearcherClient | LiveDeepSeekClient, dict[str, Any]]:
+        cli: ScriptedResearcherClient | LiveDeepSeekClient = (
+            LiveDeepSeekClient(eff_cfg.researcher) if eff_cfg.researcher.mode == "live_local" else ScriptedResearcherClient()
+        )
+        # Create frozen evidence snapshot synchronously BEFORE worker drain (zero race!)
+        tb = ResearchToolbox(store)
+        cid = f"cycle_{cidx:03d}"
+        if store.get_cycle(cid) is None:
+            pkt = tb.build_compact_evidence_packet(source_version="auto", top_motifs=4, include_exposure=False)
+            model_lbl = getattr(cli, "model_id", None) or getattr(eff_cfg.researcher, "model_id", None) or "local_deepseek"
+            store.create_or_get_cycle(
+                cycle_id=cid,
+                idempotency_key=f"{eff_cfg.journal_mode}:{cid}",
+                cycle_index=cidx,
+                model_id=str(model_lbl),
+                prompt_version=NEURAL_MECHANIC_PROMPT_VERSION,
+                evidence_snapshot=pkt,
+            )
+        return cli, {"cycle_index": cidx, "cycle_id": cid}
 
     while rounds_run < max_cap_rounds:
         if store.is_paused() or store.is_draining():
@@ -1051,46 +1228,55 @@ def run_continuous_campaign(
             nonterm = store.list_nonterminal_cycles()
             if nonterm:
                 client: ScriptedResearcherClient | LiveDeepSeekClient = (
-                    LiveDeepSeekClient(cfg.researcher) if cfg.researcher.mode == "live_local" else ScriptedResearcherClient()
+                    LiveDeepSeekClient(eff_cfg.researcher) if eff_cfg.researcher.mode == "live_local" else ScriptedResearcherClient()
                 )
                 for ncyc in nonterm:
                     run_research_cycle(
-                        store, cfg, client, cycle_index=int(ncyc["cycle_index"]),
+                        store, eff_cfg, client, cycle_index=int(ncyc["cycle_index"]),
                         source_version="auto", steps=eff_steps, batch_size=eff_bs, eval_n=eval_n,
-                        seeds=cfg.default_seeds, target_dim=dim, split=split, device_str=device_str,
+                        seeds=eff_cfg.default_seeds, target_dim=dim, split=split, device_str=device_str,
                         include_exposure=False, allow_simulated_devices=allow_simulated_devices,
                     )
 
-        # 2) Check for promising 1-seed niche leaders needing comparable multi-seed confirmation!
-        archive = build_measured_population_archive(store, policy=cfg.campaign)
-        confirm_cands = select_multiseed_confirmation_candidates(archive, target_seeds=cfg.default_seeds, max_promote=1)
-
-        # 3) Generate genuinely evolving proposals (measured parents + crossover + primitive scratch + components)!
+        # 2) Build comparable, breeding-eligible population archive (excludes AI trials, controls & failed leaders!)
         seed_off = allocate_ever_evo_seed_offset(split, slot_index=0)
         validate_derived_seeds_disjoint(split, seed_off)
         est_job_s = store.estimate_job_gpu_seconds(prof_key, eff_steps)
 
-        existing_hashes = {e["canonical_hash"] for e in archive["entries"]}
-        props = build_evolution_proposals(
-            store, rng, dim=dim, n_proposals=eff_n_props, policy=cfg.campaign,
-            avoid_hashes=existing_hashes, host_offset=(rd - 1),
+        archive = build_measured_population_archive(
+            store, policy=eff_cfg.campaign, eligible_for_breeding_only=True, target_protocol_fingerprint=target_pf
+        )
+        confirm_cands = select_multiseed_confirmation_candidates(
+            archive, target_seeds=eff_cfg.default_seeds, max_promote=1,
+            store=store, arena_mix=eff_cfg.arena_mix, default_seed_offset=seed_off,
         )
 
-        # Build atomic job & budget batch (evolutionary proposals + multi-seed confirmation!)
+        # 3) Generate genuinely evolving proposals (avoid both stable AND known-unstable hashes!)
+        existing_hashes = (
+            {e["canonical_hash"] for e in archive["entries"]}
+            | {e["canonical_hash"] for e in archive.get("unstable_entries", [])}
+        )
+        props = build_evolution_proposals(
+            store, rng, dim=dim, n_proposals=eff_n_props, policy=eff_cfg.campaign,
+            avoid_hashes=existing_hashes, host_offset=(rd - 1),
+            target_protocol_fingerprint=target_pf,
+        )
+
+        # Build candidate round batch
         batch_jobs: list[dict[str, Any]] = []
         batch_charges: list[dict[str, Any]] = []
-        src_counts = dict(store.get_kv("proposal_source_counts", {}) or {})
+        want_ckpt = bool(eff_cfg.hardware.retime_finalists_solo and (ex.run_ever_evo_trial is ex._REAL_TRIAL_FN_EXEC))
 
         for idx_p, prop in enumerate(props):
             g: EverEvoGraph = prop["graph"]
-            sd = int(cfg.default_seeds[0])
+            sd = int(eff_cfg.default_seeds[0])
             jid = f"exp_r{rd:03d}_p{idx_p:02d}_{prop['strategy']}_s{sd}"
             ev_sig = compute_eval_contract_sha256(
                 g.canonical_hash,
                 seed=sd, steps=eff_steps, batch_size=eff_bs, eval_n=eval_n,
-                split=split, seed_offset=seed_off, arena_mix=cfg.arena_mix,
+                split=split, seed_offset=seed_off, arena_mix=eff_cfg.arena_mix,
             )
-            if store.has_eval_signature(ev_sig):
+            if store.has_eval_signature(ev_sig, include_failed=True):
                 continue
             bucket = str(prop.get("bucket", "exploration"))
             batch_charges.append({
@@ -1119,22 +1305,31 @@ def run_continuous_campaign(
                     "batch_size": eff_bs,
                     "eval_n": eval_n,
                     "split": split,
+                    "arena_mix": eff_cfg.arena_mix,
                     "seed_offset": seed_off,
+                    "save_checkpoint": bool(want_ckpt and idx_p == 0),
                     "graph": g.to_dict(),
                 },
             })
 
-        # Add comparable multi-seed confirmation job(s) (explicit replication on missing seed!)
+        # Add comparable multi-seed confirmation job(s) bound strictly to the candidate's OWN discovery protocol!
         for c_idx, cc in enumerate(confirm_cands):
             ent = cc["entry"]
+            c_proto = cc.get("protocol") or {}
+            c_steps = int(c_proto.get("steps") or eff_steps)
+            c_bs = int(c_proto.get("batch_size") or eff_bs)
+            c_eval_n = int(c_proto.get("eval_n") or eval_n)
+            c_split = str(c_proto.get("split") or split)
+            c_mix = str(c_proto.get("arena_mix") or eff_cfg.arena_mix)
+            c_soff = int(c_proto.get("seed_offset") or seed_off)
             for msd in cc["missing_seeds"][:1]:
                 jid = f"cfm_r{rd:03d}_{c_idx}_{ent['canonical_hash'][:8]}_s{msd}"
                 ev_sig = compute_eval_contract_sha256(
                     ent["canonical_hash"],
-                    seed=int(msd), steps=eff_steps, batch_size=eff_bs, eval_n=eval_n,
-                    split=split, seed_offset=seed_off, arena_mix=cfg.arena_mix,
+                    seed=int(msd), steps=c_steps, batch_size=c_bs, eval_n=c_eval_n,
+                    split=c_split, seed_offset=c_soff, arena_mix=c_mix,
                 )
-                if store.has_eval_signature(ev_sig):
+                if store.has_eval_signature(ev_sig, include_failed=True):
                     continue
                 batch_charges.append({
                     "charge_key": f"job:{jid}",
@@ -1158,120 +1353,178 @@ def run_continuous_campaign(
                         "stage": "confirmation",
                         "gen": rd,
                         "seed": int(msd),
-                        "steps": eff_steps,
-                        "batch_size": eff_bs,
-                        "eval_n": eval_n,
-                        "split": split,
-                        "seed_offset": seed_off,
+                        "steps": c_steps,
+                        "batch_size": c_bs,
+                        "eval_n": c_eval_n,
+                        "split": c_split,
+                        "arena_mix": c_mix,
+                        "seed_offset": c_soff,
+                        "save_checkpoint": bool(want_ckpt),
                         "graph": ent["graph"].to_dict(),
                     },
                 })
 
-        # Reserve budget atomically (if non-exploration cap blocks `evolution`/`validation`, fall back to protected `exploration`!)
+        # Select affordable subset within rolling budget (preserving >=15% exploration floor & 10% AI review room!)
+        active_charges, active_jobs = _fit_affordable_round_batch(store, eff_budget, batch_charges, batch_jobs)
+        if not active_jobs:
+            # Search budget exhausted in this window; if AI review room remains and new evals exist, run final review before exit!
+            if enable_ai_review and _should_trigger_review(store, eff_cfg, force=False):
+                bstat = store.budget_window_status(eff_budget, concurrency_per_gpu=eff_cfg.hardware.concurrent_jobs_per_gpu)
+                if float(bstat["ai_remaining_lane_seconds"]) >= est_job_s * len(eff_cfg.default_seeds) * 2:
+                    next_cidx = store.next_cycle_index()
+                    cli_fin, _ = _run_review_stage1_sync(next_cidx)
+                    run_research_cycle(
+                        store, eff_cfg, cli_fin, cycle_index=next_cidx, source_version="auto",
+                        steps=eff_steps, batch_size=eff_bs, eval_n=eval_n, seeds=eff_cfg.default_seeds,
+                        target_dim=dim, split=split, device_str=device_str, include_exposure=False,
+                        allow_simulated_devices=allow_simulated_devices,
+                    )
+                    bs_after = store.budget_summary(window_seconds=eff_budget.budget_window_seconds)
+                    store.set_kv("review_state", {
+                        "last_review_eval_count": int(store.count_experiments(include_fixtures=False, include_sealed=False).get("total", 0)),
+                        "last_review_epoch": time.time(),
+                        "last_review_committed_s": sum(float(v["committed_gpu_s"]) for v in bs_after.values()),
+                    })
+            break
+
+        # Prepare atomic round commit: charges + enqueued jobs + proposal counts + RNG checkpoint + round manifest!
+        src_counts = dict(store.get_kv("proposal_source_counts", {}) or {})
+        next_src_counts = dict(src_counts)
+        for bj in active_jobs:
+            st_k = str(bj["strategy"])
+            next_src_counts[st_k] = int(next_src_counts.get(st_k, 0)) + 1
+        next_rng_blob = {"seed": base_seed, "next_round": rd + 1, "py_state": _serialize_rng_state(rng)}
+        round_manifest = {
+            "round": rd,
+            "protocol_fingerprint": target_pf,
+            "job_ids": [bj["job_id"] for bj in active_jobs],
+            "canonical_hashes": [bj["payload"]["graph"]["canonical_hash"] for bj in active_jobs],
+        }
+
         enqueued_ids: list[str] = []
-        if batch_jobs:
-            try:
-                with store.tx() as conn:
-                    store.reserve_budget_batch(batch_charges, budget_policy=cfg.budget, _conn=conn)
-                    for bj in batch_jobs:
-                        if store.enqueue_job(
-                            job_id=bj["job_id"], kind="train_eval", bucket=bj["bucket"],
-                            batch_id=f"explore_r{rd:03d}", priority=bj["priority"],
-                            estimated_gpu_s=est_job_s,
-                            eval_contract_sha256=bj["eval_contract_sha256"],
-                            allow_duplicate_eval=bj["allow_duplicate_eval"],
-                            payload=bj["payload"], _conn=conn,
-                        ):
-                            enqueued_ids.append(bj["job_id"])
-                            st_k = str(bj["strategy"])
-                            src_counts[st_k] = int(src_counts.get(st_k, 0)) + 1
-            except RuntimeError:
-                # Try independent exploration jobs alone (protected >=15% floor!)
-                exp_pairs = [(ch, bj) for ch, bj in zip(batch_charges, batch_jobs) if bj["bucket"] == "exploration"]
-                if not exp_pairs:
-                    break
-                try:
-                    with store.tx() as conn:
-                        store.reserve_budget_batch([c for c, _ in exp_pairs], budget_policy=cfg.budget, _conn=conn)
-                        for _, bj in exp_pairs:
-                            if store.enqueue_job(
-                                job_id=bj["job_id"], kind="train_eval", bucket=bj["bucket"],
-                                batch_id=f"explore_r{rd:03d}", priority=bj["priority"],
-                                estimated_gpu_s=est_job_s,
-                                eval_contract_sha256=bj["eval_contract_sha256"],
-                                allow_duplicate_eval=bj["allow_duplicate_eval"],
-                                payload=bj["payload"], _conn=conn,
-                            ):
-                                enqueued_ids.append(bj["job_id"])
-                                st_k = str(bj["strategy"])
-                                src_counts[st_k] = int(src_counts.get(st_k, 0)) + 1
-                except RuntimeError:
-                    break
+        try:
+            with store.tx() as conn:
+                store.reserve_budget_batch(active_charges, budget_policy=eff_budget, _conn=conn)
+                for bj in active_jobs:
+                    if store.enqueue_job(
+                        job_id=bj["job_id"], kind="train_eval", bucket=bj["bucket"],
+                        batch_id=f"explore_r{rd:03d}", priority=bj["priority"],
+                        estimated_gpu_s=est_job_s,
+                        eval_contract_sha256=bj["eval_contract_sha256"],
+                        allow_duplicate_eval=bj["allow_duplicate_eval"],
+                        payload=bj["payload"], _conn=conn,
+                    ):
+                        enqueued_ids.append(bj["job_id"])
+                store.set_kv("proposal_source_counts", next_src_counts, _conn=conn)
+                store.set_kv("rng_state", next_rng_blob, _conn=conn)
+                store.save_snapshot(f"round_manifest_r{rd:03d}", "round_manifest", round_manifest, _conn=conn)
+        except RuntimeError:
+            break
 
-        store.set_kv("proposal_source_counts", src_counts)
-
-        # Persist exact RNG state & next_round atomically BEFORE executing jobs so resume is 100% deterministic!
-        store.set_kv("rng_state", {"seed": base_seed, "next_round": rd + 1, "py_state": _serialize_rng_state(rng)})
-
-        # 4) Execute jobs asynchronously across ALL device workers AND optionally run Neural Mechanic review concurrently!
+        # 4) Execute jobs asynchronously across ALL device workers AND run deterministic-snapshot AI Stage 1 concurrently!
         ai_cycle_status = "not_triggered"
-        trigger_review = enable_ai_review and _should_trigger_review(store, cfg, force=force_review_every_round)
+        trigger_review = enable_ai_review and _should_trigger_review(store, eff_cfg, force=force_review_every_round)
 
         if trigger_review:
-            client_rev: ScriptedResearcherClient | LiveDeepSeekClient = (
-                LiveDeepSeekClient(cfg.researcher) if cfg.researcher.mode == "live_local" else ScriptedResearcherClient()
-            )
             next_cidx = store.next_cycle_index()
-            # Run independent AI review pass concurrently while GPU workers execute this round's batch!
+            client_rev, _ = _run_review_stage1_sync(next_cidx)
+            # Run ONLY LLM Stage 1 (proposer + critic) concurrently with GPU worker drain -> ZERO DB race!
             with ThreadPoolExecutor(max_workers=1) as rev_ex:
                 rev_fut = rev_ex.submit(
                     run_research_cycle,
-                    store, cfg, client_rev,
+                    store, eff_cfg, client_rev,
                     cycle_index=next_cidx, source_version="auto",
                     steps=eff_steps, batch_size=eff_bs, eval_n=eval_n,
-                    seeds=cfg.default_seeds, target_dim=dim, split=split,
+                    seeds=eff_cfg.default_seeds, target_dim=dim, split=split,
                     device_str=device_str, include_exposure=False,
-                    stop_after_stage="enqueued",
+                    stop_after_stage="critiqued",
                     allow_simulated_devices=allow_simulated_devices,
                 )
                 pool_res = pool.drain_pending(kinds=("train_eval",))
                 rev_cyc = rev_fut.result()
             ai_cycle_status = str(rev_cyc["status"])
-            # Drain any newly enqueued AI trial jobs & finalize if all terminal
-            if ai_cycle_status == "running_trial" and not (store.is_paused() or store.is_draining()):
+            # Now complete Stage 2 (atomic validate+reserve) -> Stage 3 (enqueue) -> Stage 4 (execute+decide) cleanly!
+            if ai_cycle_status == "critiqued" and not (store.is_paused() or store.is_draining()):
                 rev_done = run_research_cycle(
-                    store, cfg, client_rev,
+                    store, eff_cfg, client_rev,
                     cycle_index=next_cidx, source_version="auto",
                     steps=eff_steps, batch_size=eff_bs, eval_n=eval_n,
-                    seeds=cfg.default_seeds, target_dim=dim, split=split,
+                    seeds=eff_cfg.default_seeds, target_dim=dim, split=split,
                     device_str=device_str, include_exposure=False,
                     allow_simulated_devices=allow_simulated_devices,
                 )
                 ai_cycle_status = str(rev_done["status"])
+            bs_after = store.budget_summary(window_seconds=eff_budget.budget_window_seconds)
             store.set_kv("review_state", {
                 "last_review_eval_count": int(store.count_experiments(include_fixtures=False, include_sealed=False).get("total", 0)),
                 "last_review_epoch": time.time(),
+                "last_review_committed_s": sum(float(v["committed_gpu_s"]) for v in bs_after.values()),
             })
         else:
             pool_res = pool.drain_pending(kinds=("train_eval",))
 
-        # 5) Optional solo finalist re-timing (c=1 exclusive device slot!)
-        if cfg.hardware.retime_finalists_solo:
+        # 5) Reconcile terminal status of ALL enqueued jobs in this round before reporting completion!
+        rd_jobs = store.list_jobs(batch_id=f"explore_r{rd:03d}")
+        rd_by_id = {j["job_id"]: j for j in rd_jobs}
+        nonterminal_ids = [
+            jid for jid in enqueued_ids
+            if jid not in rd_by_id or rd_by_id[jid]["status"] not in ("completed", "failed", "cancelled")
+        ]
+        if nonterminal_ids and not (store.is_paused() or store.is_draining()):
+            raise RuntimeError(
+                f"Round {rd} batch reconciliation failed: {len(nonterminal_ids)}/{len(enqueued_ids)} jobs remained nonterminal "
+                f"({nonterminal_ids[:4]}); worker_failures={pool_res.get('worker_failures', [])}"
+            )
+
+        # 6) Optional checkpoint-based solo finalist re-timing (`c=1`, ZERO retraining, skips when no checkpoints!)
+        solo_retimed_ids: list[str] = []
+        if eff_cfg.hardware.retime_finalists_solo and not (store.is_paused() or store.is_draining()):
+            done_solos = dict(store.get_kv("solo_timings", {}) or {})
+            ckpt_cands = [
+                j for j in rd_jobs
+                if j["status"] == "completed"
+                and isinstance(j.get("result"), dict)
+                and j["result"].get("stable")
+                and j["result"].get("checkpoint_path")
+                and Path(str(j["result"]["checkpoint_path"])).exists()
+                and str(j["result"].get("canonical_hash", "")) not in done_solos
+            ]
+            if ckpt_cands:
+                best_j = max(ckpt_cands, key=lambda x: float((x["result"].get("metrics") or {}).get("quality_q", 0.0)))
+                sjid = f"solo_r{rd:03d}_{best_j['result']['canonical_hash'][:10]}"
+                if store.enqueue_job(
+                    job_id=sjid, kind="retime_solo", bucket="validation",
+                    batch_id=f"solo_r{rd:03d}", priority=15, estimated_gpu_s=0.0,
+                    allow_duplicate_eval=True,
+                    payload={
+                        "checkpoint_path": str(best_j["result"]["checkpoint_path"]),
+                        "graph": best_j["payload"]["graph"],
+                        "seed": int(best_j["payload"]["seed"]),
+                        "batch_size": int(best_j["payload"]["batch_size"]),
+                    },
+                ):
+                    solo_retimed_ids.append(sjid)
             pool.drain_solo_retime_jobs()
 
         completed_rounds.append({
             "round": rd,
             "enqueued": len(enqueued_ids),
+            "completed_jobs": sum(1 for jid in enqueued_ids if jid in rd_by_id and rd_by_id[jid]["status"] == "completed"),
+            "failed_jobs": sum(1 for jid in enqueued_ids if jid in rd_by_id and rd_by_id[jid]["status"] == "failed"),
             "worker_slots": len(pool.slots),
             "pool_mode": pool_res.get("mode", "none"),
+            "worker_failures": list(pool_res.get("worker_failures") or []),
             "ai_cycle_status": ai_cycle_status,
+            "solo_retimed": solo_retimed_ids,
         })
         rd += 1
         rounds_run += 1
 
     journal_txt = render_research_journal(store)
-    cfg.journal_path().write_text(journal_txt, encoding="utf-8")
+    eff_cfg.journal_path().write_text(journal_txt, encoding="utf-8")
     return {
+        "search_only_run": not bool(enable_ai_review),
+        "discovery_eval_contract": bound_contract,
         "rounds_completed": completed_rounds,
         "worker_slots": [
             {"worker_id": s.worker_id, "device": s.device_str, "physical_gpu_slot": s.physical_gpu_slot}
@@ -1281,6 +1534,8 @@ def run_continuous_campaign(
         "device_timeline": build_device_timeline(store),
         "queue": store.queue_summary(),
         "budget": store.budget_summary(),
+        "budget_window": store.budget_window_status(eff_budget, concurrency_per_gpu=eff_cfg.hardware.concurrent_jobs_per_gpu),
+        "solo_timings": store.get_kv("solo_timings", {}),
         "paused": store.is_paused(),
         "draining": store.is_draining(),
     }

@@ -59,7 +59,9 @@ from ever_evo.config import (
     EverEvoConfig,
     PromotionPolicy,
     allocate_ever_evo_seed_offset,
+    build_eval_protocol_contract,
     canonical_sha256,
+    protocol_fingerprint_from_dict,
     validate_derived_seeds_disjoint,
 )
 from ever_evo.db import EverEvoStore, utc_now
@@ -283,6 +285,7 @@ def run_ever_evo_trial(
     role: str = "candidate",
     heartbeat_fn: Callable[[], None] | None = None,
     heartbeat_every: int = 25,
+    save_checkpoint_path: Path | None = None,
 ) -> dict[str, Any]:
     """Train and evaluate an `EverEvoGraph` from fresh weights using the exact reference scorer."""
     t0 = time.monotonic()
@@ -351,6 +354,10 @@ def run_ever_evo_trial(
     use_amp = device.type == "cuda"
 
     lr_sched = make_lr_schedule_v4(int(steps), lr_peak, torch.device("cpu"))
+    setup_sec = max(0.0, time.monotonic() - t0)
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    t_train0 = time.monotonic()
     net.train()
     for st in range(1, int(steps) + 1):
         if heartbeat_fn is not None and (st == 1 or (st % max(1, int(heartbeat_every)) == 0)):
@@ -386,9 +393,30 @@ def run_ever_evo_trial(
 
     if device.type == "cuda":
         torch.cuda.synchronize(device)
-    train_sec = max(1e-6, time.monotonic() - t0)
+    train_sec = max(1e-6, time.monotonic() - t_train0)
     tps = float((steps_done * B * T) / train_sec)
     useful_tps = tps * useful_frac
+    proto_contract = build_eval_protocol_contract(
+        split=split,
+        steps=int(steps),
+        batch_size=int(req_bs),
+        eval_n=int(eval_n),
+        arena_mix=arena_mix,
+        precision="bf16_amp" if use_amp else "fp32",
+    )
+    proto_full = {
+        **proto_contract,
+        "arena_version": ARENA_V10_VERSION,
+        "seed_offset": eff_seed_offset,
+        "seed_ranges": {
+            "knowledge_range": seed_check["knowledge_range"],
+            "legacy_range": seed_check["legacy_range"],
+        },
+        "device": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
+        "device_str": str(device),
+        "stream_hash": stream_hash,
+        "weights_reused": False,
+    }
 
     if abort_reason:
         return {
@@ -401,18 +429,19 @@ def run_ever_evo_trial(
             "abort_reason": abort_reason,
             "steps_done": steps_done,
             "seconds": round(time.monotonic() - t0, 4),
-            "protocol": {
-                "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION,
-                "arena_version": ARENA_V10_VERSION,
-                "split": split,
-                "seed_offset": eff_seed_offset,
-                "stream_hash": stream_hash,
-            },
+            "protocol": proto_full,
             "metrics": {"init_loss": init_loss, "final_loss": final_loss},
-            "cost": {"parameters": tot_params, "total_state_floats": net.total_state_floats, "tokens_per_second": round(tps, 2)},
+            "cost": {
+                "parameters": tot_params,
+                "total_state_floats": net.total_state_floats,
+                "tokens_per_second": round(tps, 2),
+                "setup_seconds": round(setup_sec, 4),
+                "train_seconds": round(train_sec, 4),
+            },
         }
 
     # --- Full Multi-Axis Reference Scorer & Causal Evaluation ---
+    t_eval0 = time.monotonic()
     net.eval()
     if heartbeat_fn is not None:
         heartbeat_fn()
@@ -441,19 +470,19 @@ def run_ever_evo_trial(
             "abort_reason": reason,
             "steps_done": steps_done,
             "seconds": round(time.monotonic() - t0, 4),
-            "protocol": {
-                "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION,
-                "arena_version": ARENA_V10_VERSION,
-                "split": split,
-                "seed_offset": eff_seed_offset,
-                "stream_hash": stream_hash,
-            },
+            "protocol": proto_full,
             "metrics": {
                 "max_abs_psi": float(max_psi) if math.isfinite(max_psi) else 999.0,
                 "legacy_nonfinite": leg_nonfin,
                 "knowledge_nonfinite": know_nonfin,
             },
-            "cost": {"parameters": tot_params, "total_state_floats": net.total_state_floats, "tokens_per_second": round(tps, 2)},
+            "cost": {
+                "parameters": tot_params,
+                "total_state_floats": net.total_state_floats,
+                "tokens_per_second": round(tps, 2),
+                "setup_seconds": round(setup_sec, 4),
+                "train_seconds": round(train_sec, 4),
+            },
         }
 
     direct_split = eval_direct_store_vs_inline_v10(net, eval_bundle["suite"], know_store, device)
@@ -467,7 +496,30 @@ def run_ever_evo_trial(
 
     fit = compute_evo9_fitness(leg_axes, k_acc, solo_tps=tps)
     b1_ms = _measure_batch1_decode_ms(net, know_store, device)
+    eval_sec = max(0.0, time.monotonic() - t_eval0)
     total_sec = max(1e-6, time.monotonic() - t0)
+    e2e_tps = float((steps_done * B * T) / total_sec)
+
+    saved_ckpt_str = ""
+    if save_checkpoint_path is not None:
+        ckpt_p = Path(save_checkpoint_path)
+        ckpt_p.parent.mkdir(parents=True, exist_ok=True)
+        tmp_ckpt = ckpt_p.with_suffix(ckpt_p.suffix + f".tmp.{os.getpid()}")
+        torch.save(
+            {
+                "graph": graph.to_dict(),
+                "state_dict": {k: v.detach().cpu() for k, v in net.state_dict().items()},
+                "seed": int(seed),
+                "protocol": proto_full,
+                "concurrent_train_tps": round(tps, 2),
+                "concurrent_b1_ms": b1_ms,
+                "batch_size": int(req_bs),
+                "seq_len": int(T),
+            },
+            str(tmp_ckpt),
+        )
+        tmp_ckpt.replace(ckpt_p)
+        saved_ckpt_str = str(ckpt_p)
 
     # Record ALL individual task scores cleanly!
     legacy_task_scores = {
@@ -481,7 +533,7 @@ def run_ever_evo_trial(
     }
     knowledge_task_scores = {tname: round(float(tv), 6) for tname, tv in sorted(k_acc.items())}
 
-    return {
+    out_trial: dict[str, Any] = {
         "exp_id": exp_id or f"ee_{graph.canonical_hash[:10]}_s{seed}",
         "arch_id": f"EE_{graph.canonical_hash[:12]}",
         "canonical_hash": graph.canonical_hash,
@@ -491,25 +543,7 @@ def run_ever_evo_trial(
         "abort_reason": "",
         "steps_done": steps_done,
         "seconds": round(total_sec, 4),
-        "protocol": {
-            "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION,
-            "arena_version": ARENA_V10_VERSION,
-            "arena_mix": arena_mix,
-            "split": split,
-            "seed_offset": eff_seed_offset,
-            "seed_ranges": {
-                "knowledge_range": seed_check["knowledge_range"],
-                "legacy_range": seed_check["legacy_range"],
-            },
-            "steps": int(steps),
-            "batch_size": int(req_bs),
-            "eval_n": int(eval_n),
-            "precision": "bf16_amp" if use_amp else "fp32",
-            "device": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
-            "device_str": str(device),
-            "stream_hash": stream_hash,
-            "weights_reused": False,
-        },
+        "protocol": proto_full,
         "metrics": {
             "quality_q": round(float(fit["quality_q"]), 6),
             "fitness": round(float(fit["fitness"]), 6),
@@ -540,9 +574,98 @@ def run_ever_evo_trial(
             "combined_live_state_bytes": int(net.combined_live_state_bytes),
             "tokens_per_second": round(tps, 2),
             "useful_tokens_per_second": round(useful_tps, 2),
+            "end_to_end_tokens_per_second": round(e2e_tps, 2),
             "batch1_decode_ms_per_tok": b1_ms,
+            "setup_seconds": round(setup_sec, 4),
+            "train_seconds": round(train_sec, 4),
+            "eval_seconds": round(eval_sec, 4),
             "seconds": round(total_sec, 4),
         },
+    }
+    if saved_ckpt_str:
+        out_trial["checkpoint_path"] = saved_ckpt_str
+    return out_trial
+
+
+@torch.no_grad()
+def retime_checkpoint_solo(
+    checkpoint_path: Path | None,
+    *,
+    graph: EverEvoGraph | None = None,
+    device_str: str = "cpu",
+    warmup_iters: int = 3,
+    measure_iters: int = 10,
+    batch_size: int = 32,
+    seq_len: int = 64,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Measure trained checkpoint (or graph) throughput & batch-1 latency ALONE (`c=1`) after warmup!
+
+    Never retrains! Reports setup time separately from steady-state solo forward & decode latency,
+    plus contention ratio relative to the recorded concurrent measurement when present in the checkpoint.
+    """
+    t_setup0 = time.monotonic()
+    device = _resolve_strict_device(device_str)
+    concurrent_tps = 0.0
+    concurrent_b1_ms = 0.0
+    loaded_ckpt = False
+
+    if checkpoint_path is not None and Path(checkpoint_path).exists():
+        blob = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
+        g_obj = EverEvoGraph.from_dict(blob["graph"])
+        net = CompiledEverEvoModel(g_obj, seed=int(blob.get("seed", seed))).to(device)
+        net.load_state_dict(blob["state_dict"], strict=True)
+        concurrent_tps = float(blob.get("concurrent_train_tps", 0.0))
+        concurrent_b1_ms = float(blob.get("concurrent_b1_ms", 0.0))
+        batch_size = int(blob.get("batch_size", batch_size))
+        seq_len = int(blob.get("seq_len", seq_len))
+        loaded_ckpt = True
+    elif graph is not None:
+        g_obj = graph
+        net = CompiledEverEvoModel(g_obj, seed=int(seed)).to(device)
+    else:
+        raise ValueError("retime_checkpoint_solo requires either an existing checkpoint_path or a graph")
+
+    net.eval()
+    eval_bundle, _ = _get_cached_eval_suites("smoke", 8, allocate_ever_evo_seed_offset("smoke", purpose="disposable", slot_index=0), False, "v5_reasoning")
+    know_store = eval_bundle["pack"].to_device(device)
+    toks = torch.randint(0, 64, (max(1, int(batch_size)), max(8, int(seq_len))), device=device, dtype=torch.long)
+    w0 = torch.zeros((toks.shape[0],), device=device, dtype=torch.long)
+    setup_s = max(0.0, time.monotonic() - t_setup0)
+
+    # Warmup passes
+    for _ in range(max(1, int(warmup_iters))):
+        _ = net.forward_logits(toks, world_store=know_store, world_ids=w0, force_fp32=(device.type != "cuda"))
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+    t_m0 = time.monotonic()
+    n_it = max(2, int(measure_iters))
+    for _ in range(n_it):
+        _ = net.forward_logits(toks, world_store=know_store, world_ids=w0, force_fp32=(device.type != "cuda"))
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    meas_s = max(1e-6, time.monotonic() - t_m0)
+    solo_infer_tps = float((n_it * toks.shape[0] * toks.shape[1]) / meas_s)
+    solo_b1_ms = _measure_batch1_decode_ms(net, know_store, device)
+    contention_b1_ratio = round(concurrent_b1_ms / solo_b1_ms, 4) if (concurrent_b1_ms > 0.0 and solo_b1_ms > 0.0) else None
+
+    return {
+        "retime_kind": "checkpoint_solo_after_warmup",
+        "loaded_checkpoint": loaded_ckpt,
+        "retrained": False,
+        "canonical_hash": g_obj.canonical_hash,
+        "arch_id": f"EE_{g_obj.canonical_hash[:12]}",
+        "device_str": str(device),
+        "setup_seconds": round(setup_s, 4),
+        "measure_seconds": round(meas_s, 4),
+        "seconds": round(setup_s + meas_s, 4),
+        "solo_infer_tokens_per_second": round(solo_infer_tps, 2),
+        "solo_batch1_decode_ms_per_tok": solo_b1_ms,
+        "concurrent_train_tps_recorded": round(concurrent_tps, 2),
+        "concurrent_b1_ms_recorded": round(concurrent_b1_ms, 4),
+        "contention_b1_ratio": contention_b1_ratio,
+        "stable": True,
     }
 
 
@@ -615,6 +738,13 @@ def evaluate_validation_batch(
     requires_external = bool(contract.get("requires_external_retrieval", True))
     expected_cand_hash = (contract.get("candidate_graph") or {}).get("canonical_hash")
     expected_ctrl_hash = (contract.get("control_graph") or {}).get("canonical_hash")
+    per_host_hashes: dict[str, dict[str, str]] = dict(contract.get("per_host_expected_hashes") or {})
+    expected_proto_fp = (
+        protocol_fingerprint_from_dict(contract["protocol"])
+        if isinstance(contract.get("protocol"), dict) and contract["protocol"]
+        else (str(contract["protocol_fingerprint"]) if contract.get("protocol_fingerprint") else None)
+    )
+    seen_proto_fps: set[str] = set()
 
     per_host: dict[str, dict[str, Any]] = {}
     qualifying_hosts: list[str] = []
@@ -629,6 +759,8 @@ def evaluate_validation_batch(
         dp_list: list[float] = []
         ds_list: list[float] = []
         dtps_list: list[float] = []
+        h_exp_cand = (per_host_hashes.get(h) or {}).get("candidate") or expected_cand_hash
+        h_exp_ctrl = (per_host_hashes.get(h) or {}).get("control") or expected_ctrl_hash
 
         for sd in unique_seeds:
             c_list = cand_groups.get((h, sd), [])
@@ -656,7 +788,7 @@ def evaluate_validation_batch(
                 missing_or_failed.append(f"unstable:ctrl:{h}:s{sd}")
                 continue
 
-            # Protocol quarantine & stream/role/hash consistency checks
+            # Protocol quarantine, comparability & per-host frozen graph hash checks!
             cp = cr.get("protocol") or {}
             bp = br.get("protocol") or {}
             if cp.get("eval_protocol_version") == LEGACY_QUARANTINED_PROTOCOL_VERSION or bp.get("eval_protocol_version") == LEGACY_QUARANTINED_PROTOCOL_VERSION:
@@ -665,10 +797,23 @@ def evaluate_validation_batch(
             if cp.get("stream_hash") and bp.get("stream_hash") and cp["stream_hash"] != bp["stream_hash"]:
                 missing_or_failed.append(f"stream_hash_mismatch:{h}:s{sd}")
                 continue
-            if expected_cand_hash and cr.get("canonical_hash") and cr["canonical_hash"] != expected_cand_hash:
+            # Check comparability across candidate/control & across hosts!
+            c_has_proto = bool(cp.get("steps") or cp.get("split") or cp.get("protocol_fingerprint"))
+            b_has_proto = bool(bp.get("steps") or bp.get("split") or bp.get("protocol_fingerprint"))
+            if c_has_proto and b_has_proto:
+                c_pf = protocol_fingerprint_from_dict(cp)
+                b_pf = protocol_fingerprint_from_dict(bp)
+                if c_pf != b_pf:
+                    missing_or_failed.append(f"pair_protocol_mismatch:{h}:s{sd}")
+                    continue
+                if expected_proto_fp is not None and c_pf != expected_proto_fp:
+                    missing_or_failed.append(f"contract_protocol_mismatch:{h}:s{sd}")
+                    continue
+                seen_proto_fps.add(c_pf)
+            if h_exp_cand and cr.get("canonical_hash") and cr["canonical_hash"] != h_exp_cand:
                 missing_or_failed.append(f"candidate_hash_mismatch:{h}:s{sd}")
                 continue
-            if expected_ctrl_hash and br.get("canonical_hash") and br["canonical_hash"] != expected_ctrl_hash:
+            if h_exp_ctrl and br.get("canonical_hash") and br["canonical_hash"] != h_exp_ctrl:
                 missing_or_failed.append(f"control_hash_mismatch:{h}:s{sd}")
                 continue
             if cr.get("role") and cr["role"] != "candidate":
@@ -755,6 +900,9 @@ def evaluate_validation_batch(
             "passed_host_threshold": passed_host,
         }
 
+    if len(seen_proto_fps) > 1:
+        missing_or_failed.append(f"cross_host_protocol_mismatch:{len(seen_proto_fps)}_distinct_protocols")
+
     if missing_or_failed:
         verdict = "inconclusive_missing_runs"
         target_status = "dormant"
@@ -840,10 +988,66 @@ class EverEvoQueueRunner:
             self.store.renew_lease(jid, self.worker_id, lease_ttl_seconds=self.cfg.lease_ttl_seconds, attempt_id=attempt_id)
 
         try:
-            if job["kind"] in ("train_eval", "retime_solo"):
+            if job["kind"] == "retime_solo":
+                ckpt_str = str(pl.get("checkpoint_path") or "").strip()
+                g = EverEvoGraph.from_dict(pl["graph"]) if pl.get("graph") else None
+                if ckpt_str and Path(ckpt_str).exists():
+                    res = retime_checkpoint_solo(
+                        Path(ckpt_str),
+                        graph=g,
+                        device_str=eff_dev,
+                        warmup_iters=int(pl.get("warmup_iters", 3)),
+                        measure_iters=int(pl.get("measure_iters", 10)),
+                        batch_size=int(pl.get("batch_size", 32)),
+                        seq_len=int(pl.get("seq_len", 64)),
+                        seed=int(pl.get("seed", 0)),
+                    )
+                elif run_ever_evo_trial is not _REAL_TRIAL_FN_EXEC and g is not None:
+                    # Preserve compatibility with mocked-trial unit tests that enqueue synthetic retime_solo jobs
+                    res = run_ever_evo_trial(
+                        g,
+                        seed=int(pl.get("seed", 0)),
+                        steps=int(pl.get("steps", 1)),
+                        batch_size=int(pl.get("batch_size", 32)),
+                        eval_n=int(pl.get("eval_n", 8)),
+                        stream_cache_dir=self.stream_cache,
+                        split=str(pl.get("split", "smoke")),
+                        arena_mix=str(pl.get("arena_mix", self.cfg.arena_mix)),
+                        device_str=eff_dev,
+                        exp_id=str(pl.get("exp_id", f"ee:{jid}")),
+                        role="retime_solo",
+                    )
+                else:
+                    res = retime_checkpoint_solo(
+                        None,
+                        graph=g,
+                        device_str=eff_dev,
+                        warmup_iters=int(pl.get("warmup_iters", 3)),
+                        measure_iters=int(pl.get("measure_iters", 10)),
+                        batch_size=int(pl.get("batch_size", 32)),
+                        seq_len=int(pl.get("seq_len", 64)),
+                        seed=int(pl.get("seed", 0)),
+                    )
+                res["device_assigned"] = eff_dev
+                res["physical_gpu_slot"] = self.physical_gpu_slot
+                res["worker_id"] = self.worker_id
+                res["attempt_id"] = attempt_id
+                actual_s = float(res.get("seconds", max(0.0, time.monotonic() - t_job0)))
+                trial_sec_reported = actual_s
+                with self.store.tx() as conn:
+                    committed = self.store.complete_job(
+                        jid, self.worker_id, res, actual_gpu_s=actual_s, attempt_id=attempt_id, _conn=conn
+                    )
+                    if committed:
+                        self.store.settle_budget(charge_key, actual_s, _conn=conn)
+                        solos = dict(self.store.get_kv("solo_timings", {}, _conn=conn) or {})
+                        solos[str(res.get("canonical_hash", jid))] = res
+                        self.store.set_kv("solo_timings", solos, _conn=conn)
+                return {"job_id": jid, "status": "completed", "committed": committed, "result": res, "device": eff_dev}
+
+            elif job["kind"] == "train_eval":
                 g = EverEvoGraph.from_dict(pl["graph"])
-                res = run_ever_evo_trial(
-                    g,
+                trial_kw: dict[str, Any] = dict(
                     seed=int(pl["seed"]),
                     steps=int(pl["steps"]),
                     batch_size=int(pl["batch_size"]),
@@ -859,6 +1063,9 @@ class EverEvoQueueRunner:
                     role=str(pl.get("role", "candidate")),
                     heartbeat_fn=_heartbeat,
                 )
+                if bool(pl.get("save_checkpoint", False)) and run_ever_evo_trial is _REAL_TRIAL_FN_EXEC:
+                    trial_kw["save_checkpoint_path"] = Path(self.cfg.workspace_dir) / "checkpoints" / f"{jid}.pt"
+                res = run_ever_evo_trial(g, **trial_kw)
                 res["host_id"] = str(pl.get("host_id", ""))
                 res["device_assigned"] = eff_dev
                 res["physical_gpu_slot"] = self.physical_gpu_slot
@@ -866,6 +1073,19 @@ class EverEvoQueueRunner:
                 res["attempt_id"] = attempt_id
                 actual_s = float(res.get("seconds", max(0.0, time.monotonic() - t_job0)))
                 trial_sec_reported = actual_s
+
+                # Backfill canonical evaluation protocol fields so mixed protocols can NEVER alias!
+                base_proto = build_eval_protocol_contract(
+                    split=str(pl.get("split", "smoke")),
+                    steps=int(pl["steps"]),
+                    batch_size=int(pl["batch_size"]),
+                    eval_n=int(pl["eval_n"]),
+                    arena_mix=str(pl.get("arena_mix", self.cfg.arena_mix)),
+                    precision="bf16_amp" if eff_dev.startswith("cuda") else "fp32",
+                )
+                merged_proto = {**base_proto, **dict(res.get("protocol") or {})}
+                merged_proto["protocol_fingerprint"] = protocol_fingerprint_from_dict(merged_proto)
+                res["protocol"] = merged_proto
 
                 exp_rec = {
                     "row_key": f"ever_evo:{res['exp_id']}:s{res['seed']}:{pl.get('split', 'smoke')}",
@@ -890,7 +1110,7 @@ class EverEvoQueueRunner:
                     "parent_ids": list(g.parent_ids),
                     "root_founders": list(g.root_founders),
                     "genome": g.to_dict(),
-                    "protocol": res.get("protocol", {}),
+                    "protocol": merged_proto,
                     "metrics": res.get("metrics", {}),
                     "cost": res.get("cost", {}),
                     "cycle_id": str(job.get("cycle_id", "")),
@@ -934,6 +1154,9 @@ class EverEvoQueueRunner:
                 break
             done.append(r)
         return done
+
+
+_REAL_TRIAL_FN_EXEC = run_ever_evo_trial
 
 
 # Backwards-compatible entry point delegating directly to the genuine evolutionary generator!

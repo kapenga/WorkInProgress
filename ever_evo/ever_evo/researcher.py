@@ -830,8 +830,12 @@ def validate_research_proposal(
     token_usage_total: int = 0,
     target_dim: int = 64,
     allow_reopen_dormant: bool = True,
+    evidence_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Deterministically validate EVERY ID, outer & expanded graph op, parameter budget, duplicate, and GPU cap."""
+    """Deterministically validate EVERY ID, field type/range, outer & expanded graph op, parameter budget, duplicate, and GPU cap.
+
+    Never raises uncaught exceptions on malformed researcher JSON fields (returns `valid=False` with durable errors).
+    """
     errors: list[str] = []
     if not isinstance(proposal, dict):
         return {"valid": False, "errors": ["proposal is not a JSON object"]}
@@ -844,22 +848,42 @@ def validate_research_proposal(
         return {"valid": True, "abstained": True, "errors": [], "reason": str(proposal.get("abstain_reason", ""))}
 
     # 1) Token budget check (across ALL passes/retries/revisions!)
-    if int(token_usage_total) > int(budget_policy.max_ai_tokens_per_review):
-        errors.append(f"token budget exceeded: {token_usage_total} > {budget_policy.max_ai_tokens_per_review}")
+    try:
+        tok_int = int(token_usage_total)
+    except (TypeError, ValueError):
+        tok_int = int(budget_policy.max_ai_tokens_per_review) + 1
+    if tok_int > int(budget_policy.max_ai_tokens_per_review):
+        errors.append(f"token budget exceeded: {tok_int} > {budget_policy.max_ai_tokens_per_review}")
 
-    # 2) Required epistemic fields
+    # 2) Required epistemic fields (strict string check before any downstream parsing)
     for req_k in ("proposal_name", "hypothesis_statement", "strongest_competing_explanation", "what_would_change_mind", "failure_criterion", "target_host"):
-        if not str(proposal.get(req_k, "")).strip():
-            errors.append(f"missing required field '{req_k}'")
+        val_req = proposal.get(req_k)
+        if not isinstance(val_req, str) or not val_req.strip():
+            errors.append(f"missing or non-string required field '{req_k}'")
 
-    # 3) Verify EVERY top-level cited_exp_id exists in NON-SEALED, NON-FIXTURE dev evidence!
-    cited_ids = list(proposal.get("cited_exp_ids") or [])
-    if not cited_ids:
-        errors.append("proposal must cite at least one verified dev experiment ID")
+    # 3) Verify EVERY top-level cited_exp_id exists in NON-SEALED, NON-FIXTURE dev evidence AND frozen packet!
+    raw_cited = proposal.get("cited_exp_ids")
+    if not isinstance(raw_cited, list) or not raw_cited:
+        cited_ids: list[str] = []
+        errors.append("proposal must cite at least one verified dev experiment ID (list of strings)")
     else:
-        missing_top = _verify_cited_ids_resolvable(store, cited_ids)
-        if missing_top:
-            errors.append(f"fabricated or sealed cited_exp_ids rejected: {missing_top}")
+        if any(not isinstance(x, str) or not x.strip() for x in raw_cited):
+            errors.append("cited_exp_ids must contain only non-empty strings")
+        cited_ids = [str(x).strip() for x in raw_cited if isinstance(x, str) and x.strip()]
+        if cited_ids:
+            missing_top = _verify_cited_ids_resolvable(store, cited_ids)
+            if missing_top:
+                errors.append(f"fabricated or sealed cited_exp_ids rejected: {missing_top}")
+            if (
+                isinstance(evidence_snapshot, dict)
+                and isinstance(evidence_snapshot.get("resolvable_exp_ids"), list)
+                and len(evidence_snapshot["resolvable_exp_ids"]) > 0
+            ):
+                pkt_allowed = set(str(x) for x in evidence_snapshot["resolvable_exp_ids"])
+                known_cycles = {c["cycle_id"] for c in store.list_cycles() if c["status"] in ("decided", "completed")}
+                out_of_pkt = [cid for cid in cited_ids if cid not in pkt_allowed and cid not in known_cycles]
+                if out_of_pkt:
+                    errors.append(f"cited_exp_ids not present in frozen evidence packet: {out_of_pkt}")
 
     # 4) Validate host, action-specific spec, inner blueprint citations, AND expanded graph + param budget!
     target_host = str(proposal.get("target_host", "gru_internal_reg"))
@@ -867,6 +891,7 @@ def validate_research_proposal(
         errors.append(f"unknown target_host '{target_host}' (allowed: {list(AVAILABLE_INTERNAL_HOSTS_V1)})")
 
     bp_spec: BlueprintSpec | None = None
+    reused_from_library = False
     compiled_candidate_graph: EverEvoGraph | None = None
     compiled_control_graph: EverEvoGraph | None = None
     reopening_dormant = False
@@ -876,23 +901,39 @@ def validate_research_proposal(
         if ab_kind not in SUPPORTED_ABLATION_KINDS:
             errors.append(f"unsupported ablation_kind '{ab_kind}' (allowed: {list(SUPPORTED_ABLATION_KINDS)})")
         if not errors:
-            host_g = make_internal_register_recurrent_host(target_host, dim=target_dim)
-            compiled_control_graph = host_g
-            if ab_kind == "disable_reads":
-                compiled_candidate_graph = make_internal_register_recurrent_host(target_host, dim=target_dim, access_disabled=True)
-            else:
-                b_idx = int(proposal.get("bypass_node_idx", 4))
-                compiled_candidate_graph = bypass_component(host_g, b_idx)
-            v_rep = verify_graph_v1(compiled_candidate_graph, policy=campaign_policy)
-            if not v_rep["valid"]:
-                errors.append(f"defective ablation graph rejected: {v_rep['errors']}")
+            try:
+                host_g = make_internal_register_recurrent_host(target_host, dim=target_dim)
+                compiled_control_graph = host_g
+                if ab_kind == "disable_reads":
+                    compiled_candidate_graph = make_internal_register_recurrent_host(target_host, dim=target_dim, access_disabled=True)
+                else:
+                    raw_bidx = proposal.get("bypass_node_idx", 4)
+                    if isinstance(raw_bidx, bool) or not isinstance(raw_bidx, int):
+                        errors.append(f"invalid bypass_node_idx {raw_bidx!r}: expected integer node index")
+                    elif raw_bidx <= 0 or raw_bidx >= len(host_g.nodes) - 1:
+                        errors.append(
+                            f"bypass_node_idx={raw_bidx} out of valid internal range 1..{len(host_g.nodes) - 2}"
+                        )
+                    else:
+                        compiled_candidate_graph = bypass_component(host_g, raw_bidx)
+                if not errors and compiled_candidate_graph is not None:
+                    v_rep = verify_graph_v1(compiled_candidate_graph, policy=campaign_policy)
+                    if not v_rep["valid"]:
+                        errors.append(f"defective ablation graph rejected: {v_rep['errors']}")
+            except Exception as exc:
+                errors.append(f"ablation construction failed: {type(exc).__name__}: {exc}")
     else:
         if action == "request_experiment" and proposal.get("reuse_blueprint_id"):
-            bp_row = store.get_blueprint(str(proposal["reuse_blueprint_id"]), int(proposal.get("reuse_blueprint_version", 1)))
-            if bp_row is None or bp_row["is_fixture"]:
-                errors.append(f"requested reuse blueprint '{proposal.get('reuse_blueprint_id')}' not found in measured library")
+            raw_ver = proposal.get("reuse_blueprint_version", 1)
+            if isinstance(raw_ver, bool) or not isinstance(raw_ver, int) or raw_ver < 1:
+                errors.append(f"invalid reuse_blueprint_version {raw_ver!r}: expected positive integer")
             else:
-                bp_spec = BlueprintSpec.from_dict(bp_row["spec"])
+                bp_row = store.get_blueprint(str(proposal["reuse_blueprint_id"]), raw_ver)
+                if bp_row is None or bp_row["is_fixture"]:
+                    errors.append(f"requested reuse blueprint '{proposal.get('reuse_blueprint_id')}' not found in measured library")
+                else:
+                    bp_spec = BlueprintSpec.from_dict(bp_row["spec"])
+                    reused_from_library = True
         else:
             bp_raw = proposal.get("blueprint")
             if not isinstance(bp_raw, dict):
@@ -909,6 +950,19 @@ def validate_research_proposal(
                 missing_inner = _verify_cited_ids_resolvable(store, list(bp_spec.evidence_ids))
                 if missing_inner:
                     errors.append(f"fabricated or sealed blueprint.evidence_ids rejected: {missing_inner}")
+                # Packet-membership check applies to NEWLY proposed blueprints (existing library blueprints
+                # carry accumulated historical trial provenance verified against SQLite above!).
+                if (
+                    not reused_from_library
+                    and isinstance(evidence_snapshot, dict)
+                    and isinstance(evidence_snapshot.get("resolvable_exp_ids"), list)
+                    and len(evidence_snapshot["resolvable_exp_ids"]) > 0
+                ):
+                    pkt_allowed = set(str(x) for x in evidence_snapshot["resolvable_exp_ids"])
+                    known_cycles = {c["cycle_id"] for c in store.list_cycles() if c["status"] in ("decided", "completed")}
+                    out_inner = [cid for cid in bp_spec.evidence_ids if str(cid) not in pkt_allowed and str(cid) not in known_cycles]
+                    if out_inner:
+                        errors.append(f"blueprint.evidence_ids not present in frozen evidence packet: {out_inner}")
 
             # Verify no conflicting identity under an existing (blueprint_id, version)!
             existing_id_row = store.get_blueprint(bp_spec.blueprint_id, bp_spec.version)

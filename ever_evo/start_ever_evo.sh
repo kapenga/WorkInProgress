@@ -45,6 +45,9 @@ R_MODE="${3:-live_local}"
 BASE_URL="${4:-http://localhost:8001/v1}"
 CONCURRENCY="${5:-2}"
 LOG_FILE="${6:-ever_evo.log}"
+BUDGET_LANE_S="${BUDGET_LANE_S:-36000}"
+REVIEW_EVALS="${REVIEW_EVALS:-24}"
+REVIEW_HOURS="${REVIEW_HOURS:-6.0}"
 
 if [ "$R_MODE" = "scripted" ]; then
   echo "[ERROR] Refusing scripted researcher mode on live journal workspace!" >&2
@@ -64,6 +67,9 @@ nohup "$PY_BIN" -u scripts/run_ever_evo.py run \
   --eval-n 64 \
   --dim 128 \
   --split dev \
+  --budget-gpu-seconds "$BUDGET_LANE_S" \
+  --review-every-evals "$REVIEW_EVALS" \
+  --review-every-hours "$REVIEW_HOURS" \
   --device cuda > "$LOG_FILE" 2>&1 < /dev/null &
 PID=$!
 sleep 1

@@ -20,8 +20,10 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -191,10 +193,16 @@ class MultiDeviceWorkerPool:
         *,
         max_jobs_per_worker: int,
         kinds: tuple[str, ...],
+        worker_timeout_seconds: float | None = None,
     ) -> list[dict[str, Any]]:
-        """Spawn one isolated Python worker process per `(GPU, lane)` pinning CUDA_VISIBLE_DEVICES per GPU."""
+        """Spawn isolated worker processes pinned per GPU with bounded timeout monitoring & lease reclamation.
+
+        Uses per-worker temp files (no pipe deadlock) and polls with a strict deadline instead of
+        blocking forever in `p.communicate()`. Terminates hung workers and reclaims their leases immediately!
+        """
         pkg_root = str(Path(__file__).resolve().parent.parent)
         cfg_json = json.dumps(self.cfg.to_dict())
+        eff_timeout = float(worker_timeout_seconds) if worker_timeout_seconds is not None else max(120.0, float(self.cfg.lease_ttl_seconds) + 60.0)
         worker_script = "\n".join([
             "import json, sys",
             "from pathlib import Path",
@@ -209,63 +217,161 @@ class MultiDeviceWorkerPool:
             "out = r.drain_all_pending(device_str=args['local_device'], max_jobs=args['max_jobs'], kinds=tuple(args['kinds']))",
             "print(json.dumps({'worker_id': args['worker_id'], 'n_done': len(out)}))",
         ])
-        procs: list[tuple[WorkerSlotSpec, subprocess.Popen]] = []
-        for sl in slots:
-            env = dict(os.environ)
-            if sl.physical_gpu_slot >= 0:
-                env["CUDA_VISIBLE_DEVICES"] = str(sl.physical_gpu_slot)
-                local_dev = "cuda:0"
-            else:
-                local_dev = sl.device_str
-            payload = json.dumps({
-                "cfg": json.loads(cfg_json),
-                "db_path": str(self.store.db_path),
-                "journal_mode": self.store.journal_mode,
-                "worker_id": sl.worker_id,
-                "local_device": local_dev,
-                "phys_slot": sl.physical_gpu_slot,
-                "max_jobs": int(max_jobs_per_worker),
-                "kinds": list(kinds),
-            })
-            p = subprocess.Popen(
-                [sys.executable, "-c", worker_script, payload],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            procs.append((sl, p))
+        log_dir = Path(tempfile.mkdtemp(prefix="ever_evo_sub_"))
+        procs: list[dict[str, Any]] = []
+        try:
+            for idx, sl in enumerate(slots):
+                env = dict(os.environ)
+                if sl.physical_gpu_slot >= 0:
+                    env["CUDA_VISIBLE_DEVICES"] = str(sl.physical_gpu_slot)
+                    local_dev = "cuda:0"
+                else:
+                    local_dev = sl.device_str
+                payload = json.dumps({
+                    "cfg": json.loads(cfg_json),
+                    "db_path": str(self.store.db_path),
+                    "journal_mode": self.store.journal_mode,
+                    "worker_id": sl.worker_id,
+                    "local_device": local_dev,
+                    "phys_slot": sl.physical_gpu_slot,
+                    "max_jobs": int(max_jobs_per_worker),
+                    "kinds": list(kinds),
+                })
+                out_p = log_dir / f"w{idx}_out.log"
+                err_p = log_dir / f"w{idx}_err.log"
+                out_f = open(out_p, "w", encoding="utf-8")
+                err_f = open(err_p, "w", encoding="utf-8")
+                p = subprocess.Popen(
+                    [sys.executable, "-c", worker_script, payload],
+                    env=env,
+                    stdout=out_f,
+                    stderr=err_f,
+                    text=True,
+                )
+                procs.append({
+                    "slot": sl,
+                    "proc": p,
+                    "out_p": out_p,
+                    "err_p": err_p,
+                    "out_f": out_f,
+                    "err_f": err_f,
+                    "started": time.monotonic(),
+                    "done": False,
+                    "timed_out": False,
+                    "reclaimed_jobs": [],
+                })
 
-        summaries: list[dict[str, Any]] = []
-        for sl, p in procs:
-            out_s, err_s = p.communicate()
-            summaries.append({
-                "worker_id": sl.worker_id,
-                "device": sl.device_str,
-                "physical_gpu_slot": sl.physical_gpu_slot,
-                "returncode": int(p.returncode),
-                "stdout": (out_s or "").strip()[-400:],
-                "stderr": (err_s or "").strip()[-400:],
-            })
-        return summaries
+            while any(not entry["done"] for entry in procs):
+                now_m = time.monotonic()
+                for entry in procs:
+                    if entry["done"]:
+                        continue
+                    p: subprocess.Popen = entry["proc"]
+                    sl: WorkerSlotSpec = entry["slot"]
+                    rc = p.poll()
+                    if rc is not None:
+                        entry["done"] = True
+                        if int(rc) != 0:
+                            entry["reclaimed_jobs"] = self.store.reclaim_worker_leases(
+                                sl.worker_id, f"subprocess_exit_rc_{rc}"
+                            )
+                    elif (now_m - entry["started"]) > eff_timeout:
+                        entry["timed_out"] = True
+                        try:
+                            p.terminate()
+                            p.wait(timeout=2.0)
+                        except Exception:
+                            try:
+                                p.kill()
+                                p.wait(timeout=2.0)
+                            except Exception:
+                                pass
+                        entry["done"] = True
+                        entry["reclaimed_jobs"] = self.store.reclaim_worker_leases(
+                            sl.worker_id, f"subprocess_timeout_{eff_timeout:.1f}s"
+                        )
+                if any(not entry["done"] for entry in procs):
+                    time.sleep(0.05)
+
+            summaries: list[dict[str, Any]] = []
+            for entry in procs:
+                entry["out_f"].close()
+                entry["err_f"].close()
+                out_s = entry["out_p"].read_text(encoding="utf-8", errors="replace").strip()[-400:]
+                err_s = entry["err_p"].read_text(encoding="utf-8", errors="replace").strip()[-400:]
+                rc_val = -9 if entry["timed_out"] else int(entry["proc"].returncode if entry["proc"].returncode is not None else -1)
+                sl = entry["slot"]
+                summaries.append({
+                    "worker_id": sl.worker_id,
+                    "device": sl.device_str,
+                    "physical_gpu_slot": sl.physical_gpu_slot,
+                    "returncode": rc_val,
+                    "timed_out": bool(entry["timed_out"]),
+                    "reclaimed_jobs": list(entry["reclaimed_jobs"]),
+                    "stdout": out_s,
+                    "stderr": err_s or ("worker_timeout" if entry["timed_out"] else ""),
+                })
+            return summaries
+        finally:
+            for entry in procs:
+                for fk in ("out_f", "err_f"):
+                    try:
+                        entry[fk].close()
+                    except Exception:
+                        pass
+            shutil.rmtree(log_dir, ignore_errors=True)
 
     def drain_pending(
         self,
         *,
         max_jobs_per_worker: int = 200,
         kinds: tuple[str, ...] = ("train_eval",),
+        worker_timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
-        """Drain pending jobs asynchronously across ALL configured device/lane workers!"""
+        """Drain pending jobs asynchronously across ALL configured device/lane workers!
+
+        Skips empty launches (`count_runnable_jobs == 0`), surfaces subprocess failures, reclaims dead
+        worker leases, and raises `RuntimeError` visibly if no healthy workers remain while jobs are pending!
+        """
         t0 = time.monotonic()
         if self.store.is_paused() or self.store.is_draining():
-            return {"results": [], "worker_slots": len(self.slots), "elapsed_s": 0.0, "paused_or_draining": True}
+            return {"mode": "paused_or_draining", "results": [], "worker_slots": len(self.slots), "worker_failures": [], "elapsed_s": 0.0, "paused_or_draining": True}
+
+        if self.store.count_runnable_jobs(kinds=kinds) == 0:
+            return {"mode": "skipped_empty", "n_processed": 0, "results": [], "worker_slots": len(self.slots), "worker_failures": [], "elapsed_s": 0.0, "paused_or_draining": False}
 
         if self.use_subprocesses:
-            sub_res = self._run_subprocess_pool(self.slots, max_jobs_per_worker=max_jobs_per_worker, kinds=kinds)
+            kw_sub: dict[str, Any] = {"max_jobs_per_worker": max_jobs_per_worker, "kinds": kinds}
+            if worker_timeout_seconds is not None:
+                kw_sub["worker_timeout_seconds"] = float(worker_timeout_seconds)
+            sub_res = self._run_subprocess_pool(self.slots, **kw_sub)
+            failures = [s for s in sub_res if int(s.get("returncode", 0)) != 0]
+            for f_item in failures:
+                wid = str(f_item.get("worker_id") or "")
+                if wid:
+                    self.store.reclaim_worker_leases(wid, f"subprocess_failed_rc_{f_item.get('returncode')}")
+            remaining = self.store.count_runnable_jobs(kinds=kinds)
+            # If partial failure left runnable jobs behind while healthy workers existed, attempt one bounded recovery pass!
+            if failures and remaining > 0 and len(failures) < len(sub_res):
+                healthy_wids = {str(s.get("worker_id")) for s in sub_res if int(s.get("returncode", 0)) == 0}
+                healthy_slots = [sl for sl in self.slots if sl.worker_id in healthy_wids] or self.slots
+                sub_rec = self._run_subprocess_pool(healthy_slots, **kw_sub)
+                sub_res.extend(sub_rec)
+                failures.extend([s for s in sub_rec if int(s.get("returncode", 0)) != 0])
+                remaining = self.store.count_runnable_jobs(kinds=kinds)
+            if failures and remaining > 0:
+                err_msgs = "; ".join(
+                    f"{f.get('worker_id', 'worker')}(rc={f.get('returncode')}): {f.get('stderr', '')[:160]}"
+                    for f in failures[:4]
+                )
+                raise RuntimeError(
+                    f"Subprocess worker pool failed ({len(failures)} failed worker(s), {remaining} runnable job(s) remaining): {err_msgs}"
+                )
             return {
                 "mode": "subprocess_pool",
                 "worker_slots": len(self.slots),
                 "subprocess_summaries": sub_res,
+                "worker_failures": failures,
                 "elapsed_s": round(time.monotonic() - t0, 4),
                 "paused_or_draining": False,
             }
@@ -287,20 +393,29 @@ class MultiDeviceWorkerPool:
             "worker_slots": len(self.slots),
             "n_processed": len(results),
             "results": results,
+            "worker_failures": [],
             "elapsed_s": round(time.monotonic() - t0, 4),
             "paused_or_draining": False,
         }
 
-    def drain_solo_retime_jobs(self, *, max_jobs: int = 16) -> dict[str, Any]:
-        """Execute `kind='retime_solo'` jobs strictly at `c=1` on a single exclusive device slot!"""
-        if not self.slots:
-            return {"n_processed": 0, "results": []}
+    def drain_solo_retime_jobs(self, *, max_jobs: int = 16, worker_timeout_seconds: float | None = None) -> dict[str, Any]:
+        """Execute `kind='retime_solo'` jobs strictly at `c=1` on a single exclusive device slot (skips when empty!)."""
+        if not self.slots or self.store.is_paused() or self.store.is_draining():
+            return {"mode": "skipped_empty", "n_processed": 0, "results": [], "worker_failures": []}
+        if self.store.count_runnable_jobs(kinds=("retime_solo",)) == 0:
+            return {"mode": "skipped_empty", "n_processed": 0, "results": [], "worker_failures": []}
         solo_slot = self.slots[0]
         if self.use_subprocesses:
-            sub = self._run_subprocess_pool([solo_slot], max_jobs_per_worker=max_jobs, kinds=("retime_solo",))
-            return {"mode": "subprocess_solo", "slot": solo_slot.worker_id, "subprocess_summaries": sub}
+            kw_sub: dict[str, Any] = {"max_jobs_per_worker": max_jobs, "kinds": ("retime_solo",)}
+            if worker_timeout_seconds is not None:
+                kw_sub["worker_timeout_seconds"] = float(worker_timeout_seconds)
+            sub = self._run_subprocess_pool([solo_slot], **kw_sub)
+            failures = [s for s in sub if int(s.get("returncode", 0)) != 0]
+            if failures and self.store.count_runnable_jobs(kinds=("retime_solo",)) > 0:
+                raise RuntimeError(f"Solo retime subprocess worker failed: {failures[0].get('stderr', '')[:160]}")
+            return {"mode": "subprocess_solo", "slot": solo_slot.worker_id, "subprocess_summaries": sub, "worker_failures": failures}
         res = self._run_thread_worker(solo_slot, max_jobs=max_jobs, kinds=("retime_solo",))
-        return {"mode": "thread_solo", "slot": solo_slot.worker_id, "n_processed": len(res), "results": res}
+        return {"mode": "thread_solo", "slot": solo_slot.worker_id, "n_processed": len(res), "results": res, "worker_failures": []}
 
 
 def build_device_timeline(store: EverEvoStore, *, batch_id: str | None = None) -> list[dict[str, Any]]:

@@ -83,6 +83,53 @@ EVER_EVO_EVAL_PROTOCOL_VERSION = "ever_evo_eval_v2_ref_scorer"
 LEGACY_QUARANTINED_PROTOCOL_VERSION = "ever_evo_eval_v1_compact"
 
 
+def build_eval_protocol_contract(
+    *,
+    split: str,
+    steps: int,
+    batch_size: int,
+    eval_n: int,
+    arena_mix: str = "v5_reasoning",
+    eval_protocol_version: str = EVER_EVO_EVAL_PROTOCOL_VERSION,
+    optimizer: str = "adamw_wd0.01_clip1.0",
+    precision: str = "auto",
+    world_policy: str = "ever_evo_disjoint_v2",
+) -> dict[str, Any]:
+    """Frozen comparability contract for grouping confirmations, mining, and cross-host promotion."""
+    core = {
+        "eval_protocol_version": str(eval_protocol_version),
+        "split": str(split),
+        "arena_mix": str(arena_mix),
+        "steps": int(steps),
+        "batch_size": int(batch_size),
+        "eval_n": int(eval_n),
+        "optimizer": str(optimizer),
+        "precision": str(precision),
+        "world_policy": str(world_policy),
+    }
+    return {**core, "protocol_fingerprint": canonical_sha256(core)}
+
+
+def protocol_fingerprint_from_dict(proto: dict[str, Any] | None) -> str:
+    """Compute comparability fingerprint from a saved experiment or trial contract protocol dict."""
+    if not isinstance(proto, dict) or not proto:
+        return "unknown_protocol"
+    if proto.get("protocol_fingerprint"):
+        return str(proto["protocol_fingerprint"])
+    core = {
+        "eval_protocol_version": str(proto.get("eval_protocol_version", "unknown")),
+        "split": str(proto.get("split", "unknown")),
+        "arena_mix": str(proto.get("arena_mix", "v5_reasoning")),
+        "steps": int(proto.get("steps", 0)),
+        "batch_size": int(proto.get("batch_size", 0)),
+        "eval_n": int(proto.get("eval_n", 0)),
+        "optimizer": str(proto.get("optimizer", "adamw_wd0.01_clip1.0")),
+        "precision": str(proto.get("precision", "auto")),
+        "world_policy": str(proto.get("world_policy", "ever_evo_disjoint_v2")),
+    }
+    return canonical_sha256(core)
+
+
 def _ranges_overlap(a0: int, a1: int, b0: int, b1: int) -> bool:
     return max(int(a0), int(b0)) < min(int(a1), int(b1))
 
@@ -212,14 +259,22 @@ class CampaignPolicy:
 
 @dataclass(frozen=True)
 class BudgetPolicy:
-    """Configurable compute, exploration floor, AI trial cap, and review cadence policy."""
-    total_search_gpu_seconds: float = 36_000.0          # 10 GPU-hours default rolling window
+    """Configurable compute, exploration floor, AI trial cap, and review cadence policy.
+
+    All `*_gpu_seconds` limits are measured in `budget_unit="worker_lane_seconds"` (the exact sum
+    of per-job active GPU/worker seconds across concurrent lanes; physical GPU-seconds are also
+    reported alongside lane-seconds in budget summaries and journals).
+    """
+    budget_unit: str = "worker_lane_seconds"
+    total_search_gpu_seconds: float = 36_000.0          # 10 worker-lane-hours default rolling window
     budget_window_seconds: float = 86_400.0             # 24-hour rolling wall-clock window
     min_exploration_gpu_frac: float = 0.15              # Protect >= 15% strictly for independent exploration
     max_ai_trial_gpu_frac: float = 0.10                 # Cap AI-requested trials at <= 10% (incl. controls & retries)
+    reserve_ai_review_room: bool = True                 # Protect 10% AI review room from being exhausted by search buckets
     charge_controls_and_retries: bool = True
-    review_trigger_new_evals: int = 5000
+    review_trigger_new_evals: int = 24                  # Trigger automatic review after 24 new evals (reachable within budget!)
     review_trigger_hours: float = 6.0
+    review_trigger_budget_frac: float = 0.25            # Or once 25% of search budget is consumed
     max_ai_tokens_per_review: int = 32_768
     max_ai_retries: int = 2
     max_ai_revisions: int = 1
@@ -238,6 +293,13 @@ class BudgetPolicy:
     def non_exploration_cap_gpu_seconds(self) -> float:
         """Maximum GPU-seconds consumable by non-exploration buckets while protecting the >=15% exploration floor."""
         return float(self.total_search_gpu_seconds * max(0.0, 1.0 - self.min_exploration_gpu_frac))
+
+    @property
+    def non_ai_search_cap_gpu_seconds(self) -> float:
+        """Maximum GPU-seconds consumable by non-AI buckets when `reserve_ai_review_room=True`."""
+        if not self.reserve_ai_review_room:
+            return float(self.total_search_gpu_seconds)
+        return float(self.total_search_gpu_seconds * max(0.0, 1.0 - self.max_ai_trial_gpu_frac))
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

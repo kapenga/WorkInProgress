@@ -27,6 +27,7 @@ from ever_evo.config import (
     LEGACY_QUARANTINED_PROTOCOL_VERSION,
     CampaignPolicy,
     canonical_sha256,
+    protocol_fingerprint_from_dict,
 )
 from ever_evo.db import EverEvoStore
 from ever_evo.graph_ir import (
@@ -64,6 +65,24 @@ ETYPES_POOL: tuple[str, ...] = ("direct", "scale", "linear")
 # Library statuses eligible for ordinary evolutionary reuse (explicitly EXCLUDES unvalidated `experimental`!)
 ELIGIBLE_LIBRARY_STATUSES: tuple[str, ...] = ("established", "validated", "observed")
 
+# Rows belonging to research-cycle trials, matched controls, ablations, or solo retimes remain
+# searchable as scientific evidence, but are EXCLUDED from ordinary breeding, priors & confirmation!
+NON_BREEDING_STAGES: frozenset[str] = frozenset({"ai_trial", "ablation", "retime_solo", "control"})
+NON_BREEDING_MODES: frozenset[str] = frozenset({"candidate", "matched_control", "control", "ablation", "retime_solo"})
+
+
+def is_eligible_discovery_row(row: dict[str, Any]) -> bool:
+    """True iff an experiment row comes from ordinary discovery/confirmation (NOT AI trials/controls/ablations)."""
+    if str(row.get("stage", "")).strip() in NON_BREEDING_STAGES:
+        return False
+    if str(row.get("mode", "")).strip() in NON_BREEDING_MODES:
+        return False
+    if str(row.get("origin", "")).startswith("neural_mechanic:"):
+        return False
+    if str(row.get("cycle_id", "")).strip():
+        return False
+    return True
+
 
 def compute_eval_contract_sha256(
     canonical_hash: str,
@@ -99,33 +118,59 @@ def build_measured_population_archive(
     *,
     policy: CampaignPolicy | None = None,
     min_seeds_confirmed: int = 2,
+    eligible_for_breeding_only: bool = True,
+    target_protocol_fingerprint: str | None = None,
 ) -> dict[str, Any]:
-    """Aggregate measured, stable, non-quarantined `ever_evo` graphs into persistent niches."""
+    """Aggregate measured, non-quarantined `ever_evo` graphs strictly within comparable protocol groups.
+
+    Guarantees (v3):
+      - Queries ALL rows (`stable_only=False`) so failed scientific seeds are preserved as terminal evidence!
+        Any `(canonical_hash, protocol_fingerprint)` with ANY failed seed is quarantined out of `entries`/
+        `niches` into `unstable_entries` and can NEVER qualify as a stable elite or block confirmations.
+      - Groups strictly by `(canonical_hash, protocol_fingerprint)` so incompatible runs (e.g. 4-step smoke
+        vs 1800-step dev) NEVER merge into a multi-seed confirmation.
+      - When `eligible_for_breeding_only=True` (default), strictly excludes research-cycle trials, matched
+        controls, ablations, and failed/dormant AI proposals from parent selection, priors, and confirmation.
+    """
     pol = policy or CampaignPolicy()
     rows = store.query_experiments(
         source_version="ever_evo",
-        stable_only=True,
+        stable_only=False,
         include_fixtures=False,
         include_sealed_holdouts=False,
         include_quarantined=False,
     )
-    by_hash: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_key: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
-        # Quarantine old compact-scorer protocol rows from parent selection & promotion!
         proto = r.get("protocol") or {}
         if proto.get("eval_protocol_version") == LEGACY_QUARANTINED_PROTOCOL_VERSION:
             continue
         if not (r.get("genome") or {}).get("nodes"):
             continue
-        by_hash[str(r["canonical_hash"])].append(r)
+        if eligible_for_breeding_only and not is_eligible_discovery_row(r):
+            continue
+        pf = protocol_fingerprint_from_dict(proto)
+        if target_protocol_fingerprint is not None and pf != str(target_protocol_fingerprint):
+            continue
+        by_key[(str(r["canonical_hash"]), pf)].append(r)
 
     entries: list[dict[str, Any]] = []
-    for ch, grp in sorted(by_hash.items()):
-        by_seed: dict[int, dict[str, Any]] = {}
+    unstable_entries: list[dict[str, Any]] = []
+    for (ch, pf), grp in sorted(by_key.items()):
+        stable_by_seed: dict[int, dict[str, Any]] = {}
+        failed_by_seed: dict[int, dict[str, Any]] = {}
         for r in grp:
-            by_seed[int(r["seed"])] = r
-        st = [by_seed[s] for s in sorted(by_seed)]
-        rep = st[0]
+            sd = int(r["seed"])
+            if bool(r.get("stable")):
+                if sd not in failed_by_seed:
+                    stable_by_seed[sd] = r
+            else:
+                failed_by_seed[sd] = r
+                stable_by_seed.pop(sd, None)
+
+        st = [stable_by_seed[s] for s in sorted(stable_by_seed)]
+        fl = [failed_by_seed[s] for s in sorted(failed_by_seed)]
+        rep = st[0] if st else fl[0]
         try:
             g_obj = EverEvoGraph.from_dict(rep["genome"])
             if not verify_graph_v1(g_obj, pol)["valid"]:
@@ -140,14 +185,20 @@ def build_measured_population_archive(
         st_vals = [float(r["cost"].get("total_state_floats", 0.0)) for r in st]
         p_vals = [float(r["cost"].get("parameters", 0.0)) for r in st]
 
-        entries.append({
+        has_failed_seed = len(fl) > 0
+        entry = {
             "canonical_hash": ch,
+            "protocol_fingerprint": pf,
+            "protocol": dict(rep.get("protocol") or {}),
             "arch_id": rep["arch_id"],
             "host_id": rep.get("host_id") or rep.get("anatomy_class") or "ever_evo",
             "origin": rep.get("origin", ""),
-            "seeds": sorted(by_seed.keys()),
-            "n_seeds": len(by_seed),
-            "confirmed": len(by_seed) >= int(min_seeds_confirmed),
+            "seeds": sorted(stable_by_seed.keys()),
+            "failed_seeds": sorted(failed_by_seed.keys()),
+            "has_failed_seed": has_failed_seed,
+            "abort_reasons": sorted({str(r.get("abort_reason", "")) for r in fl if r.get("abort_reason")}),
+            "n_seeds": len(stable_by_seed),
+            "confirmed": (not has_failed_seed) and (len(stable_by_seed) >= int(min_seeds_confirmed)),
             "quality_q": float(statistics.mean(q_vals)) if q_vals else 0.0,
             "legacy_overall": float(statistics.mean(leg_vals)) if leg_vals else 0.0,
             "swap_both": float(statistics.mean(swap_vals)) if swap_vals else 0.0,
@@ -157,11 +208,17 @@ def build_measured_population_archive(
             "root_founders": list(rep.get("root_founders") or [ch[:12]]),
             "parent_ids": list(rep.get("parent_ids") or []),
             "exp_ids": [r["exp_id"] for r in st],
+            "all_exp_ids": [r["exp_id"] for r in (st + fl)],
             "graph": g_obj,
-        })
+        }
+        if has_failed_seed or not st:
+            unstable_entries.append(entry)
+        else:
+            entries.append(entry)
 
     # Rank overall (multi-seed confirmed gets slight tie-preference over unconfirmed single-seed)
-    entries.sort(key=lambda e: (-e["quality_q"], -int(e["confirmed"]), e["canonical_hash"]))
+    entries.sort(key=lambda e: (-e["quality_q"], -int(e["confirmed"]), e["canonical_hash"], e["protocol_fingerprint"]))
+    unstable_entries.sort(key=lambda e: (-e["quality_q"], e["canonical_hash"], e["protocol_fingerprint"]))
 
     niches: dict[str, list[dict[str, Any]]] = {
         "overall": entries[:8],
@@ -192,7 +249,9 @@ def build_measured_population_archive(
     return {
         "n_measured_archs": len(entries),
         "n_confirmed_archs": sum(1 for e in entries if e["confirmed"]),
+        "n_unstable_archs": len(unstable_entries),
         "entries": entries,
+        "unstable_entries": unstable_entries,
         "niches": niches,
     }
 
@@ -204,21 +263,23 @@ def select_parents_with_ancestry_cap(
     k: int = 4,
     max_founder_share: float = 0.50,
 ) -> list[dict[str, Any]]:
-    """Performance-selected parent sampling across persistent niches with strict ancestry/founder-share caps!
+    """Performance-selected parent sampling with guaranteed niche slots & strict EVERY-founder caps!
 
-    Changing measured winners changes the ranked niche pool -> directly changes selected parents under
-    an identical RNG seed.
+    Fixes v2 issues:
+      - Counts EVERY contributing founder in `root_founders` (not just `sorted(rfs)[0]`)!
+      - NEVER drops the cap when the pool empties (returns `< k` so callers backfill with independent scratch).
+      - Reserves explicit per-niche slots (`overall`, `fast`, `compact_state`, `retrieval`) before tournament fill.
     """
-    entries: list[dict[str, Any]] = list(archive.get("entries") or [])
+    entries: list[dict[str, Any]] = [e for e in (archive.get("entries") or []) if not e.get("has_failed_seed")]
     if not entries:
         return []
 
-    # Build deduplicated niche elite pool preserving exact performance order!
+    niches = archive.get("niches") or {}
     pool: list[dict[str, Any]] = []
     seen_h: set[str] = set()
-    for nname in sorted((archive.get("niches") or {}).keys()):
-        for e in archive["niches"][nname]:
-            if e["canonical_hash"] not in seen_h:
+    for nname in sorted(niches.keys()):
+        for e in niches[nname]:
+            if not e.get("has_failed_seed") and e["canonical_hash"] not in seen_h:
                 seen_h.add(e["canonical_hash"])
                 pool.append(e)
     for e in entries:
@@ -226,34 +287,62 @@ def select_parents_with_ancestry_cap(
             seen_h.add(e["canonical_hash"])
             pool.append(e)
 
-    # Sort pool primarily by quality_q (with confirmed multi-seed bonus) so top winners are always first!
-    pool.sort(key=lambda e: (-(e["quality_q"] + (0.005 if e["confirmed"] else 0.0)), e["canonical_hash"]))
+    pool.sort(key=lambda e: (-(e["quality_q"] + (0.005 if e.get("confirmed") else 0.0)), e["canonical_hash"]))
 
     selected: list[dict[str, Any]] = []
+    selected_hashes: set[str] = set()
     founder_counts: Counter[str] = Counter()
     max_per_founder = max(1, int(max(1, k) * max_founder_share))
 
-    def _founder_key(e: dict[str, Any]) -> str:
-        rfs = e.get("root_founders") or [e["canonical_hash"][:12]]
-        return str(sorted(rfs)[0])
+    def _founders_of(e: dict[str, Any]) -> tuple[str, ...]:
+        rfs = [str(x) for x in (e.get("root_founders") or []) if str(x)]
+        if not rfs:
+            return (str(e["canonical_hash"])[:12],)
+        return tuple(sorted(set(rfs)))
 
-    # First slot: deterministic top-performing parent (guarantees sensitivity to the best measured winner!)
-    top_e = pool[0]
-    selected.append(top_e)
-    founder_counts[_founder_key(top_e)] += 1
+    def _fits_cap(e: dict[str, Any]) -> bool:
+        return all(founder_counts[f] < max_per_founder for f in _founders_of(e))
 
-    # Remaining slots: tournament selection respecting founder cap!
+    def _admit(e: dict[str, Any]) -> None:
+        selected.append(e)
+        selected_hashes.add(e["canonical_hash"])
+        for f in _founders_of(e):
+            founder_counts[f] += 1
+
+    # 1) Guaranteed niche representation: overall leader first (guarantees performance sensitivity!),
+    #    then distinct top leaders of fast / compact_state / retrieval niches if they fit the founder cap!
+    if niches:
+        for nname in ("overall", "fast", "compact_state", "retrieval"):
+            if len(selected) >= k:
+                break
+            for cand in niches.get(nname, ()):
+                if cand.get("has_failed_seed"):
+                    continue
+                if cand["canonical_hash"] in selected_hashes:
+                    continue
+                if _fits_cap(cand):
+                    _admit(cand)
+                    break
+    if not selected:
+        for cand in pool:
+            if _fits_cap(cand):
+                _admit(cand)
+                break
+
+    # 2) Tournament fill strictly respecting EVERY founder's cap (NEVER drops cap!)
     attempts = 0
-    while len(selected) < k and attempts < k * 8:
+    while len(selected) < k and attempts < k * 12:
         attempts += 1
-        elig = [e for e in pool if founder_counts[_founder_key(e)] < max_per_founder]
+        elig = [e for e in pool if _fits_cap(e)]
         if not elig:
-            elig = pool
-        t_sz = min(3, len(elig))
-        cands = [elig[rng.randrange(len(elig))] for _ in range(t_sz)]
-        winner = max(cands, key=lambda e: (e["quality_q"], int(e["confirmed"]), e["swap_both"], -pool.index(e)))
-        selected.append(winner)
-        founder_counts[_founder_key(winner)] += 1
+            break
+        # Prefer distinct parents while distinct eligible parents exist
+        distinct_elig = [e for e in elig if e["canonical_hash"] not in selected_hashes]
+        cand_pool = distinct_elig if distinct_elig else elig
+        t_sz = min(3, len(cand_pool))
+        cands = [cand_pool[rng.randrange(len(cand_pool))] for _ in range(t_sz)]
+        winner = max(cands, key=lambda e: (e["quality_q"], int(bool(e.get("confirmed"))), float(e.get("swap_both", 0.0)), -pool.index(e)))
+        _admit(winner)
 
     return selected
 
@@ -263,46 +352,104 @@ def select_multiseed_confirmation_candidates(
     *,
     target_seeds: tuple[int, ...],
     max_promote: int = 2,
+    store: EverEvoStore | None = None,
+    arena_mix: str = "v5_reasoning",
+    default_seed_offset: int = 0,
 ) -> list[dict[str, Any]]:
-    """Select promising partial-seed niche leaders needing remaining seeds for comparable multi-seed evidence."""
+    """Select promising stable partial-seed niche leaders needing unattempted seeds for comparable confirmation.
+
+    Fixes v2 blocking bug:
+      - Strictly skips any architecture with ANY failed seed (`has_failed_seed == True`).
+      - Filters already-scheduled/completed/failed `eval_contract_sha256` BEFORE applying `max_promote`,
+        so an attempted or blocked top entry NEVER prevents the next eligible candidate from confirming!
+      - Binds each confirmation to the candidate's OWN discovery protocol dict.
+    """
     req = [int(s) for s in target_seeds]
     if len(req) < 2:
         return []
     out: list[dict[str, Any]] = []
-    seen_h: set[str] = set()
+    seen_keys: set[tuple[str, str]] = set()
+    ordered_candidates: list[tuple[str, dict[str, Any]]] = []
     for nname in ("overall", "retrieval", "fast", "compact_state"):
         for e in (archive.get("niches") or {}).get(nname, ()):
-            ch = e["canonical_hash"]
-            if ch in seen_h:
-                continue
-            missing = [s for s in req if s not in set(e["seeds"])]
-            if missing:
-                seen_h.add(ch)
-                out.append({
-                    "entry": e,
-                    "missing_seeds": missing,
-                    "niche": nname,
-                })
-                if len(out) >= max_promote:
-                    return out
+            ordered_candidates.append((nname, e))
+    for e in (archive.get("entries") or []):
+        ordered_candidates.append(("overall", e))
+
+    for nname, e in ordered_candidates:
+        if e.get("has_failed_seed"):
+            continue
+        ck = (str(e["canonical_hash"]), str(e.get("protocol_fingerprint", "")))
+        if ck in seen_keys:
+            continue
+        tried_seeds = set(e.get("seeds") or []) | set(e.get("failed_seeds") or [])
+        missing = [s for s in req if s not in tried_seeds]
+        if not missing:
+            continue
+        proto = dict(e.get("protocol") or {})
+        schedulable_missing: list[int] = []
+        for msd in missing:
+            if store is not None and proto.get("steps") and proto.get("batch_size") and proto.get("eval_n") and proto.get("split"):
+                ev_sig = compute_eval_contract_sha256(
+                    str(e["canonical_hash"]),
+                    seed=int(msd),
+                    steps=int(proto["steps"]),
+                    batch_size=int(proto["batch_size"]),
+                    eval_n=int(proto["eval_n"]),
+                    split=str(proto["split"]),
+                    seed_offset=int(proto.get("seed_offset", default_seed_offset)),
+                    arena_mix=str(proto.get("arena_mix", arena_mix)),
+                    eval_protocol=str(proto.get("eval_protocol_version", EVER_EVO_EVAL_PROTOCOL_VERSION)),
+                )
+                if store.has_eval_signature(ev_sig, include_failed=True):
+                    continue
+            schedulable_missing.append(msd)
+        if schedulable_missing:
+            seen_keys.add(ck)
+            out.append({
+                "entry": e,
+                "missing_seeds": schedulable_missing,
+                "niche": nname,
+                "protocol": proto,
+            })
+            if len(out) >= max_promote:
+                return out
     return out
 
 
 # ---------------------------------------------------------------------------
-# Lightweight Empirical Markov Op Prior (Fit Strictly on Measured Winners!)
+# True Conditional Pair-Transition Markov Prior (+ Matched Shuffled-Score Ctrl!)
 # ---------------------------------------------------------------------------
-def fit_markov_op_prior(archive: dict[str, Any]) -> dict[str, Any]:
-    """Fit an empirical primitive-op & op-pair transition prior strictly from measured top winners."""
-    entries = list(archive.get("entries") or [])
+def fit_markov_op_prior(
+    archive: dict[str, Any],
+    *,
+    shuffle_scores_rng: random.Random | None = None,
+) -> dict[str, Any]:
+    """Fit marginal op weights AND conditional pair-transition tables `P(op_v | op_u)` from measured winners.
+
+    When `shuffle_scores_rng` is provided, randomly permutes quality scores across archive entries BEFORE
+    ranking & weighting transitions, yielding a matched-cost shuffled-score control prior!
+    """
+    entries = [e for e in (archive.get("entries") or []) if not e.get("has_failed_seed")]
     if len(entries) < 4:
-        return {"active": False, "op_weights": {}, "pair_weights": {}}
-    top_n = max(3, len(entries) // 2)
-    top = entries[:top_n]
+        return {"active": False, "op_weights": {}, "cond_transitions": {}, "pair_weights": {}, "shuffled": bool(shuffle_scores_rng)}
+
+    scored: list[tuple[float, dict[str, Any]]]
+    if shuffle_scores_rng is not None:
+        qs = [float(e["quality_q"]) for e in entries]
+        shuffle_scores_rng.shuffle(qs)
+        scored = sorted(zip(qs, entries), key=lambda x: (-x[0], x[1]["canonical_hash"]))
+    else:
+        scored = [(float(e["quality_q"]), e) for e in entries]
+
+    top_n = max(3, len(scored) // 2)
+    top = scored[:top_n]
     op_cnt: Counter[str] = Counter()
     pair_cnt: Counter[tuple[str, str]] = Counter()
-    for e in top:
+    cond_cnt: dict[str, Counter[str]] = defaultdict(Counter)
+    for q_val, e in top:
         g = expand_all_components(e["graph"])
-        w = max(0.05, float(e["quality_q"]) + 0.1)
+        w = max(0.05, float(q_val) + 0.1)
         for nd in g.nodes:
             if nd.op in ALL_MUTABLE_OPS:
                 op_cnt[nd.op] += w
@@ -311,10 +458,13 @@ def fit_markov_op_prior(archive: dict[str, Any]) -> dict[str, Any]:
             op_v = g.nodes[ed.dst].op
             if op_u in ALL_MUTABLE_OPS and op_v in ALL_MUTABLE_OPS:
                 pair_cnt[(op_u, op_v)] += w
+                cond_cnt[op_u][op_v] += w
     return {
         "active": bool(op_cnt),
+        "shuffled": bool(shuffle_scores_rng is not None),
         "n_top": top_n,
         "op_weights": dict(op_cnt),
+        "cond_transitions": {u: dict(vc) for u, vc in cond_cnt.items()},
         "pair_weights": {f"{u}->{v}": round(float(c), 4) for (u, v), c in pair_cnt.most_common(32)},
     }
 
@@ -336,7 +486,7 @@ def _weighted_choice(rng: random.Random, items: tuple[str, ...], weights: dict[s
 
 
 # ---------------------------------------------------------------------------
-# Open Primitive Scratch Generator (Arity-Safe & Guaranteed Live reg_read!)
+# Open Primitive Scratch Generator (Unweighted Pure Exploration OR Conditional Markov!)
 # ---------------------------------------------------------------------------
 def sample_primitive_scratch_graph(
     rng: random.Random,
@@ -344,20 +494,27 @@ def sample_primitive_scratch_graph(
     dim: int = 64,
     policy: CampaignPolicy | None = None,
     markov_prior: dict[str, Any] | None = None,
+    arm_label: str = "primitive_scratch",
 ) -> EverEvoGraph:
     """Build a fresh, valid, arity-safe primitive graph with delayed recurrence and live internal `reg_read`.
 
-    Strictly honors `EXECUTABLE_MAX_ARITY_V1` on every node (e.g., `bilinear`/`safe_div`/`dot_proj`
-    ALWAYS receive EXACTLY 2 inputs where one input carries `reg_read`, NEVER discarding the register!).
+    When `markov_prior` is None (pure `primitive_scratch`), sampling is 100% UNWEIGHTED/UNIFORM.
+    When `markov_prior` is active (`markov_guided` or `shuffled_prior_ctrl`), samples sequentially using
+    TRUE conditional pair transitions `P(op_a | op_pre)` and `P(op_b | op_a)` blended with uniform!
     """
     pol = policy or CampaignPolicy()
-    op_w = (markov_prior or {}).get("op_weights") if (markov_prior or {}).get("active") else None
+    use_prior = bool((markov_prior or {}).get("active"))
+    op_w = (markov_prior or {}).get("op_weights") if use_prior else None
+    cond_t = (markov_prior or {}).get("cond_transitions") if use_prior else None
+    pre_ops = ("silu", "tanh", "add", "linear", "rmsnorm")
     all_ops = ("gated_add", "convex_lerp", "tanh", "silu", "bilinear", "einstein", "mul", "complex_mul", "min", "max", "cos", "dot_proj", "safe_div", "sub")
 
     for _ in range(24):
-        op_a = _weighted_choice(rng, all_ops, op_w, blend_uniform=0.5)
-        op_b = _weighted_choice(rng, VARIADIC_OPS, op_w, blend_uniform=0.5)
-        op_pre = rng.choice(("silu", "tanh", "add", "linear", "rmsnorm"))
+        op_pre = _weighted_choice(rng, pre_ops, op_w, blend_uniform=0.4) if use_prior else rng.choice(pre_ops)
+        w_a = (cond_t.get(op_pre) or op_w) if (use_prior and isinstance(cond_t, dict)) else None
+        op_a = _weighted_choice(rng, all_ops, w_a, blend_uniform=0.35) if use_prior else rng.choice(all_ops)
+        w_b = (cond_t.get(op_a) or op_w) if (use_prior and isinstance(cond_t, dict)) else None
+        op_b = _weighted_choice(rng, VARIADIC_OPS, w_b, blend_uniform=0.35) if use_prior else rng.choice(VARIADIC_OPS)
         bnd_a = rng.choice(BOUNDS_POOL)
         bnd_b = rng.choice(("rmsnorm", "tanh_clamp"))
         init_a = rng.choice(INIT_POOL)
@@ -438,9 +595,14 @@ def sample_primitive_scratch_graph(
         g = EverEvoGraph(
             nodes=tuple(nodes),
             edges=tuple(edges),
-            name=f"prim_{op_pre}_{op_a}_{op_b}_d{delay_fb}",
-            root_founders=(f"prim_{op_a}_{op_b}_{bnd_a}_{delay_fb}",),
-            metadata={"strategy": "primitive_scratch", "core_op": op_a, "markov_guided": bool(op_w)},
+            name=f"{arm_label}_{op_pre}_{op_a}_{op_b}_d{delay_fb}",
+            root_founders=(f"{arm_label}_{op_a}_{op_b}_{bnd_a}_{delay_fb}",),
+            metadata={
+                "strategy": arm_label,
+                "core_op": op_a,
+                "markov_guided": bool(use_prior and not (markov_prior or {}).get("shuffled")),
+                "shuffled_prior_ctrl": bool(use_prior and (markov_prior or {}).get("shuffled")),
+            },
         )
         if verify_graph_v1(g, pol)["valid"]:
             return g
@@ -811,20 +973,29 @@ def build_evolution_proposals(
     policy: CampaignPolicy | None = None,
     avoid_hashes: set[str] | None = None,
     host_offset: int = 0,
+    target_protocol_fingerprint: str | None = None,
 ) -> list[dict[str, Any]]:
     """Generate a genuinely evolving, deduplicated mix of proposals for one round.
 
     Mixes:
-      1. `primitive_scratch`: independent open exploration (always protected, independent of researcher!).
-      2. `measured_parent_mutation` / `structural_mutation`: mutating performance-selected measured winners
-         (or diverse hosts when the archive is cold), using 8+ arity-safe structural operators!
-      3. `unrelated_crossover`: grafting subgraphs across distinct founder families when >= 2 parents exist!
-      4. `component_composition`: composing ONLY eligible library blueprints (`established`, `validated`,
-         `observed` — NEVER unvalidated `experimental`!) into measured winners or diverse hosts!
+      1. `primitive_scratch`: 100% UNWEIGHTED independent open exploration (always protected, zero prior!).
+      2. `markov_guided` & `shuffled_prior_ctrl`: equal-cost conditional pair-transition arms once archive
+         has >= 4 measured entries (score-shuffled control isolates genuine learned-prior gain!).
+      3. `structural_mutation`: mutating performance-selected measured winners carrying actual base `host_id`.
+      4. `unrelated_crossover`: grafting subgraphs across distinct founder families recording donor & recipient hosts.
+      5. `component_composition`: composing ONLY eligible library blueprints (`established`, `validated`,
+         `observed` -- NEVER unvalidated `experimental`!).
     """
     pol = policy or CampaignPolicy()
-    archive = build_measured_population_archive(store, policy=pol)
+    archive = build_measured_population_archive(
+        store, policy=pol, eligible_for_breeding_only=True, target_protocol_fingerprint=target_protocol_fingerprint
+    )
     markov_prior = fit_markov_op_prior(archive) if pol.enable_markov_prior else {"active": False}
+    shuffled_prior = (
+        fit_markov_op_prior(archive, shuffle_scores_rng=random.Random(rng.randrange(1_000_000_000)))
+        if (pol.enable_markov_prior and markov_prior.get("active"))
+        else {"active": False}
+    )
     parents = select_parents_with_ancestry_cap(
         archive, rng, k=max(4, n_proposals * 2), max_founder_share=pol.max_founder_share
     )
@@ -855,9 +1026,9 @@ def build_evolution_proposals(
         proposals.append(prop)
         return True
 
-    # Slot 0: ALWAYS keep at least one pure independent primitive-scratch exploration route!
+    # Slot 0: ALWAYS keep at least one 100% UNWEIGHTED independent primitive-scratch exploration route!
     for _ in range(8):
-        pg = sample_primitive_scratch_graph(rng, dim=dim, policy=pol, markov_prior=markov_prior)
+        pg = sample_primitive_scratch_graph(rng, dim=dim, policy=pol, markov_prior=None, arm_label="primitive_scratch")
         if _try_add({
             "strategy": "primitive_scratch",
             "bucket": "exploration",
@@ -867,15 +1038,35 @@ def build_evolution_proposals(
         }):
             break
 
+    # Matched-cost conditional Markov vs Shuffled-Score Control arms (when archive >= 4 and budget has >= 5 slots,
+    # or alternating cleanly by host_offset on smaller rounds so both arms receive equal trials!)
+    if markov_prior.get("active") and shuffled_prior.get("active") and n_proposals >= 4:
+        arms_this_round = (
+            [("markov_guided", markov_prior), ("shuffled_prior_ctrl", shuffled_prior)]
+            if n_proposals >= 6
+            else ([("markov_guided", markov_prior)] if (host_offset % 2 == 0) else [("shuffled_prior_ctrl", shuffled_prior)])
+        )
+        for arm_name, prior_obj in arms_this_round:
+            if len(proposals) >= n_proposals:
+                break
+            for _ in range(6):
+                mg = sample_primitive_scratch_graph(rng, dim=dim, policy=pol, markov_prior=prior_obj, arm_label=arm_name)
+                if _try_add({
+                    "strategy": arm_name,
+                    "bucket": "evolution",
+                    "host_id": arm_name,
+                    "parent_hashes": [],
+                    "graph": mg,
+                }):
+                    break
+
     # Remaining slots: measured-parent evolution, unrelated crossover, component composition, & structural mutations!
     slot_i = 0
     guard = 0
     while len(proposals) < n_proposals and guard < n_proposals * 12:
         guard += 1
         slot_i += 1
-        # Choose strategy dynamically based on archive state
         if parents and (slot_i % 3 == 1):
-            # Performance-selected measured parent mutation!
             par_entry = parents[(slot_i - 1) % len(parents)]
             par_g = par_entry["graph"]
             child_g, mut_op = mutate_graph_v1(
@@ -884,56 +1075,74 @@ def build_evolution_proposals(
             _try_add({
                 "strategy": "structural_mutation",
                 "bucket": "evolution",
-                "host_id": par_entry["host_id"],
+                "host_id": str(par_entry["host_id"]),
                 "parent_hashes": [par_entry["canonical_hash"]],
                 "mutation_op": mut_op,
                 "graph": child_g,
             })
         elif len(parents) >= 2 and (slot_i % 3 == 2):
-            # Unrelated-parent crossover across distinct founder lineages!
             par_a = parents[0]
             rf_a = set(par_a["root_founders"])
             unrel = [p for p in parents[1:] if not (set(p["root_founders"]) & rf_a)]
             par_b = rng.choice(unrel) if unrel else parents[min(1, len(parents) - 1)]
             xg = crossover_unrelated_parents(par_a["graph"], par_b["graph"], rng, policy=pol, dim=dim)
             if xg is not None:
+                xg_meta = EverEvoGraph(
+                    nodes=xg.nodes,
+                    edges=xg.edges,
+                    name=xg.name,
+                    parent_ids=xg.parent_ids,
+                    root_founders=xg.root_founders,
+                    metadata={
+                        **xg.metadata,
+                        "recipient_host": str(par_a["host_id"]),
+                        "donor_host": str(par_b["host_id"]),
+                    },
+                )
                 _try_add({
                     "strategy": "unrelated_crossover",
                     "bucket": "evolution",
-                    "host_id": par_a["host_id"],
+                    "host_id": str(par_a["host_id"]),
+                    "recipient_host": str(par_a["host_id"]),
+                    "donor_host": str(par_b["host_id"]),
                     "parent_hashes": [par_a["canonical_hash"], par_b["canonical_hash"]],
-                    "graph": xg,
+                    "graph": xg_meta,
                 })
                 continue
-            # Fallback to measured parent mutation
             child_g, mut_op = mutate_graph_v1(
                 par_a["graph"], rng, policy=pol, eligible_blueprints=eligible_bps, dim=dim, markov_prior=markov_prior
             )
             _try_add({
                 "strategy": "structural_mutation",
                 "bucket": "evolution",
-                "host_id": par_a["host_id"],
+                "host_id": str(par_a["host_id"]),
                 "parent_hashes": [par_a["canonical_hash"]],
                 "mutation_op": mut_op,
                 "graph": child_g,
             })
         else:
-            # Cold-start or diversity slot: vary host (seeded by RNG + host_offset!), compose eligible blueprint OR mutate structurally!
-            h_id = AVAILABLE_INTERNAL_HOSTS_V1[(host_offset + rng.randrange(len(AVAILABLE_INTERNAL_HOSTS_V1))) % len(AVAILABLE_INTERNAL_HOSTS_V1)]
-            base_g = parents[rng.randrange(len(parents))]["graph"] if (parents and rng.random() < 0.6) else make_internal_register_recurrent_host(h_id, dim=dim)
+            # Carry the ACTUAL base host through mutations (never assign a random unrelated host label to a measured parent!)
+            if parents and rng.random() < 0.6:
+                par_pick = parents[rng.randrange(len(parents))]
+                base_g = par_pick["graph"]
+                actual_host_id = str(par_pick["host_id"])
+                from_measured = True
+            else:
+                actual_host_id = AVAILABLE_INTERNAL_HOSTS_V1[(host_offset + rng.randrange(len(AVAILABLE_INTERNAL_HOSTS_V1))) % len(AVAILABLE_INTERNAL_HOSTS_V1)]
+                base_g = make_internal_register_recurrent_host(actual_host_id, dim=dim)
+                from_measured = False
+
             if rng.random() < 0.5 and eligible_bps:
                 bp = rng.choice(eligible_bps)
-                # Pick a valid internal variadic target site!
                 a_dst = 4 if len(base_g.nodes) > 4 and base_g.nodes[4].op not in ("component", "reg_read") else (len(base_g.nodes) - 1)
                 a_src = rng.choice([0, 1])
                 cand = insert_component(base_g, bp, attach_src=a_src, attach_dst=a_dst, as_composite=True)
-                # Optionally chain one lightweight structural mutation so repeated calls stay diverse!
                 if cand.canonical_hash in seen_hashes:
                     cand, _ = mutate_graph_v1(cand, rng, policy=pol, eligible_blueprints=eligible_bps, dim=dim, markov_prior=markov_prior)
                 _try_add({
                     "strategy": "component_composition",
-                    "bucket": "evolution" if parents else "exploration",
-                    "host_id": h_id,
+                    "bucket": "evolution" if from_measured else "exploration",
+                    "host_id": actual_host_id,
                     "parent_hashes": [base_g.canonical_hash],
                     "blueprint_id": bp.blueprint_id,
                     "graph": cand,
@@ -944,11 +1153,24 @@ def build_evolution_proposals(
                 )
                 _try_add({
                     "strategy": "structural_mutation",
-                    "bucket": "evolution" if parents else "exploration",
-                    "host_id": h_id,
+                    "bucket": "evolution" if from_measured else "exploration",
+                    "host_id": actual_host_id,
                     "parent_hashes": [base_g.canonical_hash],
                     "mutation_op": mut_op,
                     "graph": child_g,
                 })
+
+    # If ancestry cap or dedup left remaining slots unfilled, backfill strictly with independent unweighted scratch!
+    bf_guard = 0
+    while len(proposals) < n_proposals and bf_guard < n_proposals * 6:
+        bf_guard += 1
+        pg = sample_primitive_scratch_graph(rng, dim=dim, policy=pol, markov_prior=None, arm_label="primitive_scratch")
+        _try_add({
+            "strategy": "primitive_scratch",
+            "bucket": "exploration",
+            "host_id": "primitive_scratch",
+            "parent_hashes": [],
+            "graph": pg,
+        })
 
     return proposals[:n_proposals]

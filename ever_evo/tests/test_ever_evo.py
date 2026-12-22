@@ -619,14 +619,29 @@ class EverEvoTests(unittest.TestCase):
             # Total = 2.0s (expired attempt 1 reclaimed at t=3-1) + 8.0s (failed attempt 2) + 2.0s (succeeded attempt 3) = 12.0s!
             self.assertAlmostEqual(st.budget_summary()["ai_trial"]["actual_gpu_s"], 12.0, places=3)
 
-            # Protected >=15% independent exploration floor blocks non-exploration overconsumption!
-            bpol = BudgetPolicy(total_search_gpu_seconds=100.0, min_exploration_gpu_frac=0.15, max_ai_trial_gpu_frac=0.10)
+            # Protected >=15% independent exploration floor AND protected 10% AI review room!
+            bpol_no_room = BudgetPolicy(
+                total_search_gpu_seconds=100.0, min_exploration_gpu_frac=0.15,
+                max_ai_trial_gpu_frac=0.10, reserve_ai_review_room=False,
+            )
             st_b = EverEvoStore(td / "bfloor.sqlite", journal_mode="offline_demo")
-            st_b.reserve_budget(charge_key="ev1", bucket="evolution", reserved_gpu_s=80.0, budget_policy=bpol)
+            st_b.reserve_budget(charge_key="ev1", bucket="evolution", reserved_gpu_s=80.0, budget_policy=bpol_no_room)
             with self.assertRaises(RuntimeError):
-                st_b.reserve_budget(charge_key="ev2", bucket="evolution", reserved_gpu_s=10.0, budget_policy=bpol)
+                st_b.reserve_budget(charge_key="ev2", bucket="evolution", reserved_gpu_s=10.0, budget_policy=bpol_no_room)
             # Exploration CAN still reserve inside its protected 15%!
-            self.assertTrue(st_b.reserve_budget(charge_key="ex1", bucket="exploration", reserved_gpu_s=15.0, budget_policy=bpol))
+            self.assertTrue(st_b.reserve_budget(charge_key="ex1", bucket="exploration", reserved_gpu_s=15.0, budget_policy=bpol_no_room))
+
+            # With reserve_ai_review_room=True (default), evolution cannot starve EITHER 15% exploration OR 10% AI room!
+            bpol_room = BudgetPolicy(
+                total_search_gpu_seconds=100.0, min_exploration_gpu_frac=0.15,
+                max_ai_trial_gpu_frac=0.10, reserve_ai_review_room=True,
+            )
+            st_br = EverEvoStore(td / "broom.sqlite", journal_mode="offline_demo")
+            st_br.reserve_budget(charge_key="ev1", bucket="evolution", reserved_gpu_s=75.0, budget_policy=bpol_room)
+            with self.assertRaises(RuntimeError):
+                st_br.reserve_budget(charge_key="ev2", bucket="evolution", reserved_gpu_s=5.0, budget_policy=bpol_room)
+            self.assertTrue(st_br.reserve_budget(charge_key="ex1", bucket="exploration", reserved_gpu_s=15.0, budget_policy=bpol_room))
+            self.assertTrue(st_br.reserve_budget(charge_key="ai1", bucket="ai_trial", reserved_gpu_s=10.0, budget_policy=bpol_room))
 
             # Paused 4-job cycle MUST stay `running_trial` (NEVER `completed` with pending jobs!)
             st_p = EverEvoStore(td / "pause.sqlite", journal_mode="offline_demo")
@@ -809,6 +824,313 @@ class EverEvoTests(unittest.TestCase):
             tr = trace_per_token_record_weights(fb, torch.arange(16).reshape(2, 8), pack, torch.tensor([0, 0]))
             self.assertEqual(sum(t["mean_read_prob"] == 0.0 for t in tr), 7)
             self.assertEqual(sum(len(t["top_records_prompt0"]) for t in tr), 0)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_11_v3_all_p1_p2_regressions_protocol_stability_ancestry_retry_solo_and_priors(self) -> None:
+        """v3 regressions for ALL 10 findings from Astra's ever_evo_v2_review.md."""
+        from ever_evo.evolution import fit_markov_op_prior, sample_primitive_scratch_graph
+        from ever_evo.executor import retime_checkpoint_solo
+        from ever_evo.graph_ir import expand_all_components
+        from ever_evo.miner import aggregate_dev_architectures
+
+        td = Path(tempfile.mkdtemp(prefix="ever_evo_v3_reg_"))
+        try:
+            # 1) P2-9: Equivalent wrapped, expanded, and renamed graphs MUST share identical canonical_hash (executable_hash),
+            #    while intentionally distinct operand orders / delays / disabled-access controls differ!
+            g_wrap = make_internal_register_recurrent_host("gru_internal_reg", dim=64)
+            g_exp = expand_all_components(g_wrap)
+            g_ren = replace(g_wrap, name="totally_renamed_gru_alias")
+            g_dis = make_internal_register_recurrent_host("gru_internal_reg", dim=64, access_disabled=True)
+            g_del = rewire_edge(g_wrap, 1, new_delay=2)
+            self.assertEqual(g_wrap.canonical_hash, g_exp.canonical_hash)
+            self.assertEqual(g_wrap.canonical_hash, g_ren.canonical_hash)
+            self.assertNotEqual(g_wrap.representation_hash, g_exp.representation_hash)
+            self.assertNotEqual(g_wrap.canonical_hash, g_dis.canonical_hash)
+            self.assertNotEqual(g_wrap.canonical_hash, g_del.canonical_hash)
+
+            # 2) P1-1: Workspace discovery evaluation contract blocks smoke -> dev protocol mixing,
+            #    and miner/archive separate protocol groups even if injected directly!
+            st_mix = EverEvoStore(td / "mix.sqlite", journal_mode="offline_demo")
+            cfg_mix = EverEvoConfig(workspace_dir=str(td), journal_mode="offline_demo")
+
+            def _sim_trial(g, **p):
+                proto = {
+                    "split": p["split"], "steps": p["steps"], "batch_size": p["batch_size"],
+                    "seed_offset": p["seed_offset"], "arena_mix": p["arena_mix"], "eval_n": p["eval_n"],
+                    "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION,
+                    "stream_hash": f"st_{p['seed']}",
+                }
+                return {
+                    "exp_id": p["exp_id"], "canonical_hash": g.canonical_hash, "seed": p["seed"],
+                    "arch_id": f"EE_{g.canonical_hash[:12]}", "role": p["role"], "seconds": 2.0, "stable": True,
+                    "protocol": proto,
+                    "metrics": {
+                        "quality_q": 0.42 if p["role"] == "candidate" else 0.30,
+                        "evo8_legacy_overall": 0.35,
+                        "world_swap_probe": {"both_correct_frac": 0.60, "unchanged_incorrect_flip_rate": 0.08},
+                    },
+                    "cost": {"parameters": 90_000, "total_state_floats": 256, "tokens_per_second": 200_000.0},
+                }
+
+            with patch.object(ex, "run_ever_evo_trial", _sim_trial):
+                run_continuous_campaign(st_mix, cfg_mix, max_rounds=1, steps=4, batch_size=32, eval_n=8, split="smoke", enable_ai_review=False)
+                with self.assertRaises(ValueError):
+                    run_continuous_campaign(st_mix, cfg_mix, max_rounds=1, steps=1800, batch_size=128, eval_n=64, split="dev", enable_ai_review=False)
+
+            # Direct DB injection of mixed smoke + dev rows for the SAME arch MUST NOT merge into confirmed!
+            st_sep = EverEvoStore(td / "sep.sqlite", journal_mode="offline_demo")
+            for sd, sp, steps_v, evn_v in ((6101, "smoke", 4, 8), (6102, "dev", 1800, 64)):
+                st_sep.record_experiment({
+                    "row_key": f"ever_evo:mix_a:s{sd}:{sp}", "exp_id": f"ee:mix_a:s{sd}:{sp}",
+                    "source_version": "ever_evo", "arch_id": f"EE_{g_wrap.canonical_hash[:12]}",
+                    "canonical_hash": g_wrap.canonical_hash, "split": sp, "rung": 2, "seed": sd, "stable": True,
+                    "stage": "evolution", "mode": "primitive_scratch", "host_id": "gru_internal_reg",
+                    "genome": g_wrap.to_dict(),
+                    "protocol": {"eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION, "split": sp, "steps": steps_v, "batch_size": 32, "eval_n": evn_v, "arena_mix": "v5_reasoning"},
+                    "metrics": {"quality_q": 0.4}, "cost": {"parameters": 1000, "total_state_floats": 128, "tokens_per_second": 1000.0},
+                })
+            arch_sep = build_measured_population_archive(st_sep, min_seeds_confirmed=2)
+            self.assertEqual(arch_sep["n_confirmed_archs"], 0)
+            conf_m, _ = aggregate_dev_architectures(st_sep, source_version="ever_evo", min_seeds_ever_evo=2)
+            self.assertEqual(len(conf_m), 0)
+
+            # 3) P1-4: Every-founder ancestry cap strictly enforces cap across ALL contributing founders (NEVER drops cap!)
+            entries = [
+                {
+                    "canonical_hash": f"h{i}", "quality_q": 1.0 - i / 100.0, "confirmed": True, "swap_both": 0.0,
+                    "root_founders": [f"u{i}", "zshared"] if i < 8 else [f"u{i}"],
+                }
+                for i in range(16)
+            ]
+            chosen = select_parents_with_ancestry_cap({"entries": entries}, random.Random(1), k=8, max_founder_share=0.5)
+            self.assertEqual(len(chosen), 8)
+            self.assertLessEqual(sum("zshared" in p["root_founders"] for p in chosen), 4)
+            # When ONLY capped founders exist, selector stops at the cap rather than violating it!
+            only_shared = entries[:8]
+            chosen_capped = select_parents_with_ancestry_cap({"entries": only_shared}, random.Random(1), k=8, max_founder_share=0.5)
+            self.assertLessEqual(len(chosen_capped), 4)
+
+            # 4) P1-8: Retry admission re-checks active budget cap and settles pending reservation cleanly!
+            st_ret = EverEvoStore(td / "retry_cap.sqlite", journal_mode="offline_demo")
+            bpol_r = BudgetPolicy(total_search_gpu_seconds=100.0, max_ai_trial_gpu_frac=0.10)
+            st_ret.reserve_budget(charge_key="job:r1", bucket="ai_trial", reserved_gpu_s=10.0, job_id="r1", budget_policy=bpol_r)
+            st_ret.enqueue_job(job_id="r1", kind="train_eval", bucket="ai_trial", payload={}, estimated_gpu_s=10.0)
+            lj = st_ret.lease_next_job("w1")
+            st_ret.fail_job("r1", "w1", "interrupted", actual_gpu_s=10.0, attempt_id=lj["attempt_id"])
+            self.assertIsNone(st_ret.lease_next_job("w2"))
+            self.assertAlmostEqual(st_ret.budget_summary()["ai_trial"]["committed_gpu_s"], 10.0, places=3)
+
+            # 5) P2-10: True conditional Markov prior, matched shuffled-score control, and checkpoint solo re-timing (no retrain!)
+            st_pr = EverEvoStore(td / "priors.sqlite", journal_mode="offline_demo")
+            for idx_h, hk in enumerate(AVAILABLE_INTERNAL_HOSTS_V1):
+                gh = make_internal_register_recurrent_host(hk, dim=64)
+                st_pr.record_experiment({
+                    "row_key": f"ever_evo:{hk}:s6101:dev", "exp_id": f"ee:{hk}:s6101",
+                    "source_version": "ever_evo", "arch_id": f"EE_{gh.canonical_hash[:12]}",
+                    "canonical_hash": gh.canonical_hash, "split": "dev", "rung": 2, "seed": 6101, "stable": True,
+                    "stage": "evolution", "mode": "primitive_scratch", "host_id": hk,
+                    "root_founders": list(gh.root_founders), "genome": gh.to_dict(),
+                    "protocol": {"eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION, "split": "dev", "steps": 1800, "batch_size": 128, "eval_n": 64, "arena_mix": "v5_reasoning"},
+                    "metrics": {"quality_q": 0.30 + 0.1 * idx_h}, "cost": {"parameters": 90_000, "total_state_floats": 256, "tokens_per_second": 200_000.0},
+                })
+            arch_pr = build_measured_population_archive(st_pr)
+            mk_true = fit_markov_op_prior(arch_pr)
+            mk_shuf = fit_markov_op_prior(arch_pr, shuffle_scores_rng=random.Random(9))
+            self.assertTrue(mk_true["active"] and len(mk_true["cond_transitions"]) > 0)
+            self.assertTrue(mk_shuf["active"] and mk_shuf["shuffled"])
+            props_pr = build_evolution_proposals(st_pr, random.Random(3), dim=64, n_proposals=6)
+            strats_pr = [p["strategy"] for p in props_pr]
+            self.assertIn("primitive_scratch", strats_pr)
+            self.assertIn("markov_guided", strats_pr)
+            self.assertIn("shuffled_prior_ctrl", strats_pr)
+            # Pure primitive_scratch is strictly unweighted!
+            g_unw = sample_primitive_scratch_graph(random.Random(5), dim=64, markov_prior=None)
+            self.assertFalse(g_unw.metadata["markov_guided"])
+            self.assertFalse(g_unw.metadata["shuffled_prior_ctrl"])
+
+            # Checkpoint solo re-timing loads trained checkpoint WITHOUT retraining!
+            ckpt_p = td / "trained_finalist.pt"
+            res_tr = ex.run_ever_evo_trial(
+                g_wrap, seed=6101, steps=2, batch_size=32, eval_n=8,
+                stream_cache_dir=td / "streams", split="smoke", device_str="cpu",
+                save_checkpoint_path=ckpt_p,
+            )
+            self.assertTrue(ckpt_p.exists())
+            self.assertIn("setup_seconds", res_tr["cost"])
+            self.assertIn("train_seconds", res_tr["cost"])
+            solo_r = retime_checkpoint_solo(ckpt_p, device_str="cpu", warmup_iters=1, measure_iters=3, batch_size=8, seq_len=16)
+            self.assertTrue(solo_r["loaded_checkpoint"])
+            self.assertFalse(solo_r["retrained"])
+            self.assertGreater(solo_r["solo_infer_tokens_per_second"], 0.0)
+            self.assertGreater(solo_r["solo_batch1_decode_ms_per_tok"], 0.0)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_12_v3_integrated_bounded_4gpu_fault_campaign(self) -> None:
+        """Astra's requested integrated 4-GPU bounded fault campaign:
+        - Automatic review triggers & completes inside rolling budget with matched training & specialist transfer/decision
+        - One failed scientific seed demotes unstable leader & promotes next candidate
+        - One child subprocess exit surfaces visibly (RuntimeError) & reclaims leases
+        - One interrupted critic resumes without regenerating proposer reply or forgetting tokens
+        - One mid-transaction restart rolls back atomically & reproduces exact queue conservation
+        - Verifies parent eligibility, 100% ancestry resolution, retry limits, and zero holdout access!
+        """
+        from ever_evo.researcher import EndpointUnavailableError
+
+        td = Path(tempfile.mkdtemp(prefix="ever_evo_v3_fault4gpu_"))
+        try:
+            hw4 = replace(HARDWARE_PRESETS["h200_4gpu_shared"], concurrent_jobs_per_gpu=1)
+            bpol = BudgetPolicy(
+                total_search_gpu_seconds=36_000.0,
+                max_ai_trial_gpu_frac=0.10,
+                min_exploration_gpu_frac=0.15,
+                reserve_ai_review_room=True,
+                review_trigger_new_evals=12,
+                review_trigger_hours=6.0,
+                review_trigger_budget_frac=0.25,
+            )
+            cfg = EverEvoConfig(
+                workspace_dir=str(td),
+                journal_mode="offline_demo",
+                hardware=hw4,
+                budget=bpol,
+            )
+            st = EverEvoStore(cfg.db_path(), journal_mode="offline_demo")
+
+            # 1) Fault A: Mid-transaction restart at `rng_state` during round 1 -> atomic rollback (0 queued jobs!),
+            #    then clean resume through 4 rounds with 1 failed scientific seed AND 1 interrupted critic!
+            orig_set_kv = st.set_kv
+            injected_crash = {"fired": False}
+
+            def _crash_once_rng(k, *args, **kwargs):
+                if k == "rng_state" and not injected_crash["fired"]:
+                    injected_crash["fired"] = True
+                    raise SystemExit("simulated_power_loss_mid_round_tx")
+                return orig_set_kv(k, *args, **kwargs)
+
+            def _sim_4gpu_trial(g, **p):
+                proto = {
+                    "split": p["split"], "steps": p["steps"], "batch_size": p["batch_size"],
+                    "seed_offset": p["seed_offset"], "arena_mix": p["arena_mix"], "eval_n": p["eval_n"],
+                    "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION,
+                    "stream_hash": f"stream_{p['seed']}",
+                }
+                # Inject 1 scientific failure on the very first multi-seed confirmation!
+                if p["role"] == "multiseed_confirmation" and "_r002_" in p["exp_id"]:
+                    return {
+                        "exp_id": p["exp_id"], "canonical_hash": g.canonical_hash, "seed": p["seed"],
+                        "arch_id": f"EE_{g.canonical_hash[:12]}", "role": p["role"], "seconds": 250.0,
+                        "stable": False, "abort_reason": "eval_state_blowup", "protocol": proto,
+                        "metrics": {}, "cost": {"parameters": 95_000, "total_state_floats": 256, "tokens_per_second": 150_000.0},
+                    }
+                if "_r001_p00_" in p["exp_id"]:
+                    q = 0.72
+                elif p["role"] == "candidate":
+                    q = 0.48
+                elif p["role"] == "matched_control":
+                    q = 0.34
+                else:
+                    q = 0.36
+                return {
+                    "exp_id": p["exp_id"], "canonical_hash": g.canonical_hash, "seed": p["seed"],
+                    "arch_id": f"EE_{g.canonical_hash[:12]}", "role": p["role"], "seconds": 250.0,
+                    "stable": True, "protocol": proto,
+                    "metrics": {
+                        "quality_q": q, "evo8_legacy_overall": 0.42,
+                        "world_swap_probe": {"both_correct_frac": 0.62, "unchanged_incorrect_flip_rate": 0.08},
+                    },
+                    "cost": {"parameters": 95_000, "total_state_floats": 256, "tokens_per_second": 180_000.0},
+                }
+
+            # Trigger mid-round transaction crash -> verify full atomic rollback (0 jobs persisted!)
+            with patch.object(st, "set_kv", _crash_once_rng), patch.object(ex, "run_ever_evo_trial", _sim_4gpu_trial):
+                try:
+                    run_continuous_campaign(
+                        st, cfg, max_rounds=1, steps=1800, batch_size=128, eval_n=64, dim=64,
+                        split="dev", device_str="cuda", allow_simulated_devices=True,
+                    )
+                except SystemExit:
+                    pass
+            self.assertEqual(len(st.list_jobs()), 0)
+
+            # 2) Fault B: Interrupted critic on the first automatic review call -> resumes cleanly on next round
+            #    without regenerating proposer reply or forgetting tokens, completes matched trial, and promotes specialist!
+            orig_chat = ScriptedResearcherClient.chat_json
+            critic_outage = {"fired": False, "proposer_calls": 0, "critic_calls": 0}
+
+            def _flaky_critic(self_cli, sys_p, user_p, **kw):
+                if "proposal_to_critique" in user_p:
+                    critic_outage["critic_calls"] += 1
+                    if not critic_outage["fired"]:
+                        critic_outage["fired"] = True
+                        raise EndpointUnavailableError("simulated_critic_outage")
+                else:
+                    critic_outage["proposer_calls"] += 1
+                return orig_chat(self_cli, sys_p, user_p, **kw)
+
+            with patch.object(ex, "run_ever_evo_trial", _sim_4gpu_trial), \
+                 patch.object(ScriptedResearcherClient, "chat_json", _flaky_critic):
+                res = run_continuous_campaign(
+                    st, cfg, max_rounds=5, steps=1800, batch_size=128, eval_n=64, dim=64,
+                    split="dev", device_str="cuda", allow_simulated_devices=True,
+                )
+
+            # Verify 4 simulated GPUs executed work & automatic review triggered and completed after critic recovery!
+            self.assertEqual(len(res["worker_slots"]), 4)
+            self.assertTrue(critic_outage["fired"])
+            cycles = st.list_cycles()
+            self.assertGreaterEqual(len(cycles), 1)
+            c1 = cycles[0]
+            self.assertEqual(c1["status"], "completed")
+            self.assertEqual(c1["decision"]["verdict"], "validated_specialist")
+            # Critic outage resumed WITHOUT calling proposer a second time for cycle 1!
+            self.assertEqual(c1["token_cost"]["n_passes"], 2)
+
+            # Verify failed scientific seed (Round 2 confirm) demoted leader & Round 3+ promoted next eligible candidates!
+            cfm_jobs = [j for j in st.list_jobs() if j["payload"].get("role") == "multiseed_confirmation"]
+            self.assertGreaterEqual(len(cfm_jobs), 3)
+            arch = build_measured_population_archive(st, eligible_for_breeding_only=True)
+            failed_hashes = {j["result"]["canonical_hash"] for j in cfm_jobs if not j["result"]["stable"]}
+            self.assertTrue(bool(failed_hashes))
+            self.assertFalse(any(e["canonical_hash"] in failed_hashes for e in arch["entries"]))
+
+            # Verify parent eligibility: ZERO AI trial or matched_control rows appear in breeding archive!
+            ai_exp_ids = {
+                r["exp_id"] for r in st.query_experiments(source_version="ever_evo")
+                if r["stage"] == "ai_trial" or r["mode"] in ("candidate", "matched_control")
+            }
+            self.assertGreaterEqual(len(ai_exp_ids), 4)
+            archive_exp_ids = {eid for e in arch["entries"] for eid in e["exp_ids"]}
+            self.assertEqual(ai_exp_ids & archive_exp_ids, set())
+
+            # Verify 100% ancestry resolution across ALL measured parent links!
+            all_ee = st.query_experiments(source_version="ever_evo")
+            h_to_aid = {r["canonical_hash"]: r["arch_id"] for r in all_ee}
+            parent_pairs = [(r["arch_id"], h_to_aid[p]) for r in all_ee for p in r["parent_ids"] if p in h_to_aid]
+            self.assertGreater(len(parent_pairs), 0)
+            resolved_cnt = sum(
+                any(a["arch_id"] == pid and a["found_in_db"] for a in trace_ancestry(st, aid, source_version="ever_evo")["ancestors"])
+                for aid, pid in parent_pairs
+            )
+            self.assertEqual(resolved_cnt, len(parent_pairs))
+
+            # Verify queue conservation (0 stranded pending/leased jobs) and sealed holdout count == 0!
+            qsum = st.queue_summary()
+            self.assertEqual(qsum.get("pending", 0), 0)
+            self.assertEqual(qsum.get("leased", 0), 0)
+            self.assertEqual(len(st.query_experiments(include_sealed_holdouts=True)) - len(st.query_experiments(include_sealed_holdouts=False)), 0)
+
+            # 3) Fault C: Subprocess child failure surfaces visibly with RuntimeError (zero silent completion!)
+            st_sub = EverEvoStore(td / "sub_fail.sqlite", journal_mode="offline_demo")
+            cfg_sub = EverEvoConfig(workspace_dir=str(td / "sub_ws"), journal_mode="offline_demo")
+            with patch.object(
+                MultiDeviceWorkerPool, "_run_subprocess_pool",
+                return_value=[{"worker_id": "worker_cpu_c0", "returncode": 1, "stderr": "simulated_child_crash"}],
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    run_continuous_campaign(st_sub, cfg_sub, max_rounds=1, use_subprocesses=True, enable_ai_review=False)
+                self.assertIn("simulated_child_crash", str(ctx.exception))
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
