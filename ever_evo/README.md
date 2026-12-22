@@ -1,6 +1,6 @@
-# NM Labs Ever_Evo -- Permanent Compositional Evolutionary Research Infrastructure (v3)
+# NM Labs Ever_Evo -- Permanent Compositional Evolutionary Research Infrastructure (v4)
 
-Standalone deployment package for **Ever_Evo** (`schema_version = ever_evo_v1`, v3 launch-hardened), built for long-lived, crash-safe, asynchronous neural architecture & mechanism discovery with:
+Standalone deployment package for **Ever_Evo** (`schema_version = ever_evo_v1`, v4 launch-hardened), built for long-lived, crash-safe, asynchronous neural architecture & mechanism discovery with:
 
 - **Unified Versioned Blueprint Graph IR** (`ever_evo/graph_ir.py`): primitives, reusable subgraphs, intact recurrent cells (`GRU`, Evo5 Gen27 `HilbertDelta` cell, Evo8 `gated_add+bilinear` & `min/max` branches, Evo10 associative reader, and separate experimental grouped vector-register backend), lossless component expansion (`0.0` output/state diff), lowered `executable_hash` canonical identity (equivalent wrapped/expanded/renamed graphs share one hash while retaining `representation_hash` provenance), compositional edits (`insert`, `duplicate`, `replace`, `bypass`, `rewire`, `expand`), and **internal external-register access (`reg_read`) anywhere in the graph**.
 - **Verified Archive Importers & Connected Motif Miner** (`ever_evo/importers.py`, `ever_evo/miner.py`): identity-reconciled import of Evo8 (`25,380` rows / `413` complete dev R2; `final_test/` strictly sealed) and optional Evo10 dev records (`transfer_test/` strictly sealed), strict per-protocol grouping, full-hash + `arch_id` ancestry DAG reconstruction (catching Evo8 top-10 shared-crossover lineage inflation), synergy scoring, and automated confounder flagging.

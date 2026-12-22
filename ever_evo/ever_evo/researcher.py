@@ -415,6 +415,22 @@ class ResearchToolbox:
                     "canonical_blueprint_hash": h["canonical_blueprint_hash"],
                     "cycle_id": h["cycle_id"],
                     "target_host": (h.get("prediction") or {}).get("target_host"),
+                    "host_verdict": (h.get("outcome") or {}).get("verdict"),
+                    "host_qualified": bool(
+                        (((h.get("outcome") or {}).get("per_host") or {}).get(
+                            str((h.get("prediction") or {}).get("target_host") or "")
+                        ) or {}).get("passed_host_threshold", False)
+                    ),
+                    "paired_delta_q_mean": (
+                        (((h.get("outcome") or {}).get("per_host") or {}).get(
+                            str((h.get("prediction") or {}).get("target_host") or "")
+                        ) or {}).get("paired_delta_q_mean")
+                    ),
+                    "cand_swap_both_mean": (
+                        (((h.get("outcome") or {}).get("per_host") or {}).get(
+                            str((h.get("prediction") or {}).get("target_host") or "")
+                        ) or {}).get("cand_swap_both_mean")
+                    ),
                 }
                 for h in prev_hyps[-8:]
             ],
@@ -722,27 +738,32 @@ class ScriptedResearcherClient:
                 for m in motifs[:1]:
                     for ex in m.get("successful_examples", [])[:1]:
                         cited.extend(ex.get("exp_ids", [])[:1])
-            used_hosts = {h.get("prediction", {}).get("target_host") for h in prev_hyps if h.get("canonical_blueprint_hash") == vbp["canonical_hash"]}
-            next_host = next((h for h in AVAILABLE_INTERNAL_HOSTS_V1 if h not in used_hosts), "hilbert_internal_reg")
-            proposal = {
-                "action": "request_experiment",
-                "proposal_name": f"Cross-Host Reuse of {vbp['name']} on {next_host}",
-                "reuse_blueprint_id": vbp["blueprint_id"],
-                "reuse_blueprint_version": int(vbp["version"]),
-                "cited_exp_ids": cited or [prev_hyps[-1]["cycle_id"]],
-                "hypothesis_statement": (
-                    f"Validated blueprint '{vbp['blueprint_id']}' improved performance on its first host; "
-                    f"reusing it in unrelated host '{next_host}' tests cross-family generalization."
-                ),
-                "strongest_competing_explanation": "Gain may be host-specific rather than general across recurrent families.",
-                "what_would_change_mind": f"Zero or negative paired gain vs matched control on {next_host}.",
-                "target_host": next_host,
-                "matched_control_spec": {"kind": "matched_capacity_baseline", "host": next_host},
-                "expected_effect": {"metric": "quality_q", "min_delta": 0.015},
-                "failure_criterion": "Paired quality_q delta <= 0.0 or legacy regression > 0.02.",
-                "metrics_to_measure": ["quality_q", "evo8_legacy_overall", "world_swap_both", "hop2_cf_both", "tokens_per_second"],
+            used_hosts = {
+                (h.get("target_host") or (h.get("prediction") or {}).get("target_host"))
+                for h in prev_hyps
+                if h.get("canonical_blueprint_hash") == vbp["canonical_hash"]
             }
-            return proposal, {"prompt_tokens": 580, "completion_tokens": 240, "total_tokens": 820, "model_id": self.model_id}
+            next_host = next((h for h in AVAILABLE_INTERNAL_HOSTS_V1 if h not in used_hosts), None)
+            if next_host is not None:
+                proposal = {
+                    "action": "request_experiment",
+                    "proposal_name": f"Cross-Host Reuse of {vbp['name']} on {next_host}",
+                    "reuse_blueprint_id": vbp["blueprint_id"],
+                    "reuse_blueprint_version": int(vbp["version"]),
+                    "cited_exp_ids": cited or [prev_hyps[-1]["cycle_id"]],
+                    "hypothesis_statement": (
+                        f"Validated blueprint '{vbp['blueprint_id']}' improved performance on its first host; "
+                        f"reusing it in unrelated host '{next_host}' tests cross-family generalization."
+                    ),
+                    "strongest_competing_explanation": "Gain may be host-specific rather than general across recurrent families.",
+                    "what_would_change_mind": f"Zero or negative paired gain vs matched control on {next_host}.",
+                    "target_host": next_host,
+                    "matched_control_spec": {"kind": "matched_capacity_baseline", "host": next_host},
+                    "expected_effect": {"metric": "quality_q", "min_delta": 0.015},
+                    "failure_criterion": "Paired quality_q delta <= 0.0 or legacy regression > 0.02.",
+                    "metrics_to_measure": ["quality_q", "evo8_legacy_overall", "world_swap_both", "hop2_cf_both", "tokens_per_second"],
+                }
+                return proposal, {"prompt_tokens": 580, "completion_tokens": 240, "total_tokens": 820, "model_id": self.model_id}
 
         chosen_motif = None
         chosen_bp_dict = None

@@ -616,8 +616,10 @@ class EverEvoTests(unittest.TestCase):
             l_r = st.lease_next_job("new2", now_epoch=4.0, lease_ttl_seconds=100.0)
             self.assertTrue(st.complete_job("j1", "new2", {"ok": True}, 2.0, attempt_id=l_r["attempt_id"]))
             st.settle_budget("job:j1", 2.0)
-            # Total = 2.0s (expired attempt 1 reclaimed at t=3-1) + 8.0s (failed attempt 2) + 2.0s (succeeded attempt 3) = 12.0s!
-            self.assertAlmostEqual(st.budget_summary()["ai_trial"]["actual_gpu_s"], 12.0, places=3)
+            # Total = 1.0s (lease-bounded expired attempt 1: started=1.0, expires=2.0) + 8.0s (failed attempt 2) + 2.0s (succeeded attempt 3) = 11.0s!
+            self.assertAlmostEqual(st.budget_summary()["ai_trial"]["actual_gpu_s"], 11.0, places=3)
+            self.assertAlmostEqual(st.budget_summary()["ai_trial"]["estimated_lost_gpu_s"], 1.0, places=3)
+            self.assertAlmostEqual(st.budget_summary()["ai_trial"]["measured_gpu_s"], 10.0, places=3)
 
             # Protected >=15% independent exploration floor AND protected 10% AI review room!
             bpol_no_room = BudgetPolicy(
@@ -1131,6 +1133,261 @@ class EverEvoTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as ctx:
                     run_continuous_campaign(st_sub, cfg_sub, max_rounds=1, use_subprocesses=True, enable_ai_review=False)
                 self.assertIn("simulated_child_crash", str(ctx.exception))
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_13_v4_restart_expiry_crosshost_drift_selfcross_and_solo_ledger(self) -> None:
+        """v4 regressions for ALL 6 findings from Astra's ever_evo_v3_review.md (3 P1 + 3 P2)."""
+        from ever_evo.executor import retime_checkpoint_solo
+
+        td = Path(tempfile.mkdtemp(prefix="ever_evo_v4_reg_"))
+        try:
+            # 1) P1-1: Restart BEFORE lease expiry blocks cleanly (zero round-2 advancement);
+            #    restart AFTER lease expiry (with the previously-leased job made the #1 best parent!)
+            #    reconciles round 1 FIRST and generates IDENTICAL round-2 proposals to a clean 2-round run!
+            def _make_trial_best_p00():
+                def _fn(g, **p):
+                    proto = {
+                        "split": p["split"], "steps": p["steps"], "batch_size": p["batch_size"],
+                        "seed_offset": p["seed_offset"], "arena_mix": p["arena_mix"], "eval_n": p["eval_n"],
+                        "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION,
+                        "stream_hash": f"st_{p['seed']}",
+                    }
+                    # Make the very first leased job (p00) the decisive #1 parent!
+                    q = 0.85 if "_r001_p00_" in p["exp_id"] else 0.30
+                    return {
+                        "exp_id": p["exp_id"], "canonical_hash": g.canonical_hash, "seed": p["seed"],
+                        "arch_id": f"EE_{g.canonical_hash[:12]}", "role": p["role"], "seconds": 2.0, "stable": True,
+                        "protocol": proto,
+                        "metrics": {"quality_q": q, "evo8_legacy_overall": 0.4, "world_swap_probe": {"both_correct_frac": 0.6, "unchanged_incorrect_flip_rate": 0.05}},
+                        "cost": {"parameters": 90_000, "total_state_floats": 256, "tokens_per_second": 200_000.0},
+                    }
+                return _fn
+
+            cfg_clean = EverEvoConfig(workspace_dir=str(td / "clean2"), journal_mode="offline_demo")
+            st_clean = EverEvoStore(cfg_clean.db_path(), journal_mode="offline_demo")
+            with patch.object(ex, "run_ever_evo_trial", _make_trial_best_p00()):
+                run_continuous_campaign(st_clean, cfg_clean, max_rounds=2, steps=1800, batch_size=128, eval_n=64, split="dev", enable_ai_review=False)
+
+            cfg_int = EverEvoConfig(workspace_dir=str(td / "interrupted2"), journal_mode="offline_demo")
+            st_int = EverEvoStore(cfg_int.db_path(), journal_mode="offline_demo")
+            orig_drain = MultiDeviceWorkerPool.drain_pending
+
+            def _crash_after_lease(pool, *a, **kw):
+                if st_int.count_runnable_jobs():
+                    assert st_int.lease_next_job("dead_worker", lease_ttl_seconds=1800.0)
+                    raise SystemExit("simulated_crash_with_active_lease")
+                return orig_drain(pool, *a, **kw)
+
+            with patch.object(MultiDeviceWorkerPool, "drain_pending", _crash_after_lease), \
+                 patch.object(ex, "run_ever_evo_trial", _make_trial_best_p00()):
+                try:
+                    run_continuous_campaign(st_int, cfg_int, max_rounds=1, steps=1800, batch_size=128, eval_n=64, split="dev", enable_ai_review=False)
+                except SystemExit:
+                    pass
+
+            # Immediate restart BEFORE lease expiry: MUST stay blocked on round 1 with ZERO round-2 jobs!
+            with patch.object(ex, "run_ever_evo_trial", _make_trial_best_p00()):
+                r_pre = run_continuous_campaign(st_int, cfg_int, max_rounds=1, steps=1800, batch_size=128, eval_n=64, split="dev", enable_ai_review=False)
+            self.assertEqual(r_pre["rounds_completed"], [])
+            self.assertEqual(r_pre["blocked_on_unreconciled_round"], 1)
+            self.assertEqual(len(st_int.list_jobs(batch_id="explore_r002")), 0)
+
+            # Now simulate lease expiry (fence/expire the dead worker) & restart with max_rounds=2 ->
+            # recovers round 1 (including best parent p00!) AND generates IDENTICAL round-2 proposals!
+            fenced = st_int.fence_dead_worker("dead_worker", "confirmed_dead")
+            self.assertEqual(len(fenced), 1)
+            with patch.object(ex, "run_ever_evo_trial", _make_trial_best_p00()):
+                r_post = run_continuous_campaign(st_int, cfg_int, max_rounds=2, steps=1800, batch_size=128, eval_n=64, split="dev", enable_ai_review=False)
+            self.assertEqual([x["round"] for x in r_post["rounds_completed"]], [1, 2])
+            self.assertEqual(r_post["last_reconciled_round"], 2)
+            r2_clean = {(j["job_id"], j["payload"]["graph"]["canonical_hash"]) for j in st_clean.list_jobs(batch_id="explore_r002")}
+            r2_int = {(j["job_id"], j["payload"]["graph"]["canonical_hash"]) for j in st_int.list_jobs(batch_id="explore_r002")}
+            self.assertEqual(r2_clean, r2_int)
+
+            # 2) P1-2: Restarting 2 hours vs 12 hours after expiry MUST produce IDENTICAL lease-bounded charges,
+            #    charged exactly once, separating measured vs estimated_lost! Same rule for explicit dead-worker fencing!
+            charges_by_delay = {}
+            for lbl, delay_s in (("2h", 7200.0), ("12h", 43200.0)):
+                st_ex = EverEvoStore(td / f"exp_{lbl}.sqlite", journal_mode="offline_demo")
+                bpol = BudgetPolicy(total_search_gpu_seconds=36_000.0, max_ai_trial_gpu_frac=0.10)
+                st_ex.reserve_budget(charge_key="job:r", bucket="ai_trial", reserved_gpu_s=90.0, job_id="r", budget_policy=bpol)
+                st_ex.enqueue_job(job_id="r", kind="train_eval", bucket="ai_trial", payload={}, estimated_gpu_s=90.0)
+                t0 = 1_700_000_000.0
+                lj = st_ex.lease_next_job("died", now_epoch=t0, lease_ttl_seconds=1800.0)
+                self.assertIsNotNone(lj)
+                lk = st_ex.lease_next_job("restart", now_epoch=t0 + delay_s)
+                self.assertIsNotNone(lk)
+                charges_by_delay[lbl] = st_ex.budget_summary()["ai_trial"]
+            self.assertEqual(charges_by_delay["2h"], charges_by_delay["12h"])
+            self.assertAlmostEqual(charges_by_delay["12h"]["estimated_lost_gpu_s"], 1800.0, places=3)
+            self.assertAlmostEqual(charges_by_delay["12h"]["measured_gpu_s"], 0.0, places=3)
+            self.assertAlmostEqual(charges_by_delay["12h"]["committed_gpu_s"], 1890.0, places=3)
+
+            # Explicit dead-worker recovery at t0 + 43200 ALSO bounds strictly by lease_expires_epoch (1800s)!
+            st_fw = EverEvoStore(td / "fence_12h.sqlite", journal_mode="offline_demo")
+            st_fw.reserve_budget(charge_key="job:fw", bucket="ai_trial", reserved_gpu_s=90.0, job_id="fw", budget_policy=BudgetPolicy())
+            st_fw.enqueue_job(job_id="fw", kind="train_eval", bucket="ai_trial", payload={}, estimated_gpu_s=90.0)
+            st_fw.lease_next_job("died", now_epoch=1_700_000_000.0, lease_ttl_seconds=1800.0)
+            st_fw.fence_dead_worker("died", "dead", now_epoch=1_700_000_000.0 + 43200.0)
+            self.assertAlmostEqual(st_fw.budget_summary()["ai_trial"]["estimated_lost_gpu_s"], 1800.0, places=3)
+
+            # 3) P1-3: Cross-host transfer: BOTH failed second host (dormant hypothesis, retained GRU specialist,
+            #    accurate evidence packet & scripted follow-up host selection) AND passing second host (validated_general)!
+            m_seed = {
+                "motif_id": "M1", "ops": ["abs", "min"], "readable": "abs->min", "delta_overall": 0.03,
+                "delta_stderr": 0.01, "unique_confirmed_archs": 4, "n_independent_families": 2,
+                "nodes": [{"op": "abs", "bound": "tanh_clamp"}, {"op": "min", "bound": "none"}],
+                "edges": [{"src": 0, "dst": 1, "delay": 1, "etype": "direct", "port": 0}],
+                "successful_examples": [{"arch_id": "a1", "exp_ids": ["id1"]}],
+            }
+            p_base = ScriptedResearcherClient().chat_json("", {"evidence_packet": {"recurring_motifs": [m_seed]}, "target_dim": 64})[0]
+
+            class _ApproveCli:
+                def __init__(self, prop):
+                    self._p = prop
+                def chat_json(self, sys_p, user_p):
+                    return ({"verdict": "approve"} if "proposal_to_critique" in user_p else self._p), {}
+
+            def _make_host_trial(*, cand_q: float, cand_both: float):
+                def _fn(g, **kw):
+                    proto = {
+                        "split": kw["split"], "steps": kw["steps"], "batch_size": kw["batch_size"],
+                        "seed_offset": kw["seed_offset"], "arena_mix": kw["arena_mix"], "eval_n": kw["eval_n"],
+                        "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION,
+                        "stream_hash": f"sh_{kw['seed']}",
+                    }
+                    is_c = kw["role"] == "candidate"
+                    return {
+                        "exp_id": kw["exp_id"], "canonical_hash": g.canonical_hash, "seed": kw["seed"],
+                        "arch_id": f"EE_{g.canonical_hash[:12]}", "role": kw["role"], "seconds": 2.0, "stable": True,
+                        "protocol": proto,
+                        "metrics": {
+                            "quality_q": cand_q if is_c else 0.30, "evo8_legacy_overall": 0.40,
+                            "world_swap_probe": {"both_correct_frac": cand_both if is_c else 0.50, "unchanged_incorrect_flip_rate": 0.08},
+                        },
+                        "cost": {"parameters": 90_000, "total_state_floats": 256, "tokens_per_second": 200_000.0},
+                    }
+                return _fn
+
+            # Case 3a: Losing second host (Hilbert fails, GRU specialist retained, packet reports Hilbert dormant!)
+            st_fail2 = EverEvoStore(td / "hosts_fail2.sqlite", journal_mode="offline_demo")
+            cfg_h = EverEvoConfig(workspace_dir=str(td / "hosts_fail2_ws"), journal_mode="offline_demo")
+            st_fail2.record_experiment({"row_key": "id1", "exp_id": "id1", "arch_id": "a1", "source_version": "evo8", "seed": 2201, "stable": True})
+            with patch.object(ResearchToolbox, "build_compact_evidence_packet", return_value={"resolvable_exp_ids": ["id1"]}), \
+                 patch.object(ex, "run_ever_evo_trial", _make_host_trial(cand_q=0.45, cand_both=0.65)):
+                c1_ok = run_research_cycle(st_fail2, cfg_h, _ApproveCli(p_base), cycle_index=1, steps=1800, eval_n=64, split="dev", estimated_job_gpu_s=90.0)
+            self.assertEqual(c1_ok["decision"]["verdict"], "validated_specialist")
+            pkt1 = ResearchToolbox(st_fail2).build_compact_evidence_packet(source_version="auto", include_exposure=False)
+            nxt_prop = ScriptedResearcherClient().chat_json("", {"evidence_packet": pkt1, "target_dim": 64})[0]
+            self.assertEqual(nxt_prop["target_host"], "hilbert_internal_reg")
+            p_reuse = {**p_base, "action": "request_experiment", "reuse_blueprint_id": p_base["blueprint"]["blueprint_id"], "reuse_blueprint_version": 1, "target_host": "hilbert_internal_reg"}
+            p_reuse.pop("blueprint")
+            with patch.object(ResearchToolbox, "build_compact_evidence_packet", return_value={"resolvable_exp_ids": ["id1"]}), \
+                 patch.object(ex, "run_ever_evo_trial", _make_host_trial(cand_q=0.10, cand_both=0.0)):
+                c2_lose = run_research_cycle(st_fail2, cfg_h, _ApproveCli(p_reuse), cycle_index=2, steps=1800, eval_n=64, split="dev", estimated_job_gpu_s=90.0)
+            self.assertEqual(c2_lose["decision"]["verdict"], "negative_or_inconclusive")
+            self.assertEqual(c2_lose["decision"]["qualifying_families"], [])
+            self.assertEqual(c2_lose["decision"]["library_decision"]["verdict"], "validated_specialist")
+            self.assertEqual(st_fail2.get_blueprint(p_base["blueprint"]["blueprint_id"], 1)["status"], "validated")
+            pkt2 = ResearchToolbox(st_fail2).build_compact_evidence_packet(source_version="auto", include_exposure=False)
+            self.assertEqual([(h["target_host"], h["status"], h["host_qualified"]) for h in pkt2["previous_hypotheses"]], [
+                ("gru_internal_reg", "validated", True),
+                ("hilbert_internal_reg", "dormant", False),
+            ])
+
+            # Case 3b: Passing second host on SAME dev protocol -> promotes cleanly to `validated_general` across 2 families!
+            st_pass2 = EverEvoStore(td / "hosts_pass2.sqlite", journal_mode="offline_demo")
+            cfg_hp = EverEvoConfig(workspace_dir=str(td / "hosts_pass2_ws"), journal_mode="offline_demo")
+            st_pass2.record_experiment({"row_key": "id1", "exp_id": "id1", "arch_id": "a1", "source_version": "evo8", "seed": 2201, "stable": True})
+            with patch.object(ResearchToolbox, "build_compact_evidence_packet", return_value={"resolvable_exp_ids": ["id1"]}), \
+                 patch.object(ex, "run_ever_evo_trial", _make_host_trial(cand_q=0.45, cand_both=0.65)):
+                run_research_cycle(st_pass2, cfg_hp, _ApproveCli(p_base), cycle_index=1, steps=1800, eval_n=64, split="dev", estimated_job_gpu_s=90.0)
+                c2_win = run_research_cycle(st_pass2, cfg_hp, _ApproveCli(p_reuse), cycle_index=2, steps=1800, eval_n=64, split="dev", estimated_job_gpu_s=90.0)
+            self.assertEqual(c2_win["decision"]["verdict"], "validated_general")
+            self.assertEqual(c2_win["decision"]["qualifying_families"], ["gru", "hilbert_evo5"])
+            pkt_w = ResearchToolbox(st_pass2).build_compact_evidence_packet(source_version="auto", include_exposure=False)
+            self.assertEqual([(h["target_host"], h["status"], h["host_qualified"]) for h in pkt_w["previous_hypotheses"]], [
+                ("gru_internal_reg", "validated", True),
+                ("hilbert_internal_reg", "validated", True),
+            ])
+
+            # 4) P2-4: Drifted returned protocol fields recompute their true fingerprint & fail validation!
+            st_dr = EverEvoStore(td / "drift.sqlite", journal_mode="offline_demo")
+            cfg_dr = EverEvoConfig(workspace_dir=str(td / "drift_ws"), journal_mode="offline_demo")
+            st_dr.record_experiment({"row_key": "id1", "exp_id": "id1", "arch_id": "a1", "source_version": "evo8", "seed": 2201, "stable": True})
+            base_ok_fn = _make_host_trial(cand_q=0.45, cand_both=0.65)
+            def _drifted_fn(g, **kw):
+                r = base_ok_fn(g, **kw)
+                if kw["role"] == "candidate":
+                    r["protocol"].update(steps=4, split="smoke", eval_n=8)
+                return r
+            with patch.object(ResearchToolbox, "build_compact_evidence_packet", return_value={"resolvable_exp_ids": ["id1"]}), \
+                 patch.object(ex, "run_ever_evo_trial", _drifted_fn):
+                c_dr = run_research_cycle(st_dr, cfg_dr, _ApproveCli(p_base), cycle_index=1, steps=1800, eval_n=64, split="dev", estimated_job_gpu_s=90.0)
+            self.assertEqual(c_dr["decision"]["verdict"], "inconclusive_missing_runs")
+            fps = {r["protocol"]["protocol_fingerprint"] for r in st_dr.query_experiments(source_version="ever_evo")}
+            self.assertEqual(len(fps), 2)
+
+            # 5) P2-5: Sole measured parent -> 0 self-crosses labeled unrelated_crossover & actual offspring <= 4/8!
+            st_sc = EverEvoStore(td / "selfcross.sqlite", journal_mode="offline_demo")
+            cfg_sc = EverEvoConfig(workspace_dir=str(td / "selfcross_ws"), journal_mode="offline_demo")
+            with patch.object(ex, "run_ever_evo_trial", _make_trial_best_p00()):
+                run_continuous_campaign(st_sc, cfg_sc, max_rounds=1, proposals_per_round=1, steps=1800, batch_size=128, eval_n=64, split="dev", enable_ai_review=False)
+            sole_h = st_sc.query_experiments(source_version="ever_evo")[0]["canonical_hash"]
+            props_sc = build_evolution_proposals(st_sc, random.Random(1), dim=64, n_proposals=8, policy=cfg_sc.campaign)
+            xover_pairs = [p["parent_hashes"] for p in props_sc if p["strategy"] == "unrelated_crossover"]
+            self.assertEqual(len(xover_pairs), 0)
+            self.assertLessEqual(sum(sole_h in p["parent_hashes"] for p in props_sc), 4)
+
+            # 6) P2-6: Solo timing rejects missing & mismatched checkpoints (no cache leak) & keeps exact ledger equality!
+            st_solo = EverEvoStore(td / "solo_v4.sqlite", journal_mode="offline_demo")
+            cfg_solo = EverEvoConfig(workspace_dir=str(td / "solo_v4_ws"), journal_mode="offline_demo")
+            g_gru = make_internal_register_recurrent_host("gru_internal_reg", dim=64)
+            g_hil = make_internal_register_recurrent_host("hilbert_internal_reg", dim=64)
+            # Missing checkpoint -> permanent failure, NOT cached in solo_timings!
+            st_solo.enqueue_job(
+                job_id="solo_miss", kind="retime_solo", bucket="validation",
+                payload={"graph": g_gru.to_dict(), "checkpoint_path": str(td / "nonexistent.pt"), "seed": 6101, "batch_size": 1, "seq_len": 8, "warmup_iters": 1, "measure_iters": 2},
+            )
+            r_miss = EverEvoQueueRunner(st_solo, cfg_solo).process_one_job()
+            self.assertEqual(r_miss["status"], "failed")
+            self.assertEqual(st_solo.get_kv("solo_timings", {}), {})
+            # Mismatched checkpoint (wrong graph or wrong seed!) -> permanent failure, NOT cached!
+            bad_ckpt = td / "wrong_ckpt.pt"
+            torch.save({"graph": g_hil.to_dict(), "state_dict": CompiledEverEvoModel(g_hil, seed=99).state_dict(), "seed": 99}, str(bad_ckpt))
+            st_solo.enqueue_job(
+                job_id="solo_bad_graph", kind="retime_solo", bucket="validation",
+                payload={"graph": g_gru.to_dict(), "checkpoint_path": str(bad_ckpt), "seed": 99, "batch_size": 1, "seq_len": 8, "warmup_iters": 1, "measure_iters": 2},
+            )
+            r_bg = EverEvoQueueRunner(st_solo, cfg_solo).process_one_job()
+            self.assertEqual(r_bg["status"], "failed")
+            self.assertEqual(st_solo.get_kv("solo_timings", {}), {})
+            st_solo.enqueue_job(
+                job_id="solo_bad_seed", kind="retime_solo", bucket="validation",
+                payload={"graph": g_hil.to_dict(), "checkpoint_path": str(bad_ckpt), "seed": 6101, "batch_size": 1, "seq_len": 8, "warmup_iters": 1, "measure_iters": 2},
+            )
+            r_bs = EverEvoQueueRunner(st_solo, cfg_solo).process_one_job()
+            self.assertEqual(r_bs["status"], "failed")
+            self.assertEqual(st_solo.get_kv("solo_timings", {}), {})
+            # Valid matching checkpoint -> succeeds, cached in solo_timings, AND exact ledger equality (gap == 0.0)!
+            st_solo_ok = EverEvoStore(td / "solo_ok.sqlite", journal_mode="offline_demo")
+            cfg_solo_ok = EverEvoConfig(workspace_dir=str(td / "solo_ok_ws"), journal_mode="offline_demo")
+            st_solo_ok.reserve_budget(charge_key="job:solo_good", bucket="validation", reserved_gpu_s=1.0, job_id="solo_good", budget_policy=cfg_solo_ok.budget)
+            st_solo_ok.enqueue_job(
+                job_id="solo_good", kind="retime_solo", bucket="validation",
+                payload={"graph": g_hil.to_dict(), "checkpoint_path": str(bad_ckpt), "seed": 99, "batch_size": 1, "seq_len": 8, "warmup_iters": 1, "measure_iters": 2},
+            )
+            r_good = EverEvoQueueRunner(st_solo_ok, cfg_solo_ok).process_one_job()
+            self.assertEqual(r_good["status"], "completed")
+            self.assertTrue(r_good["result"]["loaded_checkpoint"])
+            self.assertIn("warmup_seconds", r_good["result"])
+            self.assertIn("decode_bench_seconds", r_good["result"])
+            self.assertIn(g_hil.canonical_hash, st_solo_ok.get_kv("solo_timings", {}))
+            bw_ok = st_solo_ok.budget_window_status(cfg_solo_ok.budget)
+            self.assertAlmostEqual(
+                bw_ok["physical_gpu_accounting"]["worker_lane_seconds"] - bw_ok["committed_lane_seconds"], 0.0, places=3
+            )
         finally:
             shutil.rmtree(td, ignore_errors=True)
 

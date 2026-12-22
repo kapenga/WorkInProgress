@@ -613,10 +613,11 @@ def run_research_cycle(
         cand_rows = [j["result"] for j in jobs_c if j["status"] == "completed" and j["payload"].get("role") == "candidate"]
         ctrl_rows = [j["result"] for j in jobs_c if j["status"] == "completed" and j["payload"].get("role") == "matched_control"]
 
-        # Multi-host generalization accumulation across completed frozen trials on IDENTICAL protocol & policy!
-        eval_contract = dict(tc)
+        # Separate CURRENT-HOST decision from CUMULATIVE cross-host library decision!
+        # A losing second-host transplant MUST record its own negative hypothesis/cycle verdict while
+        # preserving the blueprint's previously validated specialist status on the first host!
         cur_host = str(tc["target_hosts"][0])
-        per_host_expected_hashes: dict[str, dict[str, str]] = {
+        cur_host_hashes: dict[str, dict[str, str]] = {
             cur_host: {
                 "candidate": str((tc.get("candidate_graph") or {}).get("canonical_hash") or ""),
                 "control": str((tc.get("control_graph") or {}).get("canonical_hash") or ""),
@@ -624,8 +625,19 @@ def run_research_cycle(
         }
         cur_pf = protocol_fingerprint_from_dict(tc.get("protocol") if isinstance(tc.get("protocol"), dict) and tc["protocol"] else tc)
         cur_pol_sha = canonical_sha256(tc.get("promotion_policy") or cfg.promotion.to_dict())
-        all_cand = list(cand_rows)
-        all_ctrl = list(ctrl_rows)
+
+        current_host_contract = dict(tc)
+        current_host_contract["per_host_expected_hashes"] = dict(cur_host_hashes)
+        current_host_contract["protocol_fingerprint"] = cur_pf
+        current_host_decision = evaluate_validation_batch(
+            contract=current_host_contract,
+            candidate_rows=cand_rows,
+            control_rows=ctrl_rows,
+            policy=cfg.promotion,
+        )
+
+        # Cumulative cross-host library evaluation across matching-protocol prior hosts
+        library_decision = current_host_decision
         if tc.get("action") != "request_ablation":
             extra_hosts, extra_cand, extra_ctrl, extra_hashes = _collect_prior_validated_host_rows(
                 store,
@@ -637,27 +649,31 @@ def run_research_cycle(
                 current_promotion_policy_sha=cur_pol_sha,
             )
             if extra_hosts:
-                eval_contract["target_hosts"] = sorted(set(tc["target_hosts"]) | set(extra_hosts))
-                per_host_expected_hashes.update(extra_hashes)
-                eval_contract.pop("candidate_graph", None)
-                eval_contract.pop("control_graph", None)
-                all_cand.extend(extra_cand)
-                all_ctrl.extend(extra_ctrl)
-        eval_contract["per_host_expected_hashes"] = per_host_expected_hashes
-        eval_contract["protocol_fingerprint"] = cur_pf
+                cum_contract = dict(tc)
+                cum_contract["target_hosts"] = sorted(set(tc["target_hosts"]) | set(extra_hosts))
+                cum_contract["per_host_expected_hashes"] = {**cur_host_hashes, **extra_hashes}
+                cum_contract["protocol_fingerprint"] = cur_pf
+                cum_contract.pop("candidate_graph", None)
+                cum_contract.pop("control_graph", None)
+                library_decision = evaluate_validation_batch(
+                    contract=cum_contract,
+                    candidate_rows=list(cand_rows) + extra_cand,
+                    control_rows=list(ctrl_rows) + extra_ctrl,
+                    policy=cfg.promotion,
+                )
 
-        decision = evaluate_validation_batch(
-            contract=eval_contract,
-            candidate_rows=all_cand,
-            control_rows=all_ctrl,
-            policy=cfg.promotion,
-        )
+        # If the current host PASSED, top-level cycle decision reflects cumulative promotion (e.g. validated_general);
+        # if the current host FAILED, top-level cycle decision reflects ONLY the current host's negative outcome!
+        cur_host_passed = bool(current_host_decision["verdict"].startswith("validated"))
+        decision = dict(library_decision if cur_host_passed else current_host_decision)
+        decision["current_host_decision"] = current_host_decision
+        decision["library_decision"] = library_decision
         trial_exp_ids = [r["exp_id"] for r in (cand_rows + ctrl_rows) if isinstance(r, dict) and r.get("exp_id")]
 
         # Idempotent library transition + hypothesis update + cycle completion inside ONE transaction!
         bp_id = str(tc["blueprint_id"])
         bp_ver = int(tc["blueprint_version"])
-        new_bp_status = str(decision["recommended_blueprint_status"])
+        new_bp_status = str(library_decision["recommended_blueprint_status"])
         own_hyp = store.get_hypothesis(str(tc["hypothesis_id"]))
         own_pred = own_hyp["prediction"] if own_hyp is not None else {}
 
@@ -671,20 +687,21 @@ def run_research_cycle(
                         version=bp_ver,
                         to_status=new_bp_status,
                         decision_key=f"cycle_decision:{cycle_id}:{bp_id}:v{bp_ver}",
-                        reason=f"{cycle_id} matched comparison verdict={decision['verdict']}",
+                        reason=f"{cycle_id} host={cur_host} verdict={current_host_decision['verdict']} lib={library_decision['verdict']}",
                         evidence_ids=trial_exp_ids,
-                        extra_spec_updates={"last_trial_decision": decision},
+                        extra_spec_updates={"last_trial_decision": library_decision, "last_host_decision": current_host_decision},
                         _conn=conn,
                     )
 
+            # Hypothesis status strictly follows THIS host's `current_host_decision`, NEVER inheriting prior hosts!
             store.upsert_hypothesis(
                 hypothesis_id=str(tc["hypothesis_id"]),
                 cycle_id=cycle_id,
                 canonical_blueprint_hash=str(tc["blueprint_canonical_hash"]),
                 title=str(cyc["proposal"]["proposal_name"]),
-                status=("validated" if decision["verdict"].startswith("validated") else "dormant"),
+                status=("validated" if cur_host_passed else "dormant"),
                 prediction=own_pred,
-                outcome=decision,
+                outcome=current_host_decision,
                 _conn=conn,
             )
             decision["library_revision_applied"] = lib_changed
@@ -692,7 +709,8 @@ def run_research_cycle(
                 "candidate_exp_ids": [r["exp_id"] for r in cand_rows],
                 "control_exp_ids": [r["exp_id"] for r in ctrl_rows],
                 "n_completed_jobs": len(cand_rows) + len(ctrl_rows),
-                "per_host": decision["per_host"],
+                "per_host": current_host_decision["per_host"],
+                "cumulative_per_host": library_decision["per_host"],
             }
             store.save_snapshot(f"snap_{cycle_id}", "cycle_completion", {"cycle_id": cycle_id, "decision": decision, "outcome": outcome_summary}, _conn=conn)
             store.update_cycle(cycle_id, status="completed", outcome=outcome_summary, decision=decision, _conn=conn)
@@ -1194,10 +1212,8 @@ def run_continuous_campaign(
     rounds_run = 0
     unbounded = int(max_rounds) <= 0
     max_cap_rounds = 10_000 if unbounded else int(max_rounds)
-
-    # Drain any leftover pending/leased jobs from an interrupted prior run (skips cleanly if empty!)
-    if not (store.is_paused() or store.is_draining()):
-        pool.drain_pending(kinds=("train_eval",))
+    blocked_round: int | None = None
+    unreconciled_jobs_info: list[dict[str, Any]] = []
 
     def _run_review_stage1_sync(cidx: int) -> tuple[ScriptedResearcherClient | LiveDeepSeekClient, dict[str, Any]]:
         cli: ScriptedResearcherClient | LiveDeepSeekClient = (
@@ -1219,7 +1235,124 @@ def run_continuous_campaign(
             )
         return cli, {"cycle_index": cidx, "cycle_id": cid}
 
-    while rounds_run < max_cap_rounds:
+    def _enqueue_and_run_solo_retime(round_num: int, rd_jobs: list[dict[str, Any]]) -> list[str]:
+        solo_retimed_ids: list[str] = []
+        if not eff_cfg.hardware.retime_finalists_solo or store.is_paused() or store.is_draining():
+            return solo_retimed_ids
+        done_solos = dict(store.get_kv("solo_timings", {}) or {})
+        ckpt_cands = [
+            j for j in rd_jobs
+            if j["status"] == "completed"
+            and isinstance(j.get("result"), dict)
+            and j["result"].get("stable")
+            and j["result"].get("checkpoint_path")
+            and Path(str(j["result"]["checkpoint_path"])).exists()
+            and str(j["result"].get("canonical_hash", "")) not in done_solos
+        ]
+        if ckpt_cands:
+            best_j = max(ckpt_cands, key=lambda x: float((x["result"].get("metrics") or {}).get("quality_q", 0.0)))
+            sjid = f"solo_r{round_num:03d}_{best_j['result']['canonical_hash'][:10]}"
+            solo_est_s = 1.0
+            try:
+                with store.tx() as conn:
+                    store.reserve_budget(
+                        charge_key=f"job:{sjid}",
+                        bucket="validation",
+                        reserved_gpu_s=solo_est_s,
+                        job_id=sjid,
+                        note=f"round {round_num} checkpoint solo retime",
+                        budget_policy=eff_budget,
+                        _conn=conn,
+                    )
+                    if store.enqueue_job(
+                        job_id=sjid, kind="retime_solo", bucket="validation",
+                        batch_id=f"solo_r{round_num:03d}", priority=15, estimated_gpu_s=solo_est_s,
+                        allow_duplicate_eval=True,
+                        payload={
+                            "checkpoint_path": str(best_j["result"]["checkpoint_path"]),
+                            "graph": best_j["payload"]["graph"],
+                            "canonical_hash": str(best_j["result"]["canonical_hash"]),
+                            "seed": int(best_j["payload"]["seed"]),
+                            "batch_size": int(best_j["payload"]["batch_size"]),
+                        },
+                        _conn=conn,
+                    ):
+                        solo_retimed_ids.append(sjid)
+            except RuntimeError:
+                pass
+        pool.drain_solo_retime_jobs()
+        return solo_retimed_ids
+
+    # Reconcile ALL unfinished previously committed rounds (`last_reconciled_round + 1 .. round_start - 1`)
+    # BEFORE sampling any new round! Never advance while an earlier round still has an active/unreconciled job!
+    last_reconciled = int(store.get_kv("last_reconciled_round", 0) or 0)
+    if not (store.is_paused() or store.is_draining()):
+        pool.drain_pending(kinds=("train_eval",))
+
+    for u_rd in range(last_reconciled + 1, round_start):
+        u_jobs = store.list_jobs(batch_id=f"explore_r{u_rd:03d}")
+        u_nonterm = [j for j in u_jobs if j["status"] not in ("completed", "failed", "cancelled")]
+        if u_nonterm:
+            blocked_round = u_rd
+            unreconciled_jobs_info = [
+                {
+                    "job_id": j["job_id"],
+                    "status": j["status"],
+                    "worker_id": j["worker_id"],
+                    "lease_expires_epoch": j["lease_expires_epoch"],
+                }
+                for j in u_nonterm
+            ]
+            break
+        # All jobs of unfinished round `u_rd` are now terminal -> run its post-batch timing/review & advance watermark!
+        u_solo_ids = _enqueue_and_run_solo_retime(u_rd, u_jobs)
+        u_ai_status = "not_triggered"
+        if enable_ai_review and not (store.is_paused() or store.is_draining()):
+            nonterm_c = store.list_nonterminal_cycles()
+            if nonterm_c:
+                cli_rec: ScriptedResearcherClient | LiveDeepSeekClient = (
+                    LiveDeepSeekClient(eff_cfg.researcher) if eff_cfg.researcher.mode == "live_local" else ScriptedResearcherClient()
+                )
+                for ncyc in nonterm_c:
+                    done_nc = run_research_cycle(
+                        store, eff_cfg, cli_rec, cycle_index=int(ncyc["cycle_index"]),
+                        source_version="auto", steps=eff_steps, batch_size=eff_bs, eval_n=eval_n,
+                        seeds=eff_cfg.default_seeds, target_dim=dim, split=split, device_str=device_str,
+                        include_exposure=False, allow_simulated_devices=allow_simulated_devices,
+                    )
+                    u_ai_status = str(done_nc["status"])
+            elif _should_trigger_review(store, eff_cfg, force=force_review_every_round):
+                next_cidx = store.next_cycle_index()
+                cli_u, _ = _run_review_stage1_sync(next_cidx)
+                done_u = run_research_cycle(
+                    store, eff_cfg, cli_u, cycle_index=next_cidx, source_version="auto",
+                    steps=eff_steps, batch_size=eff_bs, eval_n=eval_n, seeds=eff_cfg.default_seeds,
+                    target_dim=dim, split=split, device_str=device_str, include_exposure=False,
+                    allow_simulated_devices=allow_simulated_devices,
+                )
+                u_ai_status = str(done_u["status"])
+                bs_u = store.budget_summary(window_seconds=eff_budget.budget_window_seconds)
+                store.set_kv("review_state", {
+                    "last_review_eval_count": int(store.count_experiments(include_fixtures=False, include_sealed=False).get("total", 0)),
+                    "last_review_epoch": time.time(),
+                    "last_review_committed_s": sum(float(v["committed_gpu_s"]) for v in bs_u.values()),
+                })
+        store.set_kv("last_reconciled_round", u_rd)
+        completed_rounds.append({
+            "round": u_rd,
+            "recovered": True,
+            "enqueued": len(u_jobs),
+            "completed_jobs": sum(1 for j in u_jobs if j["status"] == "completed"),
+            "failed_jobs": sum(1 for j in u_jobs if j["status"] == "failed"),
+            "worker_slots": len(pool.slots),
+            "pool_mode": "recovered_reconcile",
+            "worker_failures": [],
+            "ai_cycle_status": u_ai_status,
+            "solo_retimed": u_solo_ids,
+        })
+        rounds_run += 1
+
+    while blocked_round is None and rounds_run < max_cap_rounds:
         if store.is_paused() or store.is_draining():
             break
 
@@ -1470,41 +1603,27 @@ def run_continuous_campaign(
             jid for jid in enqueued_ids
             if jid not in rd_by_id or rd_by_id[jid]["status"] not in ("completed", "failed", "cancelled")
         ]
-        if nonterminal_ids and not (store.is_paused() or store.is_draining()):
+        if nonterminal_ids:
+            if store.is_paused() or store.is_draining():
+                blocked_round = rd
+                unreconciled_jobs_info = [
+                    {
+                        "job_id": jid,
+                        "status": rd_by_id[jid]["status"] if jid in rd_by_id else "missing",
+                        "worker_id": rd_by_id[jid]["worker_id"] if jid in rd_by_id else "",
+                        "lease_expires_epoch": rd_by_id[jid]["lease_expires_epoch"] if jid in rd_by_id else 0.0,
+                    }
+                    for jid in nonterminal_ids
+                ]
+                break
             raise RuntimeError(
                 f"Round {rd} batch reconciliation failed: {len(nonterminal_ids)}/{len(enqueued_ids)} jobs remained nonterminal "
                 f"({nonterminal_ids[:4]}); worker_failures={pool_res.get('worker_failures', [])}"
             )
 
-        # 6) Optional checkpoint-based solo finalist re-timing (`c=1`, ZERO retraining, skips when no checkpoints!)
-        solo_retimed_ids: list[str] = []
-        if eff_cfg.hardware.retime_finalists_solo and not (store.is_paused() or store.is_draining()):
-            done_solos = dict(store.get_kv("solo_timings", {}) or {})
-            ckpt_cands = [
-                j for j in rd_jobs
-                if j["status"] == "completed"
-                and isinstance(j.get("result"), dict)
-                and j["result"].get("stable")
-                and j["result"].get("checkpoint_path")
-                and Path(str(j["result"]["checkpoint_path"])).exists()
-                and str(j["result"].get("canonical_hash", "")) not in done_solos
-            ]
-            if ckpt_cands:
-                best_j = max(ckpt_cands, key=lambda x: float((x["result"].get("metrics") or {}).get("quality_q", 0.0)))
-                sjid = f"solo_r{rd:03d}_{best_j['result']['canonical_hash'][:10]}"
-                if store.enqueue_job(
-                    job_id=sjid, kind="retime_solo", bucket="validation",
-                    batch_id=f"solo_r{rd:03d}", priority=15, estimated_gpu_s=0.0,
-                    allow_duplicate_eval=True,
-                    payload={
-                        "checkpoint_path": str(best_j["result"]["checkpoint_path"]),
-                        "graph": best_j["payload"]["graph"],
-                        "seed": int(best_j["payload"]["seed"]),
-                        "batch_size": int(best_j["payload"]["batch_size"]),
-                    },
-                ):
-                    solo_retimed_ids.append(sjid)
-            pool.drain_solo_retime_jobs()
+        # 6) Optional checkpoint-based solo finalist re-timing (`c=1`, budgeted & settled in ledger!)
+        solo_retimed_ids = _enqueue_and_run_solo_retime(rd, rd_jobs)
+        store.set_kv("last_reconciled_round", rd)
 
         completed_rounds.append({
             "round": rd,
@@ -1525,6 +1644,9 @@ def run_continuous_campaign(
     return {
         "search_only_run": not bool(enable_ai_review),
         "discovery_eval_contract": bound_contract,
+        "last_reconciled_round": int(store.get_kv("last_reconciled_round", 0) or 0),
+        "blocked_on_unreconciled_round": blocked_round,
+        "unreconciled_jobs": unreconciled_jobs_info,
         "rounds_completed": completed_rounds,
         "worker_slots": [
             {"worker_id": s.worker_id, "device": s.device_str, "physical_gpu_slot": s.physical_gpu_slot}

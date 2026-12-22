@@ -174,6 +174,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     device_assigned TEXT NOT NULL DEFAULT '',
     physical_gpu_slot INTEGER NOT NULL DEFAULT -1,
     started_epoch REAL NOT NULL DEFAULT 0.0,
+    last_heartbeat_epoch REAL NOT NULL DEFAULT 0.0,
     finished_epoch REAL NOT NULL DEFAULT 0.0,
     lease_expires_epoch REAL NOT NULL DEFAULT 0.0,
     attempts INTEGER NOT NULL DEFAULT 0,
@@ -198,6 +199,7 @@ CREATE TABLE IF NOT EXISTS budget_ledger (
     reserved_gpu_s REAL NOT NULL DEFAULT 0.0,
     actual_gpu_s REAL NOT NULL DEFAULT 0.0,
     settled INTEGER NOT NULL DEFAULT 0,
+    charge_kind TEXT NOT NULL DEFAULT 'measured',
     note TEXT NOT NULL DEFAULT '',
     created_epoch REAL NOT NULL DEFAULT 0.0,
     created_utc TEXT NOT NULL,
@@ -269,8 +271,10 @@ class EverEvoStore:
             self._ensure_column(conn, "jobs", "device_assigned", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "jobs", "physical_gpu_slot", "INTEGER NOT NULL DEFAULT -1")
             self._ensure_column(conn, "jobs", "started_epoch", "REAL NOT NULL DEFAULT 0.0")
+            self._ensure_column(conn, "jobs", "last_heartbeat_epoch", "REAL NOT NULL DEFAULT 0.0")
             self._ensure_column(conn, "jobs", "finished_epoch", "REAL NOT NULL DEFAULT 0.0")
             self._ensure_column(conn, "budget_ledger", "created_epoch", "REAL NOT NULL DEFAULT 0.0")
+            self._ensure_column(conn, "budget_ledger", "charge_kind", "TEXT NOT NULL DEFAULT 'measured'")
             now = utc_now()
             conn.execute(
                 "INSERT OR IGNORE INTO kv_state(key, value_json, updated_utc) VALUES(?, ?, ?)",
@@ -293,6 +297,7 @@ class EverEvoStore:
                 ("drain_requested", False),
                 ("paused", False),
                 ("rng_state", {}),
+                ("last_reconciled_round", 0),
                 ("hw_pricing", {}),
                 ("proposal_source_counts", {}),
                 ("review_state", {"last_review_eval_count": 0, "last_review_epoch": 0.0}),
@@ -1279,6 +1284,32 @@ class EverEvoStore:
                 inserted += int(ok)
         return inserted
 
+    def _compute_lost_lease_gpu_seconds(
+        self,
+        *,
+        started_epoch: float,
+        last_heartbeat_epoch: float,
+        lease_expires_epoch: float,
+        estimated_gpu_s: float,
+        now_epoch: float,
+    ) -> float:
+        """Compute conservative lost-work exposure strictly bounded by the last valid lease!
+
+        Never bills crash downtime past `lease_expires_epoch`: restarting 2 hours vs 12 hours after
+        the same lease expiry produces the EXACT SAME charge (`lease_expires_epoch - started_epoch`),
+        while explicit dead-worker recovery before expiry bounds by `min(now_epoch, lease_expires_epoch)`.
+        """
+        st_ep = float(started_epoch or 0.0)
+        hb_ep = max(st_ep, float(last_heartbeat_epoch or 0.0))
+        exp_ep = float(lease_expires_epoch or 0.0)
+        t_now = float(now_epoch)
+        if st_ep <= 0.0:
+            return round(max(0.0, float(estimated_gpu_s or 0.0)), 4)
+        valid_end = min(t_now, exp_ep) if exp_ep > 0.0 else t_now
+        # Ensure at least observed heartbeat span (never exceeds valid_end if clock monotonic)
+        effective_end = max(valid_end, min(hb_ep, exp_ep if exp_ep > 0.0 else hb_ep))
+        return round(max(0.0, effective_end - st_ep), 4)
+
     def record_attempt_charge(
         self,
         *,
@@ -1288,32 +1319,42 @@ class EverEvoStore:
         cycle_id: str = "",
         job_id: str = "",
         note: str = "",
+        charge_kind: str = "measured",
         now_epoch: float | None = None,
         _conn: sqlite3.Connection | None = None,
     ) -> bool:
-        """Idempotently record settled GPU-seconds spent on a failed/retried attempt."""
+        """Idempotently record settled GPU-seconds spent on a failed/retried/unreserved attempt."""
         t_now = time.time() if now_epoch is None else float(now_epoch)
         now = utc_now()
+        ck = str(charge_kind if charge_kind in ("measured", "estimated_lost") else "measured")
         with self.tx(_conn) as conn:
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO budget_ledger(
-                    charge_key, bucket, cycle_id, job_id, reserved_gpu_s, actual_gpu_s, settled, note, created_epoch, created_utc, updated_utc
-                ) VALUES (?,?,?,?,0.0,?,1,?,?,?,?)
+                    charge_key, bucket, cycle_id, job_id, reserved_gpu_s, actual_gpu_s, settled, charge_kind, note, created_epoch, created_utc, updated_utc
+                ) VALUES (?,?,?,?,0.0,?,1,?,?,?,?,?)
                 """,
-                (str(charge_key), str(bucket), str(cycle_id), str(job_id), float(max(0.0, actual_gpu_s)), str(note), t_now, now, now),
+                (str(charge_key), str(bucket), str(cycle_id), str(job_id), float(max(0.0, actual_gpu_s)), ck, str(note), t_now, now, now),
             )
             return cur.rowcount > 0
 
-    def settle_budget(self, charge_key: str, actual_gpu_s: float, *, _conn: sqlite3.Connection | None = None) -> bool:
+    def settle_budget(
+        self,
+        charge_key: str,
+        actual_gpu_s: float,
+        *,
+        charge_kind: str = "measured",
+        _conn: sqlite3.Connection | None = None,
+    ) -> bool:
         """Idempotently settle a budget charge once (subsequent calls with the same key are no-ops)."""
+        ck = str(charge_kind if charge_kind in ("measured", "estimated_lost") else "measured")
         with self.tx(_conn) as conn:
             row = conn.execute("SELECT settled FROM budget_ledger WHERE charge_key=?", (str(charge_key),)).fetchone()
             if row is None or int(row["settled"]) == 1:
                 return False
             conn.execute(
-                "UPDATE budget_ledger SET actual_gpu_s=?, settled=1, updated_utc=? WHERE charge_key=?",
-                (float(max(0.0, actual_gpu_s)), utc_now(), str(charge_key)),
+                "UPDATE budget_ledger SET actual_gpu_s=?, settled=1, charge_kind=?, updated_utc=? WHERE charge_key=?",
+                (float(max(0.0, actual_gpu_s)), ck, utc_now(), str(charge_key)),
             )
             return True
 
@@ -1332,6 +1373,8 @@ class EverEvoStore:
                        COUNT(*) AS n_charges,
                        COALESCE(SUM(reserved_gpu_s), 0.0) AS total_reserved_s,
                        COALESCE(SUM(CASE WHEN settled=1 THEN actual_gpu_s ELSE 0.0 END), 0.0) AS total_actual_s,
+                       COALESCE(SUM(CASE WHEN settled=1 AND charge_kind='measured' THEN actual_gpu_s ELSE 0.0 END), 0.0) AS measured_s,
+                       COALESCE(SUM(CASE WHEN settled=1 AND charge_kind='estimated_lost' THEN actual_gpu_s ELSE 0.0 END), 0.0) AS est_lost_s,
                        COALESCE(SUM(CASE WHEN settled=1 THEN actual_gpu_s ELSE reserved_gpu_s END), 0.0) AS committed_s
                 FROM budget_ledger{where} GROUP BY bucket
                 """,
@@ -1342,6 +1385,8 @@ class EverEvoStore:
                     "n_charges": int(r["n_charges"]),
                     "reserved_gpu_s": round(float(r["total_reserved_s"]), 4),
                     "actual_gpu_s": round(float(r["total_actual_s"]), 4),
+                    "measured_gpu_s": round(float(r["measured_s"]), 4),
+                    "estimated_lost_gpu_s": round(float(r["est_lost_s"]), 4),
                     "committed_gpu_s": round(float(r["committed_s"]), 4),
                 }
                 for r in rows
@@ -1476,29 +1521,45 @@ class EverEvoStore:
         *,
         now_epoch: float | None = None,
     ) -> list[str]:
-        """Immediately reclaim any active leases belonging to a dead/killed/timed-out subprocess worker."""
+        """Immediately reclaim active leases of a confirmed dead/killed/timed-out worker.
+
+        Applies the exact same lease-bounded lost-work rule (`_compute_lost_lease_gpu_seconds`)
+        as expired lease reclamation (never billing crash downtime past `lease_expires_epoch`!).
+        """
         t_now = time.time() if now_epoch is None else float(now_epoch)
         reclaimed: list[str] = []
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT job_id, attempt_id, started_epoch, estimated_gpu_s FROM jobs WHERE status='leased' AND worker_id=?",
+                "SELECT job_id, attempt_id, started_epoch, last_heartbeat_epoch, lease_expires_epoch, estimated_gpu_s "
+                "FROM jobs WHERE status='leased' AND worker_id=?",
                 (str(worker_id),),
             ).fetchall()
         finally:
             conn.close()
         for r in rows:
-            elapsed = max(0.0, t_now - float(r["started_epoch"])) if float(r["started_epoch"]) > 0 else float(r["estimated_gpu_s"])
+            lost_s = self._compute_lost_lease_gpu_seconds(
+                started_epoch=float(r["started_epoch"]),
+                last_heartbeat_epoch=float(r["last_heartbeat_epoch"]),
+                lease_expires_epoch=float(r["lease_expires_epoch"]),
+                estimated_gpu_s=float(r["estimated_gpu_s"]),
+                now_epoch=t_now,
+            )
             if self.fail_job(
                 str(r["job_id"]),
                 str(worker_id),
                 str(error_text),
-                actual_gpu_s=round(elapsed, 4),
+                actual_gpu_s=lost_s,
+                charge_kind="estimated_lost",
                 attempt_id=str(r["attempt_id"]),
                 now_epoch=t_now,
             ):
                 reclaimed.append(str(r["job_id"]))
         return reclaimed
+
+    def fence_dead_worker(self, worker_id: str, reason: str = "confirmed_dead_worker", *, now_epoch: float | None = None) -> list[str]:
+        """Explicit operator/supervisor fencing of a confirmed dead worker."""
+        return self.reclaim_worker_leases(worker_id, reason, now_epoch=now_epoch)
 
     def enqueue_job(
         self,
@@ -1562,23 +1623,32 @@ class EverEvoStore:
                 return None
 
             # Reclaim expired leases from dead workers and clear their attempt fencing tokens!
+            # Charge ONLY lease-bounded conservative lost exposure (NEVER post-expiry crash downtime!).
             expired_rows = conn.execute(
-                "SELECT job_id, bucket, cycle_id, attempts, max_attempts, estimated_gpu_s, started_epoch "
+                "SELECT job_id, bucket, cycle_id, attempts, max_attempts, estimated_gpu_s, "
+                "       started_epoch, last_heartbeat_epoch, lease_expires_epoch "
                 "FROM jobs WHERE status = 'leased' AND lease_expires_epoch < ?",
                 (t_now,),
             ).fetchall()
             for er in expired_rows:
-                # Charge elapsed wall/estimated time for crashed worker attempt!
-                elapsed = max(0.0, t_now - float(er["started_epoch"])) if float(er["started_epoch"]) > 0 else float(er["estimated_gpu_s"])
-                if elapsed > 0.0:
+                lost_s = self._compute_lost_lease_gpu_seconds(
+                    started_epoch=float(er["started_epoch"]),
+                    last_heartbeat_epoch=float(er["last_heartbeat_epoch"]),
+                    lease_expires_epoch=float(er["lease_expires_epoch"]),
+                    estimated_gpu_s=float(er["estimated_gpu_s"]),
+                    now_epoch=t_now,
+                )
+                charge_ep = min(t_now, float(er["lease_expires_epoch"])) if float(er["lease_expires_epoch"]) > 0.0 else t_now
+                if lost_s > 0.0:
                     self.record_attempt_charge(
                         charge_key=f"attempt:{er['job_id']}:a{int(er['attempts'])}",
                         bucket=str(er["bucket"]),
-                        actual_gpu_s=min(elapsed, max(float(er["estimated_gpu_s"]) * 2.0, elapsed)),
+                        actual_gpu_s=lost_s,
                         cycle_id=str(er["cycle_id"]),
                         job_id=str(er["job_id"]),
                         note="reclaimed_expired_lease",
-                        now_epoch=t_now,
+                        charge_kind="estimated_lost",
+                        now_epoch=charge_ep,
                         _conn=conn,
                     )
                 next_st = "failed" if int(er["attempts"]) >= int(er["max_attempts"]) else "pending"
@@ -1651,10 +1721,10 @@ class EverEvoStore:
             conn.execute(
                 """
                 UPDATE jobs SET status='leased', worker_id=?, attempt_id=?, device_assigned=?, physical_gpu_slot=?,
-                                started_epoch=?, lease_expires_epoch=?, attempts=?, updated_utc=?
+                                started_epoch=?, last_heartbeat_epoch=?, lease_expires_epoch=?, attempts=?, updated_utc=?
                 WHERE job_id=?
                 """,
-                (str(worker_id), att_id, str(device_assigned), int(physical_gpu_slot), t_now, exp_t, next_att, now_s, row["job_id"]),
+                (str(worker_id), att_id, str(device_assigned), int(physical_gpu_slot), t_now, t_now, exp_t, next_att, now_s, row["job_id"]),
             )
             row2 = conn.execute("SELECT * FROM jobs WHERE job_id=?", (row["job_id"],)).fetchone()
             return self._row_to_job(row2)
@@ -1672,13 +1742,13 @@ class EverEvoStore:
         with self.tx() as conn:
             if attempt_id is not None:
                 cur = conn.execute(
-                    "UPDATE jobs SET lease_expires_epoch=?, updated_utc=? WHERE job_id=? AND worker_id=? AND attempt_id=? AND status='leased'",
-                    (t_now + float(lease_ttl_seconds), utc_now(), str(job_id), str(worker_id), str(attempt_id)),
+                    "UPDATE jobs SET last_heartbeat_epoch=?, lease_expires_epoch=?, updated_utc=? WHERE job_id=? AND worker_id=? AND attempt_id=? AND status='leased'",
+                    (t_now, t_now + float(lease_ttl_seconds), utc_now(), str(job_id), str(worker_id), str(attempt_id)),
                 )
             else:
                 cur = conn.execute(
-                    "UPDATE jobs SET lease_expires_epoch=?, updated_utc=? WHERE job_id=? AND worker_id=? AND status='leased'",
-                    (t_now + float(lease_ttl_seconds), utc_now(), str(job_id), str(worker_id)),
+                    "UPDATE jobs SET last_heartbeat_epoch=?, lease_expires_epoch=?, updated_utc=? WHERE job_id=? AND worker_id=? AND status='leased'",
+                    (t_now, t_now + float(lease_ttl_seconds), utc_now(), str(job_id), str(worker_id)),
                 )
             return cur.rowcount > 0
 
@@ -1730,6 +1800,7 @@ class EverEvoStore:
         actual_gpu_s: float = 0.0,
         *,
         permanent: bool = False,
+        charge_kind: str = "measured",
         attempt_id: str | None = None,
         now_epoch: float | None = None,
         _conn: sqlite3.Connection | None = None,
@@ -1764,6 +1835,7 @@ class EverEvoStore:
                     cycle_id=str(row["cycle_id"]),
                     job_id=str(job_id),
                     note=f"failed_attempt_{att_no}:{str(error_text)[:80]}",
+                    charge_kind=charge_kind,
                     now_epoch=t_now,
                     _conn=conn,
                 )
@@ -1814,6 +1886,7 @@ class EverEvoStore:
             "device_assigned": r["device_assigned"],
             "physical_gpu_slot": int(r["physical_gpu_slot"]),
             "started_epoch": float(r["started_epoch"]),
+            "last_heartbeat_epoch": float(r["last_heartbeat_epoch"]),
             "finished_epoch": float(r["finished_epoch"]),
             "lease_expires_epoch": float(r["lease_expires_epoch"]),
             "attempts": int(r["attempts"]),

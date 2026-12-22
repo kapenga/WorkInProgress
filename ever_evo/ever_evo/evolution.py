@@ -1015,16 +1015,56 @@ def build_evolution_proposals(
 
     seen_hashes: set[str] = set(avoid_hashes or ())
     proposals: list[dict[str, Any]] = []
+    # Enforce founder & parent contribution caps on ACTUAL OFFSPRING (not just shortlist size)!
+    max_offspring_per_founder = max(1, int(max(1, n_proposals) * pol.max_founder_share))
+    offspring_founder_counts: Counter[str] = Counter()
+    offspring_parent_counts: Counter[str] = Counter()
 
-    def _try_add(prop: dict[str, Any]) -> bool:
+    def _entry_founders(e: dict[str, Any]) -> tuple[str, ...]:
+        rfs = [str(x) for x in (e.get("root_founders") or []) if str(x)]
+        return tuple(sorted(set(rfs))) if rfs else (str(e["canonical_hash"])[:12],)
+
+    def _can_use_parents(par_entries: list[dict[str, Any]]) -> bool:
+        f_union: set[str] = set()
+        h_union: set[str] = set()
+        for pe in par_entries:
+            f_union.update(_entry_founders(pe))
+            h_union.add(str(pe["canonical_hash"]))
+        if any(offspring_founder_counts[f] >= max_offspring_per_founder for f in f_union):
+            return False
+        if any(offspring_parent_counts[h] >= max_offspring_per_founder for h in h_union):
+            return False
+        return True
+
+    def _try_add(prop: dict[str, Any], *, par_entries: list[dict[str, Any]] | None = None) -> bool:
         g: EverEvoGraph = prop["graph"]
         if g.canonical_hash in seen_hashes:
+            return False
+        if par_entries and not _can_use_parents(par_entries):
             return False
         if not verify_graph_v1(g, pol)["valid"]:
             return False
         seen_hashes.add(g.canonical_hash)
         proposals.append(prop)
+        if par_entries:
+            f_union: set[str] = set()
+            h_union: set[str] = set()
+            for pe in par_entries:
+                f_union.update(_entry_founders(pe))
+                h_union.add(str(pe["canonical_hash"]))
+            for f in f_union:
+                offspring_founder_counts[f] += 1
+            for h in h_union:
+                offspring_parent_counts[h] += 1
         return True
+
+    # Deduplicate shortlist entries by canonical_hash for clean donor selection!
+    unique_parents: list[dict[str, Any]] = []
+    seen_p_h: set[str] = set()
+    for p in parents:
+        if p["canonical_hash"] not in seen_p_h:
+            seen_p_h.add(p["canonical_hash"])
+            unique_parents.append(p)
 
     # Slot 0: ALWAYS keep at least one 100% UNWEIGHTED independent primitive-scratch exploration route!
     for _ in range(8):
@@ -1060,14 +1100,17 @@ def build_evolution_proposals(
                 }):
                     break
 
-    # Remaining slots: measured-parent evolution, unrelated crossover, component composition, & structural mutations!
+    # Remaining slots: measured-parent evolution, TRUE unrelated crossover, component composition, & structural mutations!
     slot_i = 0
     guard = 0
     while len(proposals) < n_proposals and guard < n_proposals * 12:
         guard += 1
         slot_i += 1
-        if parents and (slot_i % 3 == 1):
-            par_entry = parents[(slot_i - 1) % len(parents)]
+        avail_parents = [p for p in parents if _can_use_parents([p])]
+        avail_unique = [p for p in unique_parents if _can_use_parents([p])]
+
+        if avail_parents and (slot_i % 3 == 1):
+            par_entry = avail_parents[(slot_i - 1) % len(avail_parents)]
             par_g = par_entry["graph"]
             child_g, mut_op = mutate_graph_v1(
                 par_g, rng, policy=pol, eligible_blueprints=eligible_bps, dim=dim, markov_prior=markov_prior
@@ -1079,36 +1122,43 @@ def build_evolution_proposals(
                 "parent_hashes": [par_entry["canonical_hash"]],
                 "mutation_op": mut_op,
                 "graph": child_g,
-            })
-        elif len(parents) >= 2 and (slot_i % 3 == 2):
-            par_a = parents[0]
-            rf_a = set(par_a["root_founders"])
-            unrel = [p for p in parents[1:] if not (set(p["root_founders"]) & rf_a)]
-            par_b = rng.choice(unrel) if unrel else parents[min(1, len(parents) - 1)]
-            xg = crossover_unrelated_parents(par_a["graph"], par_b["graph"], rng, policy=pol, dim=dim)
-            if xg is not None:
-                xg_meta = EverEvoGraph(
-                    nodes=xg.nodes,
-                    edges=xg.edges,
-                    name=xg.name,
-                    parent_ids=xg.parent_ids,
-                    root_founders=xg.root_founders,
-                    metadata={
-                        **xg.metadata,
+            }, par_entries=[par_entry])
+        elif len(avail_unique) >= 2 and (slot_i % 3 == 2):
+            # Strict unrelated crossover: REQUIRE distinct canonical_hash AND disjoint known root_founders!
+            par_a = avail_unique[0]
+            rf_a = set(_entry_founders(par_a))
+            unrel = [
+                p for p in avail_unique[1:]
+                if p["canonical_hash"] != par_a["canonical_hash"]
+                and not (set(_entry_founders(p)) & rf_a)
+            ]
+            if unrel:
+                par_b = rng.choice(unrel)
+                xg = crossover_unrelated_parents(par_a["graph"], par_b["graph"], rng, policy=pol, dim=dim)
+                if xg is not None:
+                    xg_meta = EverEvoGraph(
+                        nodes=xg.nodes,
+                        edges=xg.edges,
+                        name=xg.name,
+                        parent_ids=xg.parent_ids,
+                        root_founders=xg.root_founders,
+                        metadata={
+                            **xg.metadata,
+                            "recipient_host": str(par_a["host_id"]),
+                            "donor_host": str(par_b["host_id"]),
+                        },
+                    )
+                    if _try_add({
+                        "strategy": "unrelated_crossover",
+                        "bucket": "evolution",
+                        "host_id": str(par_a["host_id"]),
                         "recipient_host": str(par_a["host_id"]),
                         "donor_host": str(par_b["host_id"]),
-                    },
-                )
-                _try_add({
-                    "strategy": "unrelated_crossover",
-                    "bucket": "evolution",
-                    "host_id": str(par_a["host_id"]),
-                    "recipient_host": str(par_a["host_id"]),
-                    "donor_host": str(par_b["host_id"]),
-                    "parent_hashes": [par_a["canonical_hash"], par_b["canonical_hash"]],
-                    "graph": xg_meta,
-                })
-                continue
+                        "parent_hashes": [par_a["canonical_hash"], par_b["canonical_hash"]],
+                        "graph": xg_meta,
+                    }, par_entries=[par_a, par_b]):
+                        continue
+            # No qualifying unrelated donor -> fall back accurately to structural_mutation (NEVER mislabel self-cross!)
             child_g, mut_op = mutate_graph_v1(
                 par_a["graph"], rng, policy=pol, eligible_blueprints=eligible_bps, dim=dim, markov_prior=markov_prior
             )
@@ -1119,14 +1169,16 @@ def build_evolution_proposals(
                 "parent_hashes": [par_a["canonical_hash"]],
                 "mutation_op": mut_op,
                 "graph": child_g,
-            })
+            }, par_entries=[par_a])
         else:
-            # Carry the ACTUAL base host through mutations (never assign a random unrelated host label to a measured parent!)
-            if parents and rng.random() < 0.6:
-                par_pick = parents[rng.randrange(len(parents))]
+            # Carry the ACTUAL base host through mutations; respect offspring founder cap!
+            par_used: list[dict[str, Any]] | None = None
+            if avail_parents and rng.random() < 0.6:
+                par_pick = avail_parents[rng.randrange(len(avail_parents))]
                 base_g = par_pick["graph"]
                 actual_host_id = str(par_pick["host_id"])
                 from_measured = True
+                par_used = [par_pick]
             else:
                 actual_host_id = AVAILABLE_INTERNAL_HOSTS_V1[(host_offset + rng.randrange(len(AVAILABLE_INTERNAL_HOSTS_V1))) % len(AVAILABLE_INTERNAL_HOSTS_V1)]
                 base_g = make_internal_register_recurrent_host(actual_host_id, dim=dim)
@@ -1146,7 +1198,7 @@ def build_evolution_proposals(
                     "parent_hashes": [base_g.canonical_hash],
                     "blueprint_id": bp.blueprint_id,
                     "graph": cand,
-                })
+                }, par_entries=par_used)
             else:
                 child_g, mut_op = mutate_graph_v1(
                     base_g, rng, policy=pol, eligible_blueprints=eligible_bps, dim=dim, markov_prior=markov_prior
@@ -1158,7 +1210,7 @@ def build_evolution_proposals(
                     "parent_hashes": [base_g.canonical_hash],
                     "mutation_op": mut_op,
                     "graph": child_g,
-                })
+                }, par_entries=par_used)
 
     # If ancestry cap or dedup left remaining slots unfilled, backfill strictly with independent unweighted scratch!
     bf_guard = 0

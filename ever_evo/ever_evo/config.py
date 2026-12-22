@@ -111,11 +111,13 @@ def build_eval_protocol_contract(
 
 
 def protocol_fingerprint_from_dict(proto: dict[str, Any] | None) -> str:
-    """Compute comparability fingerprint from a saved experiment or trial contract protocol dict."""
+    """Always recompute comparability fingerprint directly from observed protocol fields.
+
+    Never short-circuits on a pre-stored `protocol_fingerprint` so drifted or tampered fields
+    cannot survive behind a stale cached hash!
+    """
     if not isinstance(proto, dict) or not proto:
         return "unknown_protocol"
-    if proto.get("protocol_fingerprint"):
-        return str(proto["protocol_fingerprint"])
     core = {
         "eval_protocol_version": str(proto.get("eval_protocol_version", "unknown")),
         "split": str(proto.get("split", "unknown")),
@@ -128,6 +130,41 @@ def protocol_fingerprint_from_dict(proto: dict[str, Any] | None) -> str:
         "world_policy": str(proto.get("world_policy", "ever_evo_disjoint_v2")),
     }
     return canonical_sha256(core)
+
+
+def verify_protocol_consistency(
+    observed_proto: dict[str, Any] | None,
+    planned_proto: dict[str, Any] | None,
+    *,
+    require_live_fields: bool = False,
+) -> dict[str, Any]:
+    """Recompute observed protocol identity and verify consistency against supplied & planned contracts."""
+    obs = dict(observed_proto or {})
+    supplied_fp = str(obs.get("protocol_fingerprint") or "").strip()
+    recomputed_obs_fp = protocol_fingerprint_from_dict(obs)
+    planned_fp = protocol_fingerprint_from_dict(planned_proto) if planned_proto else ""
+    errors: list[str] = []
+
+    if require_live_fields:
+        for req_k in ("eval_protocol_version", "split", "steps", "batch_size", "eval_n", "stream_hash"):
+            if obs.get(req_k) in (None, "", 0):
+                errors.append(f"missing_mandatory_protocol_field:{req_k}")
+    if supplied_fp and supplied_fp != recomputed_obs_fp:
+        errors.append(f"supplied_fingerprint_mismatch:supplied={supplied_fp[:12]}!=recomputed={recomputed_obs_fp[:12]}")
+    if planned_fp and recomputed_obs_fp != planned_fp:
+        diffs = {
+            k: {"planned": (planned_proto or {}).get(k), "observed": obs.get(k)}
+            for k in ("eval_protocol_version", "split", "arena_mix", "steps", "batch_size", "eval_n", "optimizer", "precision", "world_policy")
+            if (planned_proto or {}).get(k) != obs.get(k)
+        }
+        errors.append(f"planned_protocol_drift:planned={planned_fp[:12]}!=observed={recomputed_obs_fp[:12]}:{diffs}")
+
+    return {
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "observed_fingerprint": recomputed_obs_fp,
+        "planned_fingerprint": planned_fp,
+    }
 
 
 def _ranges_overlap(a0: int, a1: int, b0: int, b1: int) -> bool:

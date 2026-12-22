@@ -63,6 +63,7 @@ from ever_evo.config import (
     canonical_sha256,
     protocol_fingerprint_from_dict,
     validate_derived_seeds_disjoint,
+    verify_protocol_consistency,
 )
 from ever_evo.db import EverEvoStore, utc_now
 from ever_evo.evolution import build_evolution_proposals
@@ -598,33 +599,60 @@ def retime_checkpoint_solo(
     batch_size: int = 32,
     seq_len: int = 64,
     seed: int = 0,
+    require_checkpoint: bool = False,
+    expected_canonical_hash: str | None = None,
+    expected_seed: int | None = None,
 ) -> dict[str, Any]:
-    """Measure trained checkpoint (or graph) throughput & batch-1 latency ALONE (`c=1`) after warmup!
+    """Measure trained checkpoint (or explicit graph-only benchmark) throughput & batch-1 latency ALONE (`c=1`)!
 
-    Never retrains! Reports setup time separately from steady-state solo forward & decode latency,
-    plus contention ratio relative to the recorded concurrent measurement when present in the checkpoint.
+    Guarantees (v4):
+      - Never retrains!
+      - When `require_checkpoint=True`, strictly requires the checkpoint file to exist AND match
+        `expected_canonical_hash` and `expected_seed` (never silently constructs an untrained graph!).
+      - Reports total elapsed `seconds` (including setup + warmup + inference + decode benchmark) for
+        exact ledger billing, while reporting `setup_seconds`, `warmup_seconds`, `measure_seconds`, and
+        `decode_bench_seconds` separately!
     """
     t_setup0 = time.monotonic()
     device = _resolve_strict_device(device_str)
     concurrent_tps = 0.0
     concurrent_b1_ms = 0.0
     loaded_ckpt = False
+    ckpt_seed: int | None = None
 
-    if checkpoint_path is not None and Path(checkpoint_path).exists():
-        blob = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
-        g_obj = EverEvoGraph.from_dict(blob["graph"])
-        net = CompiledEverEvoModel(g_obj, seed=int(blob.get("seed", seed))).to(device)
-        net.load_state_dict(blob["state_dict"], strict=True)
-        concurrent_tps = float(blob.get("concurrent_train_tps", 0.0))
-        concurrent_b1_ms = float(blob.get("concurrent_b1_ms", 0.0))
-        batch_size = int(blob.get("batch_size", batch_size))
-        seq_len = int(blob.get("seq_len", seq_len))
-        loaded_ckpt = True
-    elif graph is not None:
+    if checkpoint_path is not None:
+        cp = Path(checkpoint_path)
+        if not cp.exists():
+            if require_checkpoint:
+                raise FileNotFoundError(f"Solo retime checkpoint missing: {cp}")
+        else:
+            blob = torch.load(str(cp), map_location="cpu", weights_only=False)
+            g_obj = EverEvoGraph.from_dict(blob["graph"])
+            ckpt_seed = int(blob.get("seed", -1))
+            if expected_canonical_hash and g_obj.canonical_hash != str(expected_canonical_hash):
+                raise ValueError(
+                    f"Solo retime checkpoint graph mismatch: expected={str(expected_canonical_hash)[:12]} "
+                    f"vs checkpoint={g_obj.canonical_hash[:12]}"
+                )
+            if expected_seed is not None and ckpt_seed != int(expected_seed):
+                raise ValueError(
+                    f"Solo retime checkpoint seed mismatch: expected={int(expected_seed)} vs checkpoint={ckpt_seed}"
+                )
+            net = CompiledEverEvoModel(g_obj, seed=ckpt_seed).to(device)
+            net.load_state_dict(blob["state_dict"], strict=True)
+            concurrent_tps = float(blob.get("concurrent_train_tps", 0.0))
+            concurrent_b1_ms = float(blob.get("concurrent_b1_ms", 0.0))
+            batch_size = int(blob.get("batch_size", batch_size))
+            seq_len = int(blob.get("seq_len", seq_len))
+            loaded_ckpt = True
+
+    if not loaded_ckpt:
+        if require_checkpoint:
+            raise FileNotFoundError("Solo retime requires an existing matching checkpoint")
+        if graph is None:
+            raise ValueError("retime_checkpoint_solo requires either an existing checkpoint_path or a graph")
         g_obj = graph
         net = CompiledEverEvoModel(g_obj, seed=int(seed)).to(device)
-    else:
-        raise ValueError("retime_checkpoint_solo requires either an existing checkpoint_path or a graph")
 
     net.eval()
     eval_bundle, _ = _get_cached_eval_suites("smoke", 8, allocate_ever_evo_seed_offset("smoke", purpose="disposable", slot_index=0), False, "v5_reasoning")
@@ -634,10 +662,12 @@ def retime_checkpoint_solo(
     setup_s = max(0.0, time.monotonic() - t_setup0)
 
     # Warmup passes
+    t_w0 = time.monotonic()
     for _ in range(max(1, int(warmup_iters))):
         _ = net.forward_logits(toks, world_store=know_store, world_ids=w0, force_fp32=(device.type != "cuda"))
     if device.type == "cuda":
         torch.cuda.synchronize(device)
+    warmup_s = max(0.0, time.monotonic() - t_w0)
 
     t_m0 = time.monotonic()
     n_it = max(2, int(measure_iters))
@@ -647,19 +677,26 @@ def retime_checkpoint_solo(
         torch.cuda.synchronize(device)
     meas_s = max(1e-6, time.monotonic() - t_m0)
     solo_infer_tps = float((n_it * toks.shape[0] * toks.shape[1]) / meas_s)
+
+    t_d0 = time.monotonic()
     solo_b1_ms = _measure_batch1_decode_ms(net, know_store, device)
+    decode_s = max(0.0, time.monotonic() - t_d0)
+    total_elapsed_s = max(1e-6, time.monotonic() - t_setup0)
     contention_b1_ratio = round(concurrent_b1_ms / solo_b1_ms, 4) if (concurrent_b1_ms > 0.0 and solo_b1_ms > 0.0) else None
 
     return {
-        "retime_kind": "checkpoint_solo_after_warmup",
+        "retime_kind": "checkpoint_solo_after_warmup" if loaded_ckpt else "graph_only_benchmark",
         "loaded_checkpoint": loaded_ckpt,
+        "checkpoint_seed": ckpt_seed,
         "retrained": False,
         "canonical_hash": g_obj.canonical_hash,
         "arch_id": f"EE_{g_obj.canonical_hash[:12]}",
         "device_str": str(device),
         "setup_seconds": round(setup_s, 4),
+        "warmup_seconds": round(warmup_s, 4),
         "measure_seconds": round(meas_s, 4),
-        "seconds": round(setup_s + meas_s, 4),
+        "decode_bench_seconds": round(decode_s, 4),
+        "seconds": round(total_elapsed_s, 4),
         "solo_infer_tokens_per_second": round(solo_infer_tps, 2),
         "solo_batch1_decode_ms_per_tok": solo_b1_ms,
         "concurrent_train_tps_recorded": round(concurrent_tps, 2),
@@ -991,7 +1028,10 @@ class EverEvoQueueRunner:
             if job["kind"] == "retime_solo":
                 ckpt_str = str(pl.get("checkpoint_path") or "").strip()
                 g = EverEvoGraph.from_dict(pl["graph"]) if pl.get("graph") else None
-                if ckpt_str and Path(ckpt_str).exists():
+                exp_hash = (g.canonical_hash if g is not None else pl.get("canonical_hash"))
+                exp_seed = int(pl["seed"]) if pl.get("seed") is not None else None
+                if ckpt_str:
+                    # Automatic/explicit checkpoint re-timing MUST load an existing matching checkpoint & seed!
                     res = retime_checkpoint_solo(
                         Path(ckpt_str),
                         graph=g,
@@ -1001,6 +1041,9 @@ class EverEvoQueueRunner:
                         batch_size=int(pl.get("batch_size", 32)),
                         seq_len=int(pl.get("seq_len", 64)),
                         seed=int(pl.get("seed", 0)),
+                        require_checkpoint=True,
+                        expected_canonical_hash=str(exp_hash) if exp_hash else None,
+                        expected_seed=exp_seed,
                     )
                 elif run_ever_evo_trial is not _REAL_TRIAL_FN_EXEC and g is not None:
                     # Preserve compatibility with mocked-trial unit tests that enqueue synthetic retime_solo jobs
@@ -1027,6 +1070,7 @@ class EverEvoQueueRunner:
                         batch_size=int(pl.get("batch_size", 32)),
                         seq_len=int(pl.get("seq_len", 64)),
                         seed=int(pl.get("seed", 0)),
+                        require_checkpoint=False,
                     )
                 res["device_assigned"] = eff_dev
                 res["physical_gpu_slot"] = self.physical_gpu_slot
@@ -1039,10 +1083,28 @@ class EverEvoQueueRunner:
                         jid, self.worker_id, res, actual_gpu_s=actual_s, attempt_id=attempt_id, _conn=conn
                     )
                     if committed:
-                        self.store.settle_budget(charge_key, actual_s, _conn=conn)
-                        solos = dict(self.store.get_kv("solo_timings", {}, _conn=conn) or {})
-                        solos[str(res.get("canonical_hash", jid))] = res
-                        self.store.set_kv("solo_timings", solos, _conn=conn)
+                        settled = self.store.settle_budget(charge_key, actual_s, _conn=conn)
+                        if not settled:
+                            # Ensure unreserved/manual solo timing NEVER escapes the budget ledger!
+                            self.store.record_attempt_charge(
+                                charge_key=charge_key,
+                                bucket=str(job.get("bucket", "validation")),
+                                actual_gpu_s=actual_s,
+                                cycle_id=str(job.get("cycle_id", "")),
+                                job_id=jid,
+                                note="solo_retime_actual",
+                                charge_kind="measured",
+                                _conn=conn,
+                            )
+                        # Only cache verified checkpoint timings in `solo_timings`; isolate graph-only benchmarks!
+                        if bool(res.get("loaded_checkpoint", False)):
+                            solos = dict(self.store.get_kv("solo_timings", {}, _conn=conn) or {})
+                            solos[str(res.get("canonical_hash", jid))] = res
+                            self.store.set_kv("solo_timings", solos, _conn=conn)
+                        else:
+                            gbench = dict(self.store.get_kv("graph_only_benchmarks", {}, _conn=conn) or {})
+                            gbench[str(res.get("canonical_hash", jid))] = res
+                            self.store.set_kv("graph_only_benchmarks", gbench, _conn=conn)
                 return {"job_id": jid, "status": "completed", "committed": committed, "result": res, "device": eff_dev}
 
             elif job["kind"] == "train_eval":
@@ -1074,8 +1136,9 @@ class EverEvoQueueRunner:
                 actual_s = float(res.get("seconds", max(0.0, time.monotonic() - t_job0)))
                 trial_sec_reported = actual_s
 
-                # Backfill canonical evaluation protocol fields so mixed protocols can NEVER alias!
-                base_proto = build_eval_protocol_contract(
+                # Recompute protocol identity from OBSERVED fields (strip planned fingerprint BEFORE merge!)
+                # and verify consistency against BOTH supplied fingerprint AND planned contract!
+                planned_proto = build_eval_protocol_contract(
                     split=str(pl.get("split", "smoke")),
                     steps=int(pl["steps"]),
                     batch_size=int(pl["batch_size"]),
@@ -1083,9 +1146,22 @@ class EverEvoQueueRunner:
                     arena_mix=str(pl.get("arena_mix", self.cfg.arena_mix)),
                     precision="bf16_amp" if eff_dev.startswith("cuda") else "fp32",
                 )
-                merged_proto = {**base_proto, **dict(res.get("protocol") or {})}
-                merged_proto["protocol_fingerprint"] = protocol_fingerprint_from_dict(merged_proto)
+                planned_core = {k: v for k, v in planned_proto.items() if k != "protocol_fingerprint"}
+                raw_obs_proto = dict(res.get("protocol") or {})
+                merged_proto = {**planned_core, **raw_obs_proto}
+                p_chk = verify_protocol_consistency(
+                    merged_proto,
+                    planned_proto,
+                    require_live_fields=(run_ever_evo_trial is _REAL_TRIAL_FN_EXEC),
+                )
+                merged_proto["protocol_fingerprint"] = p_chk["observed_fingerprint"]
                 res["protocol"] = merged_proto
+                if not p_chk["valid"]:
+                    res["stable"] = False
+                    res["protocol_drift_errors"] = list(p_chk["errors"])
+                    res["abort_reason"] = (
+                        f"{res.get('abort_reason')};" if res.get("abort_reason") else ""
+                    ) + f"protocol_drift:{';'.join(p_chk['errors'])[:240]}"
 
                 exp_rec = {
                     "row_key": f"ever_evo:{res['exp_id']}:s{res['seed']}:{pl.get('split', 'smoke')}",
@@ -1135,8 +1211,10 @@ class EverEvoQueueRunner:
                 raise ValueError(f"Unsupported job kind '{job['kind']}'")
         except Exception as exc:
             elapsed_s = max(trial_sec_reported, time.monotonic() - t_job0)
+            is_perm = isinstance(exc, (FileNotFoundError, ValueError)) and job["kind"] == "retime_solo"
             self.store.fail_job(
-                jid, self.worker_id, str(exc), actual_gpu_s=round(elapsed_s, 4), attempt_id=attempt_id
+                jid, self.worker_id, str(exc), actual_gpu_s=round(elapsed_s, 4),
+                permanent=is_perm, attempt_id=attempt_id,
             )
             return {"job_id": jid, "status": "failed", "error": str(exc), "device": eff_dev}
 
