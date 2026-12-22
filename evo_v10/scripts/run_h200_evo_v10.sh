@@ -46,8 +46,26 @@ OUT_DIR="${1:-runs/h200_evo10_interface}"
 STEPS="${2:-1800}"
 LONG_STEPS="${3:-3600}"
 EVO_ROUNDS="${4:-2}"
+RUN_MODE="${5:-discovery}"
 
-echo "[EVO-V10] PY=$PY_BIN | GPUs=$CUDA_VISIBLE_DEVICES | out=$OUT_DIR | steps=$STEPS | long=$LONG_STEPS | evo_rounds=$EVO_ROUNDS"
+MODE_ARGS=()
+case "$RUN_MODE" in
+  discovery)
+    MODE_ARGS=(--mode discovery)
+    ;;
+  transfer)
+    MODE_ARGS=(--mode transfer --release-transfer)
+    ;;
+  transfer_allow_flagged)
+    MODE_ARGS=(--mode transfer --release-transfer --allow-flagged-transfer)
+    ;;
+  *)
+    echo "[ERROR] Invalid RUN_MODE='$RUN_MODE' (expected: discovery | transfer | transfer_allow_flagged)." >&2
+    exit 1
+    ;;
+esac
+
+echo "[EVO-V10] PY=$PY_BIN | mode=$RUN_MODE | GPUs=$CUDA_VISIBLE_DEVICES | out=$OUT_DIR | steps=$STEPS | long=$LONG_STEPS | evo_rounds=$EVO_ROUNDS"
 
 # Fast preflight checks (4-host parity, recurrence cycles, 2-hop CF, 65k 4MiB oracle, vector-register & watchdog)
 "$PY_BIN" -m unittest tests/test_hilbert_evolution_v10.py tests/test_evo10_vector_register.py -v
@@ -67,4 +85,5 @@ echo "[EVO-V10] PY=$PY_BIN | GPUs=$CUDA_VISIBLE_DEVICES | out=$OUT_DIR | steps=$
   --inactivity-stall-sec 300 \
   --max-wall-sec 3600 \
   --progress-every 25 \
-  --seed 10001
+  --seed 10001 \
+  "${MODE_ARGS[@]}"

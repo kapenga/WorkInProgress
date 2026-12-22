@@ -19,7 +19,13 @@ from pathlib import Path
 import time
 
 from evo_v10_hosts import EVO10_RESERVED_HOST, EVO10_SEARCH_HOSTS
-from run_evo10_nmlabs import _lookup_disabled_legacy_v10, aggregate_complete_v10, load_rows_v10, select_within_host_frontier_v10
+from run_evo10_nmlabs import (
+    _lookup_disabled_legacy_v10,
+    aggregate_complete_v10,
+    extract_canonical_world_swap_v10,
+    load_rows_v10,
+    select_within_host_frontier_v10,
+)
 
 
 def _rjson(p: Path):
@@ -163,16 +169,35 @@ def render_report_v10(run_dir: Path) -> str:
     # Longer Fresh-Weight Retrains (`--long-steps`)
     if long_rows:
         lines.append(f"## Longer Fresh-Weight Retrains (`steps={cfg.get('long_steps', 3600)}`, fresh weights & schedule)")
-        lines.append("| Host | Interface | Status | Q | Evo8Leg | Know | BOTH | UnchAcc | tok/s |")
+        lines.append("| Host | Interface | Status | Q | Evo8Leg | Know | BOTH(3p) | UnchAcc(3p) | tok/s |")
         lines.append("|---|---|---|---:|---:|---:|---:|---:|---:|")
         for r in sorted(long_rows, key=lambda x: (x.get("host_id", ""), x.get("job_id", ""))):
-            ws = r.get("world_swap_probe") or {}
-            st_s = "OK" if r.get("stable") else f"FAIL({r.get('abort_reason')})"
+            ws = extract_canonical_world_swap_v10(r.get("world_swap_probe")) or {}
+            st_s = "OK" if (r.get("stable") and ws) else ("INCOMPLETE_SWAP" if r.get("stable") else f"FAIL({r.get('abort_reason')})")
             lines.append(
                 f"| `{r.get('host_id')}` | `{r.get('interface_label', r.get('mode'))}` | {st_s} | "
                 f"{100*float(r.get('quality_q',0)):.2f}% | {100*float(r.get('evo8_legacy_overall',0)):.2f}% | "
                 f"{100*float(r.get('knowledge_mean',0)):.1f}% | **{100*float(ws.get('both_correct_frac',0)):.1f}%** | "
                 f"{100*float(ws.get('unchanged_acc_mean',0)):.1f}% | {float(r.get('tokens_per_second',0))/1e3:.0f}k |"
+            )
+        lines.append("")
+
+    # Frozen Transfer Manifest Status (always shown once frozen!)
+    tm_p = run_dir / "transfer_manifest.json"
+    if tm_p.exists():
+        tm = _rjson(tm_p)
+        rflags = tm.get("review_flags") or []
+        lines.append(
+            f"## Frozen Transfer Manifest (`sha256={str(tm.get('manifest_sha256',''))[:12]}` | "
+            f"Flags: `{','.join(rflags) if rflags else 'NONE'}`)"
+        )
+        for idx_w, w_item in enumerate(tm.get("selected_interfaces", [])):
+            role = "winner" if idx_w == 0 else "runner_up"
+            wfl = ",".join(w_item.get("flags", [])) or "ok"
+            lines.append(
+                f"- `{role}`: `{w_item.get('interface_label')}` (`{w_item.get('interface_id')}`) | "
+                f"hosts={w_item.get('n_hosts_tested')}/3 (ret>=15%: {w_item.get('n_hosts_with_retrieval')}) | "
+                f"3p-BOTH={100*float(w_item.get('mean_both',0)):.2f}% | H2={100*float(w_item.get('mean_hop2_both',0)):.2f}% | flags=`{wfl}`"
             )
         lines.append("")
 

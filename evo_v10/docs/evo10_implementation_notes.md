@@ -1,6 +1,20 @@
-# NM Labs Evo10 (v2 — Post-Audit Revision) — Implementation Notes, Balanced Gate 0 Proof & Vector Decomposition
+# NM Labs Evo10 (v3 — Launch-Readiness Revision) — Implementation Notes, Balanced Gate 0 Proof & Vector Decomposition
 
-**Status:** All findings from Astra's independent preflight review (`igma-mechanisms/docs/evo10_review.md`) reproduced, fixed, regression-tested (`13/13 OK`), verified via Astra's unchanged `check_evo10_review.py`, and re-proven on Ubuntu RTX 5000 Ada (`gate0_v3_balanced_rtx5000.json` + `vreg_decomp_*_rtx5000.json`). **Production 4× H200 launch and reserved Evo6 transfer remain held pending Astra's re-review.** Previous v1 evidence JSONs are preserved in `docs/evo10_evidence/`.
+**Status:** All findings from Astra's independent v1 audit (`igma-mechanisms/docs/evo10_review.md`) **and** v2 launch review (`igma-mechanisms/docs/evo10_v2_review.md`) reproduced, fixed, regression-tested (`16/16 OK`), verified via Astra's unchanged `check_evo10_v2_review.py`, and validated with a real disposable end-to-end discovery-freeze-transfer smoke run. **Production 4× H200 launch and reserved Evo6 production TEST remain held pending Astra's final re-review.** All archived Gate 0 and vector-register evidence JSONs are preserved untouched in `docs/evo10_evidence/`.
+
+---
+
+## 0. Astra v2 Launch-Review Fixes (v3 Production Hardening)
+
+Verified directly by running Astra's unchanged `python scripts/check_evo10_v2_review.py ../WorkInProgress/evo_v10`:
+
+| v2 Launch-Review Finding (`evo10_v2_review.md`) | Before (v2 `86387aa`) | After (v3) | Code Location |
+|---|---|---|---|
+| **1. Canonical 3-pair world-swap scoring & selection** | Top-level `world_swap_probe` copied pair 0; planner averaged pair 0 (`pos_ctrl` `70.31%` vs `78.12%`; Candidate A beat B on `(0,1,2)` and lost on `(1,0,2)`) | `canonicalize_world_swap_probe_v10` stores complete per-pair observations across 3 distinct pairs & populates canonical top-level means; `extract_canonical_world_swap_v10` validates 3 distinct `pair_id`s, averages within seed then equally across complete seeds, **rejects incomplete observations**, recovers archived Gate 0 3-pair means (`78.12%`, `83.33%`, `86.46%`, `88.02%`), and selects B (`0.75 > 0.6875`) identically across all 6 pair permutations; interim telemetry explicitly labeled `pair0_interim_only` | `evo_v10_worker.py`, `run_evo10_nmlabs.py`, `watch_evo_v10.py` |
+| **2. Independent discovery / freeze / verified transfer release** | Shared `.sh` launcher auto-ran Phase 3; `stop_after_discovery` stored in immutable `config.json` (plain restart threw `Resume config mismatch`); zero-retrieval mock auto-ran 10 transfer rows & set `done=True` | Shared launchers (`start_evo_v10.sh`, `run_h200_evo_v10.sh`) and `run_evo10_nmlabs.py` default to `--mode discovery` (always freezing `transfer_manifest.json` with `manifest_sha256`, `config_sha256`, `matched_controls`, and explicit `review_flags`); run mode is completely excluded from immutable `config.json`; plain restart preserves pause with `0` jobs; explicit `--release-transfer` (`RUN_MODE=transfer`) strictly verifies manifest digest, config binding, interface IDs, host, seeds, split, controls, and flags (blocking flagged finalists unless `--allow-flagged-transfer`); supports interrupted transfer resume & zero-job completed restart | `run_evo10_nmlabs.py`, `start_evo_v10.sh`, `scripts/run_h200_evo_v10.sh`, `watch_evo_v10.py` |
+| **3. Occupancy-preserving factual ROM payload shuffling** | Shuffled all slots including padding/RAM (`121/179`, `108/177`, `117/178` compact live keys emptied; `3,968/4,243` emptied + `271` RAM payloads on 65k 4 MiB) | `_build_factual_shuffled_store_v10` permutes strictly among occupied factual ROM slots while preserving keys, indices, distractors, padding, 4,096-slot RAM tail (`0` RAM payloads), and exact factual value multiset (`0` empty live keys, `0` values without keys across all 3 compact pairs & 65k 4 MiB store; logs `n_queried_changed` / `queried_changed_frac`). Archived Gate 0 `shuffled_store_acc` is treated as a corruption control. | `evo_v10_worlds.py`, `evo_v10_worker.py` |
+
+Note on legacy `check_evo10_review.py` (v1): all `probe()` and `train_hist()` checks remain 100% clean (`[0,0,0]`, `[0,0,0,0,0,0]`, `0 45`, `1.0 1.0`, `[]`, `first 8 share 0.25`); its older v1 `simulate()` mock (which omits 3-pair `per_pair`) is now strictly rejected at the Phase 0 control gate as an incomplete observation, as required by v2 review Issue 1.
 
 ---
 
@@ -29,21 +43,21 @@ Verified directly by running Astra's unchanged `python scripts/check_evo10_revie
 
 ## 2. Corrected Balanced-Stream Gate 0 v3 Proof (RTX 5000 Ada, 1,800 Steps, Disjoint `smoke` Worlds)
 
-Evidence: [gate0_v3_balanced_rtx5000.json](evo10_evidence/gate0_v3_balanced_rtx5000.json) (v1/v2 baselines preserved in `gate0_v2_rtx5000.json` and `gate0_evo5_fp32_rtx5000.json`).
+Evidence (preserved unchanged, table generated directly from JSON fields): [gate0_v3_balanced_rtx5000.json](evo10_evidence/gate0_v3_balanced_rtx5000.json) (earlier v1/v2 baselines preserved in `gate0_v2_rtx5000.json` and `gate0_evo5_fp32_rtx5000.json`). Note: archived `shuffled_store_acc` in this file predates the v3 occupancy-preserving shuffle and should be treated as a corruption control; learned vs disabled `quality_q`, `evo8_legacy_overall`, `knowledge_mean`, compact 3-pair `BOTH`, `unchanged_acc_mean`, and 4 MiB `BOTH` are unaffected.
 
 - **4-Host Init Parity (`zero_adapter_gates_()`):** `0.0e+00` on all 4 hosts (`host_evo5_gen27` `S=1024`, `host_evo8_7c608ee3` `S=4096`, `host_evo8_d17194ce` `S=1152`, reserved `host_evo6_middle` `S=1024`).
 - **65,536-Slot 4.000 MiB Oracle Check (`4,096` distractors):** `store_bytes=4,194,304`, `ram_tail_nonzero=0`, `oracle_world_a=1.0`, `oracle_world_b=1.0`.
 - **Training Stream:** Uniform 32-world `v10v2masked` stream (`first-8 share = 0.2500`, `0` skipped grads on all 7 runs).
 
-| Host / Arm | Prec (tr/ev) | Q (ΔDis) | Legacy (ΔDis) | Know | Dir (St/Inl) | App / Cnf / MH | **3-Pair Swap BOTH (mean±std)** | Unch (Acc/Stab/Flip) | **65k 4MiB BOTH** | H2 Follow (1/2) | Mem (8 tasks: d/h/j) | OraSt | tok/s |
-|---|---|---:|---:|---:|---|---|---:|---|---:|---|---|---:|---:|
-| `pos_ctrl` (`19b54183`) | bf16/bf16 | 28.60% | 27.65% | 33.4% | 93.3 / 0.0 | 17.2 / 76.6 / 18.8 | **78.1% ± 5.6%** | 88.3 / 84.4 / 15.6% | **45.3%** | 50.0 / 53.1 | 0.25 / 0.0 / 0.25 | — | — |
-| `host_evo5_gen27` `disabled` | fp32/fp32 | 36.37% | 47.10% | 15.5% | 2.2 / 100.0 | 4.7 / 43.8 / 3.1 | **0.0% ± 0.0%** | 7.8 / 100.0 / 0.0% | 0.0% | **0.0 / 0.0** | 19.6 / 0.4 / 19.7 | 0.0% | 27.9k |
-| **`host_evo5_gen27` `learned`** | fp32/fp32 | **42.08%** (+5.71) | 46.38% (-0.72) | **39.8%** | **86.7 / 68.4** | **20.3** / **89.1** / **21.9** | **83.3% ± 0.7%** | **89.1 / 95.3 / 4.7%** | **54.7%** | 67.2 / 45.3 | 21.1 / -0.1 / 20.9 | **100.0%** | 27.9k |
-| `host_evo8_7c608ee3` `disabled` | bf16/bf16 | 34.65% | 43.04% | 17.1% | 2.2 / 100.0 | 6.2 / 43.8 / 9.4 | **0.0% ± 0.0%** | 10.9 / 100.0 / 0.0% | 0.0% | **0.0 / 0.0** | 17.7 / -0.3 / 17.5 | 0.0% | 53.7k |
-| **`host_evo8_7c608ee3` `learned`** | bf16/bf16 | **39.92%** (+5.27) | 42.83% (-0.21) | **38.5%** | **86.7 / 63.2** | **21.9** / **85.9** / **18.8** | **86.5% ± 1.5%** | **93.0 / 95.3 / 4.7%** | **57.8%** | 57.8 / 50.0 | 18.0 / 0.0 / 17.9 | **95.6%** | 53.1k |
-| `host_evo8_d17194ce` `disabled` | bf16/bf16 | 29.37% | 35.14% | 17.8% | 2.2 / 100.0 | 10.9 / 43.8 / 7.8 | **0.0% ± 0.0%** | 10.9 / 100.0 / 0.0% | 0.0% | **0.0 / 0.0** | 6.9 / 0.6 / 7.1 | 0.0% | 244k |
-| **`host_evo8_d17194ce` `learned`** | bf16/bf16 | **33.61%** (+4.24) | 33.94% (-1.20) | **37.3%** | **97.8 / 10.5** | **18.8** / **90.6** / **17.2** | **88.0% ± 1.9%** | **96.9 / 98.4 / 1.6%** | **62.5%** | 67.2 / 40.6 | 4.9 / -0.1 / 5.2 | **100.0%** | **224k** |
+| `host_id` / `mode` | Prec (`train`/`eval`) | `quality_q` (ΔDis) | `evo8_legacy_overall` (ΔDis) | `knowledge_mean` | `direct_split` (`store`/`inline`) | **3-Pair `both_correct_frac` (mean±std)** | **3-Pair `unchanged_acc_mean`** | `swap_4mb_probe.both_correct_frac` | `hop2_cf` BOTH (`hop1`/`hop2`) | `hop2_cf` `follow_swap` (`hop1`/`hop2`) | `tokens_per_second` |
+|---|---|---:|---:|---:|---|---:|---:|---:|---|---|---:|
+| `pos_ctrl_prod_mixed_reader` (`pos_ctrl`, Evo9 `19b54183`) | bf16/bf16 | 28.60% | 27.65% | 33.4% | 93.3 / 0.0 | **78.12% ± 5.61%** | 86.98% | **45.31%** | 1.56 / 1.56% | 50.0 / 53.1% | 383.0k |
+| `host_evo5_gen27` / `access_disabled` | fp32/fp32 | 36.37% | 47.10% | 15.5% | 2.2 / 100.0 | **0.00% ± 0.00%** | 6.25% | 0.00% | 0.00 / 0.00% | 0.0 / 0.0% | 27.9k |
+| **`host_evo5_gen27` / `learned_access`** | fp32/fp32 | **42.08%** (+5.71) | 46.38% (-0.72) | **39.8%** | **86.7 / 68.4** | **83.33% ± 0.74%** | **90.63%** | **54.69%** | 0.00 / 6.25% | 67.2 / 45.3% | 27.9k |
+| `host_evo8_7c608ee3` / `access_disabled` | bf16/bf16 | 34.65% | 43.04% | 17.1% | 2.2 / 100.0 | **0.00% ± 0.00%** | 5.21% | 0.00% | 0.00 / 0.00% | 0.0 / 0.0% | 53.7k |
+| **`host_evo8_7c608ee3` / `learned_access`** | bf16/bf16 | **39.92%** (+5.27) | 42.83% (-0.21) | **38.5%** | **86.7 / 63.2** | **86.46% ± 1.47%** | **93.75%** | **57.81%** | 0.00 / 3.12% | 57.8 / 50.0% | 53.1k |
+| `host_evo8_d17194ce` / `access_disabled` | bf16/bf16 | 29.37% | 35.14% | 17.8% | 2.2 / 100.0 | **0.00% ± 0.00%** | 7.81% | 0.00% | 0.00 / 0.00% | 0.0 / 0.0% | 244.4k |
+| **`host_evo8_d17194ce` / `learned_access`** | bf16/bf16 | **33.61%** (+4.24) | 33.94% (-1.20) | **37.3%** | **97.8 / 10.5** | **88.02% ± 1.95%** | **95.31%** | **62.50%** | 0.00 / 4.69% | 67.2 / 40.6% | **223.8k** |
 
 ---
 
@@ -72,12 +86,16 @@ Evidence: [vreg_decomp_struct_rtx5000.json](evo10_evidence/vreg_decomp_struct_rt
 
 ## 4. Verification & Standalone 4× H200 Package (Held for Re-Review)
 
-- **Unit & Regression Tests:** `13/13 OK` in `14.7s` (`tests/test_hilbert_evolution_v10.py` `6/6`, `tests/test_evo10_vector_register.py` `7/7`).
-- **Astra Independent Audit Script:** `python scripts/check_evo10_review.py ../WorkInProgress/evo_v10` — all audit checks clean (`[0,0,0]` missing paired keys, `[0,0,0,0,0,0]` disabled reads, `0/45` wrong vector oracle, `1.0/1.0` dev + `0/32` hop1 failures, `0.2500` first-8 share across all 32 worlds, `0` changed round-2 restart jobs, `2` disabled transfer twins, failed-control gate blocking TEST).
+- **Unit & Regression Tests:** `16/16 OK` (`15.3s` on Ubuntu Linux; `tests/test_hilbert_evolution_v10.py` `9/9`, `tests/test_evo10_vector_register.py` `7/7`).
+- **Real GPU Disposable Discovery-Freeze-Transfer Smoke Test (RTX 5000 Ada, `smoke` worlds, `steps=4`, incl. 65,536-slot 4 MiB):** Passed end-to-end (`REAL_GPU_DISPOSABLE_SMOKE_ALL_PASS=True`) covering: `bash -n` on all 3 `.sh` launchers (`SH_SYNTAX_OK`), discovery freeze (`24` panel rows, `manifest_sha256=1b6cf479ef80`, `review_flags` populated, `0` transfer files, `done=False`), plain restart pause preservation, changed scientific config rejection, tampered manifest rejection, flagged-finalist hold without `--allow-flagged-transfer`, explicit release (`5` transfer rows, `store_bytes=4,194,304`, `done=True`), interrupted transfer resume (`2/5` deleted -> resumed to `5/5`), zero-job completed restart (`0 jobs dispatched`), and 100% ASCII `watch_evo_v10.py` output.
+- **Astra Independent v2 Diagnostics:** `python scripts/check_evo10_v2_review.py ../WorkInProgress/evo_v10` — canonical 3-pair means recovered on all archived Gate 0 rows (`78.12%`, `83.33%`, `86.46%`, `88.02%`), B (`0.75`) beats A (`0.6875`) identically in both pair orders, discovery pauses cleanly across plain restarts (`0` mock transfer rows, `done=False`, no config mismatch), zero-retrieval holds at frozen manifest, and all 4 shuffled stores have `0` empty live keys, `0` values without keys, and `0` RAM payloads.
 - **Recommended 4× H200 Launch Sequence (ONLY after Astra's re-review clears):**
   ```bash
   cd ~/training/WorkInProgress/evo_v10
-  # Recommended: run discovery first and audit transfer_manifest.json before unlocking reserved Evo6 TEST
-  bash start_evo_v10.sh runs/h200_evo10_interface_v2 1800 3600 2
-  bash watch_evo_v10.sh runs/h200_evo10_interface_v2 30
+  # Step 1: Discovery only (DEFAULT! Freezes transfer_manifest.json and pauses BEFORE reserved TEST)
+  bash start_evo_v10.sh runs/h200_evo10_interface_v3 1800 3600 2 discovery
+  bash watch_evo_v10.sh runs/h200_evo10_interface_v3 30
+
+  # Step 2 (ONLY AFTER auditing transfer_manifest.json): Explicit verified transfer release!
+  # bash start_evo_v10.sh runs/h200_evo10_interface_v3 1800 3600 2 transfer
   ```

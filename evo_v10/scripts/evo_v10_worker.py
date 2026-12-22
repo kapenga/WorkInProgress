@@ -395,6 +395,69 @@ def eval_second_hop_counterfactual_v10(
     }
 
 
+EXPECTED_SWAP_PAIRS_V10 = 3
+
+WORLD_SWAP_CANONICAL_FIELDS_V10: tuple[str, ...] = (
+    "world_a_acc",
+    "world_b_acc",
+    "both_correct_frac",
+    "answer_followed_swap_frac",
+    "unchanged_acc_a",
+    "unchanged_acc_b",
+    "unchanged_acc_mean",
+    "unchanged_stability",
+    "unchanged_incorrect_flip_rate",
+    "empty_store_acc",
+    "shuffled_store_acc",
+    "disabled_reads_acc",
+    "enabled_a_minus_disabled_a",
+)
+
+
+def canonicalize_world_swap_probe_v10(
+    swap_per_pair: list[dict],
+    expected_n: int = EXPECTED_SWAP_PAIRS_V10,
+) -> dict:
+    """Validate `expected_n` distinct planned world pairs and produce canonical within-seed means.
+
+    Stores COMPLETE per-pair observations in `per_pair`, populates all canonical top-level fields
+    with exact means across all `expected_n` pairs, and explicitly separates `pair0_interim` for
+    cheap interim comparison only.
+    """
+    if len(swap_per_pair) != int(expected_n):
+        raise ValueError(f"Expected {expected_n} planned world-swap pairs, got {len(swap_per_pair)}")
+    pair_ids: list[int] = []
+    full_per_pair: list[dict] = []
+    for idx_p, x in enumerate(swap_per_pair):
+        pid = int(x.get("pair_id", idx_p))
+        pair_ids.append(pid)
+        rec = {"pair_id": pid}
+        for fk in WORLD_SWAP_CANONICAL_FIELDS_V10:
+            if fk not in x or not math.isfinite(float(x[fk])):
+                raise ValueError(f"World-swap pair {pid} missing finite field '{fk}'")
+            rec[fk] = round(float(x[fk]), 4)
+        for extra_k in ("n_changed", "n_unchanged", "shuffled_queried_changed_frac"):
+            if extra_k in x:
+                rec[extra_k] = x[extra_k]
+        full_per_pair.append(rec)
+    if len(set(pair_ids)) != int(expected_n):
+        raise ValueError(f"Expected {expected_n} distinct pair_ids, got {pair_ids}")
+
+    canon: dict = {
+        "canonical_source": "per_pair_mean",
+        "multi_pair_n": int(expected_n),
+        "pair_ids": sorted(pair_ids),
+    }
+    for fk in WORLD_SWAP_CANONICAL_FIELDS_V10:
+        canon[fk] = round(float(np.mean([float(p[fk]) for p in full_per_pair])), 4)
+    canon["multi_pair_both_mean"] = canon["both_correct_frac"]
+    canon["multi_pair_both_std"] = round(float(np.std([float(p["both_correct_frac"]) for p in full_per_pair])), 4)
+    canon["multi_pair_unchanged_acc_mean"] = canon["unchanged_acc_mean"]
+    canon["pair0_interim"] = dict(full_per_pair[0])
+    canon["per_pair"] = full_per_pair
+    return canon
+
+
 @torch.no_grad()
 def eval_world_swap_extended_v10(
     net: torch.nn.Module,
@@ -403,6 +466,10 @@ def eval_world_swap_extended_v10(
 ) -> dict:
     """Extends `eval_world_swap_test_v9` with explicit `unchanged_incorrect_flip_rate` and `unchanged_acc_mean`."""
     ws = dict(eval_world_swap_test_v9(net, swap_bench, device))
+    if "pair_id" in swap_bench:
+        ws["pair_id"] = int(swap_bench["pair_id"])
+    if isinstance(swap_bench.get("shuffled_stats"), dict):
+        ws["shuffled_queried_changed_frac"] = float(swap_bench["shuffled_stats"].get("queried_changed_frac", 0.0))
     ws["unchanged_acc_mean"] = round(0.5 * (ws["unchanged_acc_a"] + ws["unchanged_acc_b"]), 4)
     # Explicitly measure incorrect answer changes on unaffected prompts!
     net.eval()
@@ -576,9 +643,10 @@ def run_evo10_job(
             net.train()
             telemetry_curve.append({
                 "step": st, "loss": round(lv, 4),
+                "swap_scope": "pair0_interim_only",
                 "store_required_acc": ds_c["store_required_acc"], "inline_acc": ds_c["inline_acc"],
-                "swap_world_a": ws_c["world_a_acc"], "swap_both": ws_c["both_correct_frac"],
-                "swap_unchanged_acc": ws_c["unchanged_acc_mean"], "swap_unchanged_stab": ws_c["unchanged_stability"],
+                "pair0_swap_world_a": ws_c["world_a_acc"], "pair0_swap_both": ws_c["both_correct_frac"],
+                "pair0_swap_unchanged_acc": ws_c["unchanged_acc_mean"], "pair0_swap_unchanged_stab": ws_c["unchanged_stability"],
             })
 
     if device.type == "cuda":
@@ -630,28 +698,13 @@ def run_evo10_job(
         )
 
     reporter.advance(1, "eval_swap", current_job=job_id)
-    swap_pairs_in = eval_bundle.get("swap_bench_pairs") or [eval_bundle["swap_bench"]]
+    swap_pairs_in = eval_bundle.get("swap_bench_pairs")
+    if not isinstance(swap_pairs_in, list) or len(swap_pairs_in) != EXPECTED_SWAP_PAIRS_V10:
+        raise RuntimeError(
+            f"Expected {EXPECTED_SWAP_PAIRS_V10} planned world-swap pairs in eval_bundle, got {len(swap_pairs_in) if isinstance(swap_pairs_in, list) else None}"
+        )
     swap_per_pair = [eval_world_swap_extended_v10(net, sp, device) for sp in swap_pairs_in]
-    swap_probe = dict(swap_per_pair[0])
-    if len(swap_per_pair) > 1:
-        boths = [float(x["both_correct_frac"]) for x in swap_per_pair]
-        unchs = [float(x["unchanged_acc_mean"]) for x in swap_per_pair]
-        swap_probe["multi_pair_n"] = len(swap_per_pair)
-        swap_probe["multi_pair_both_mean"] = round(float(np.mean(boths)), 4)
-        swap_probe["multi_pair_both_std"] = round(float(np.std(boths)), 4)
-        swap_probe["multi_pair_unchanged_acc_mean"] = round(float(np.mean(unchs)), 4)
-        swap_probe["per_pair"] = [
-            {
-                "pair_id": idx_p,
-                "world_a_acc": x["world_a_acc"],
-                "world_b_acc": x["world_b_acc"],
-                "both_correct_frac": x["both_correct_frac"],
-                "unchanged_acc_mean": x["unchanged_acc_mean"],
-                "unchanged_stability": x["unchanged_stability"],
-                "unchanged_incorrect_flip_rate": x["unchanged_incorrect_flip_rate"],
-            }
-            for idx_p, x in enumerate(swap_per_pair)
-        ]
+    swap_probe = canonicalize_world_swap_probe_v10(swap_per_pair, expected_n=EXPECTED_SWAP_PAIRS_V10)
 
     reporter.advance(1, "eval_hop2_cf", current_job=job_id)
     hop2_probe = eval_second_hop_counterfactual_v10(net, eval_bundle["hop2_cf"], device)

@@ -405,8 +405,19 @@ for j in jobs:
             lb = net_dis.forward_logits(t_sw, world_store=st_b, world_ids=w0, disable_reads=False, oracle_direct_mode=True)
         self.assertEqual(float((la - lb).abs().max().item()), 0.0)
 
-        # 3) Planner restart invariance + strict failed-control gate + BOTH finalists' disabled controls + --stop-after-discovery
-        def _sim_planner(folder: Path, interrupt: bool = False, fail: bool = False, stop_disc: bool = False):
+        # 3) Planner restart invariance + strict failed-control gate + BOTH finalists' disabled controls + explicit transfer release
+        def _mk_3pair_probe(both_v: float = 0.5, unch_v: float = 0.6) -> dict:
+            return {
+                "world_a_acc": both_v, "world_b_acc": both_v, "both_correct_frac": both_v,
+                "unchanged_acc_mean": unch_v, "multi_pair_n": 3,
+                "multi_pair_both_mean": both_v, "multi_pair_unchanged_acc_mean": unch_v,
+                "per_pair": [
+                    {"pair_id": pid, "world_a_acc": both_v, "world_b_acc": both_v, "both_correct_frac": both_v, "unchanged_acc_mean": unch_v}
+                    for pid in range(3)
+                ],
+            }
+
+        def _sim_planner(folder: Path, interrupt: bool = False, fail: bool = False, stop_disc: bool = False, release: bool = False):
             stopped = False
             def _fake_disp(root, tag, jobs, *a, **kw):
                 nonlocal stopped
@@ -415,7 +426,7 @@ for j in jobs:
                         continue
                     row = dict(
                         j, stable=(not fail), knowledge_mean=0.25, evo8_legacy_overall=0.5,
-                        world_swap_probe={"both_correct_frac": 0.5, "unchanged_acc_mean": 0.6},
+                        world_swap_probe=_mk_3pair_probe(0.5, 0.6),
                         hop2_cf_probe={"hop1_only_cf": {"both_correct_frac": 0.1}, "hop2_only_cf": {"both_correct_frac": 0.2}},
                     )
                     planner_mod.write_json(Path(j["path"]), row)
@@ -425,6 +436,8 @@ for j in jobs:
             argv = ["planner", "--cpu", "--smoke-split", "--run-dir", str(folder), "--long-steps", "0", "--confirm-seeds", "55501", "55502", "--test-seed-offset", "2315790"]
             if stop_disc:
                 argv.append("--stop-after-discovery")
+            if release:
+                argv.append("--release-transfer")
             with patch.object(sys, "argv", argv), patch.object(planner_mod, "dispatch_workers_v10", _fake_disp), patch.object(planner_mod, "build_or_load_stream_v10", return_value=None):
                 try:
                     planner_mod.main()
@@ -439,12 +452,19 @@ for j in jobs:
             r2_res = [(j["host_id"], j["mode"], j["interface_id"], j["seed"]) for j in planner_mod.read_json(d / "resume/manifests/phase2_evo_r02.json")]
             self.assertEqual(r2_clean, r2_res, "Restart after round 1 altered round 2 manifest!")
 
-            # Phase 3 schedules matched disabled twins for BOTH winner & runner-up (2 disabled + 2 learned)!
+            # Discovery defaults to freezing transfer_manifest.json and pausing BEFORE TEST!
+            self.assertTrue((d / "clean/transfer_manifest.json").exists())
+            self.assertFalse((d / "clean/manifests/phase3_transfer_test.json").exists())
+            self.assertFalse(planner_mod.read_json(d / "clean/run_state.json")["done"])
+
+            # Explicit --release-transfer schedules matched disabled twins for BOTH winner & runner-up (2 disabled + 2 learned)!
+            _sim_planner(d / "clean", release=True)
             p3 = planner_mod.read_json(d / "clean/manifests/phase3_transfer_test.json")
             p3_dis = {(j["host_id"], j["interface_id"]) for j in p3 if j["mode"] == "access_disabled"}
             p3_lrn = {(j["host_id"], j["interface_id"]) for j in p3 if j["mode"] == "learned_access"}
             self.assertEqual(len(p3_lrn), 2)
             self.assertEqual(p3_dis, p3_lrn)
+            self.assertTrue(planner_mod.read_json(d / "clean/run_state.json")["done"])
 
             # All-failed controls MUST raise RuntimeError, refuse TEST, and keep done=False!
             with self.assertRaises(RuntimeError):
@@ -457,6 +477,195 @@ for j in jobs:
             self.assertTrue((d / "audit_stop/transfer_manifest.json").exists())
             self.assertFalse((d / "audit_stop/manifests/phase3_transfer_test.json").exists())
             self.assertFalse(planner_mod.read_json(d / "audit_stop/run_state.json")["done"])
+
+    def test_v2_three_pair_canonical_scoring_order_invariance_and_incomplete_rejection(self) -> None:
+        """Astra v2 review Issue 1: canonical 3-pair averaging across ALL 6 pair orderings + incomplete rejection."""
+        import itertools
+        import run_evo10_nmlabs as planner_mod
+        from evo_v10_worker import WORLD_SWAP_CANONICAL_FIELDS_V10, canonicalize_world_swap_probe_v10
+
+        # 1) Canonicalizer produces exact 3-pair means across all canonical fields and preserves pair0_interim
+        pairs_raw = [
+            dict({k: 0.1 * (i + 1) for k in WORLD_SWAP_CANONICAL_FIELDS_V10}, pair_id=i, both_correct_frac=[0.9375, 0.5625, 0.5625][i])
+            for i in range(3)
+        ]
+        canon = canonicalize_world_swap_probe_v10(pairs_raw, expected_n=3)
+        self.assertAlmostEqual(canon["both_correct_frac"], 0.6875, places=4)
+        self.assertEqual(canon["pair0_interim"]["both_correct_frac"], 0.9375)
+        self.assertEqual(len(canon["per_pair"]), 3)
+        self.assertEqual(canon["multi_pair_n"], 3)
+
+        # 2) Candidate B (0.75 across all 3 pairs) MUST beat Candidate A (0.9375, 0.5625, 0.5625 -> mean 0.6875)
+        #    in BOTH frontier AND transfer selection for EVERY permutation of the 3 pairs!
+        panel2 = build_initial_panel_v10()[:2]
+        for order in itertools.permutations((0, 1, 2)):
+            rows = []
+            for g, vals in zip(panel2, [(0.9375, 0.5625, 0.5625), (0.75, 0.75, 0.75)]):
+                pp = [{"pair_id": i, "both_correct_frac": vals[j], "unchanged_acc_mean": 0.9} for i, j in enumerate(order)]
+                # Deliberately put pair 0 in top-level (mimicking legacy/archived row) to prove aggregator uses per_pair!
+                ws = dict(pp[0], multi_pair_n=3, per_pair=pp)
+                for sd in (11, 12):
+                    rows.append({
+                        "stable": True, "host_id": planner_mod.EVO10_SEARCH_HOSTS[0], "mode": "learned_access",
+                        "interface_id": g.canonical_key, "interface": g.to_dict(), "seed": sd,
+                        "world_swap_probe": ws, "knowledge_mean": 0.4, "evo8_legacy_overall": 0.5,
+                    })
+            conf, prov = planner_mod.aggregate_complete_v10(rows, [11, 12])
+            self.assertEqual(len(conf), 2)
+            self.assertEqual(len(prov), 0)
+            lut = {(r["host_id"], r["disabled_ctrl_key"]): 0.5 for r in conf}
+            front = planner_mod.select_within_host_frontier_v10(conf, lut)
+            winners = planner_mod.select_transfer_interfaces_v10(conf, lut)
+            self.assertEqual([r["interface_id"] for r in front], [panel2[1].canonical_key], f"B lost frontier on order {order}")
+            self.assertEqual(winners[0]["interface_id"], panel2[1].canonical_key, f"B lost transfer on order {order}")
+            self.assertAlmostEqual(winners[0]["mean_both"], 0.75, places=4)
+            self.assertAlmostEqual(winners[1]["mean_both"], 0.6875, places=4)
+
+        # 3) Incomplete observations (missing per_pair, only 2 pairs, duplicate pair_id, NaN) MUST be rejected!
+        g0 = panel2[0]
+        bad_probes = [
+            {"both_correct_frac": 0.9, "unchanged_acc_mean": 0.9},  # missing per_pair
+            {"per_pair": [{"pair_id": 0, "both_correct_frac": 0.9, "unchanged_acc_mean": 0.9}, {"pair_id": 1, "both_correct_frac": 0.9, "unchanged_acc_mean": 0.9}]},  # only 2 pairs
+            {"per_pair": [{"pair_id": 0, "both_correct_frac": 0.9, "unchanged_acc_mean": 0.9}] * 3},  # duplicate pair_id
+            {"per_pair": [{"pair_id": i, "both_correct_frac": (float("nan") if i == 2 else 0.9), "unchanged_acc_mean": 0.9} for i in range(3)]},  # NaN
+        ]
+        for bp in bad_probes:
+            c_bad, p_bad = planner_mod.aggregate_complete_v10(
+                [{"stable": True, "host_id": planner_mod.EVO10_SEARCH_HOSTS[0], "mode": "learned_access", "interface_id": g0.canonical_key, "interface": g0.to_dict(), "seed": 11, "world_swap_probe": bp}],
+                [11],
+            )
+            self.assertEqual(len(c_bad), 0, f"Incomplete probe wrongly confirmed: {bp}")
+            self.assertEqual(len(p_bad), 1)
+            self.assertEqual(p_bad[0]["n_incomplete_swap"], 1)
+
+    def test_v2_discovery_freeze_restart_explicit_release_interrupted_and_tamper_rejection(self) -> None:
+        """Astra v2 review Issue 2: freeze -> plain restart -> tamper/config reject -> weak flag -> interrupted release -> zero-job completed restart."""
+        from unittest.mock import patch
+        import run_evo10_nmlabs as planner_mod
+
+        def _mk_probe(v: float) -> dict:
+            return {
+                "both_correct_frac": v, "unchanged_acc_mean": 0.6, "multi_pair_n": 3,
+                "multi_pair_both_mean": v, "multi_pair_unchanged_acc_mean": 0.6,
+                "per_pair": [{"pair_id": i, "both_correct_frac": v, "unchanged_acc_mean": 0.6} for i in range(3)],
+            }
+
+        def _run_cli(run_dir: Path, extra_args: list[str], retrieval: float = 0.5, interrupt_transfer_after: int | None = None):
+            calls: list[tuple[str, int]] = []
+            def _fake_disp(_root, tag, jobs, *a, **kw):
+                pending = [j for j in jobs if not Path(j["path"]).exists()]
+                calls.append((tag, len(pending)))
+                written = 0
+                for j in pending:
+                    val = 0.5 if j["mode"] == "pos_ctrl" else retrieval
+                    planner_mod.write_json(Path(j["path"]), dict(
+                        j, stable=True, knowledge_mean=0.25, evo8_legacy_overall=0.5, world_swap_probe=_mk_probe(val),
+                    ))
+                    written += 1
+                    if interrupt_transfer_after is not None and tag == "phase3_transfer_test" and written >= interrupt_transfer_after:
+                        raise InterruptedError("simulated transfer crash")
+            argv = [
+                "planner", "--cpu", "--smoke-split", "--run-dir", str(run_dir),
+                "--confirm-seeds", "55501", "55502", "--test-seed-offset", "2315790",
+                "--evo-rounds", "0", "--long-steps", "0",
+            ] + extra_args
+            with patch.object(sys, "argv", argv), patch.object(planner_mod, "dispatch_workers_v10", _fake_disp), patch.object(planner_mod, "build_or_load_stream_v10", return_value=None):
+                planner_mod.main()
+            return calls
+
+        with tempfile.TemporaryDirectory(prefix="evo10_v2_life_") as td:
+            d = Path(td)
+            # 1) Freeze discovery (with --stop-after-discovery) -> config.json has NO run-mode keys!
+            r1 = d / "run_ok"
+            _run_cli(r1, ["--stop-after-discovery"], retrieval=0.5)
+            cfg_saved = planner_mod.read_json(r1 / "config.json")
+            self.assertNotIn("stop_after_discovery", cfg_saved)
+            self.assertNotIn("mode", cfg_saved)
+            self.assertTrue((r1 / "transfer_manifest.json").exists())
+            self.assertEqual(len(list((r1 / "transfer_test").glob("*.json"))), 0)
+            self.assertFalse(planner_mod.read_json(r1 / "run_state.json")["done"])
+
+            # 2) Plain restart (dropping --stop-after-discovery) MUST NOT mismatch config AND preserves pause with 0 dispatches!
+            calls_plain = _run_cli(r1, [], retrieval=0.5)
+            self.assertEqual(calls_plain, [], "Plain restart after freeze should dispatch 0 jobs!")
+            self.assertEqual(len(list((r1 / "transfer_test").glob("*.json"))), 0)
+            self.assertFalse(planner_mod.read_json(r1 / "run_state.json")["done"])
+
+            # 3) Reject changed scientific config before issuing any transfer job!
+            with self.assertRaises(RuntimeError):
+                _run_cli(r1, ["--steps", "999", "--release-transfer"], retrieval=0.5)
+            self.assertEqual(len(list((r1 / "transfer_test").glob("*.json"))), 0)
+
+            # 4) Reject tampered transfer_manifest.json before issuing any transfer job!
+            tm_orig = planner_mod.read_json(r1 / "transfer_manifest.json")
+            tm_bad = dict(tm_orig)
+            tm_bad["test_seed_offset"] = 9999999
+            planner_mod.write_json(r1 / "transfer_manifest.json", tm_bad)
+            with self.assertRaises(RuntimeError):
+                _run_cli(r1, ["--release-transfer"], retrieval=0.5)
+            self.assertEqual(len(list((r1 / "transfer_test").glob("*.json"))), 0)
+            planner_mod.write_json(r1 / "transfer_manifest.json", tm_orig)  # restore valid frozen manifest
+
+            # 5) Interrupted explicit transfer release (4/10 done), then resume completes remaining 6/10 -> done=True!
+            with self.assertRaises(InterruptedError):
+                _run_cli(r1, ["--release-transfer"], retrieval=0.5, interrupt_transfer_after=4)
+            self.assertEqual(len(list((r1 / "transfer_test").glob("*.json"))), 4)
+            self.assertFalse(planner_mod.read_json(r1 / "run_state.json")["done"])
+            calls_res = _run_cli(r1, ["--release-transfer"], retrieval=0.5)
+            self.assertEqual(calls_res, [("phase3_transfer_test", 6)])
+            self.assertEqual(len(list((r1 / "transfer_test").glob("*.json"))), 10)
+            self.assertTrue(planner_mod.read_json(r1 / "run_state.json")["done"])
+
+            # 6) Zero-job completed restart (both --release-transfer and plain discovery) dispatches 0 jobs and keeps done=True!
+            self.assertEqual(_run_cli(r1, ["--release-transfer"], retrieval=0.5), [])
+            self.assertEqual(_run_cli(r1, [], retrieval=0.5), [])
+            self.assertTrue(planner_mod.read_json(r1 / "run_state.json")["done"])
+
+            # 7) Zero-retrieval run: freezes manifest WITH explicit review_flags, pauses, blocks --release-transfer without override!
+            r_weak = d / "run_weak"
+            _run_cli(r_weak, [], retrieval=0.0)
+            tm_weak = planner_mod.read_json(r_weak / "transfer_manifest.json")
+            self.assertTrue(len(tm_weak["review_flags"]) >= 2)
+            self.assertTrue(tm_weak["requires_override_to_release"])
+            self.assertEqual(len(list((r_weak / "transfer_test").glob("*.json"))), 0)
+            self.assertFalse(planner_mod.read_json(r_weak / "run_state.json")["done"])
+            with self.assertRaises(RuntimeError):
+                _run_cli(r_weak, ["--release-transfer"], retrieval=0.0)
+            self.assertEqual(len(list((r_weak / "transfer_test").glob("*.json"))), 0)
+            # Explicit human override (--allow-flagged-transfer) releases transfer cleanly!
+            _run_cli(r_weak, ["--release-transfer", "--allow-flagged-transfer"], retrieval=0.0)
+            self.assertEqual(len(list((r_weak / "transfer_test").glob("*.json"))), 10)
+            self.assertTrue(planner_mod.read_json(r_weak / "run_state.json")["done"])
+
+    def test_v2_factual_rom_shuffle_preserves_occupancy_distractors_ram_and_multiset(self) -> None:
+        """Astra v2 review Issue 3: shuffled negative-control stores preserve live occupancy, distractors,
+        padding, RAM tail, and exact factual payload multiset while changing queried factual values."""
+        from collections import Counter
+        import numpy as np
+        from evo_v9_worlds import REG_RAM_SLOTS, REG_ROM_SLOTS
+
+        eb = build_knowledge_suite_v10(split="smoke", n_per_task=64, include_4mb=True, n_4mb_distractors=4096)
+        for pair in [*eb["swap_bench_pairs"], eb["swap_4mb"]]:
+            pa = pair["pack_a"]
+            ps = pair["pack_shuf"]
+            st = pair["shuffled_stats"]
+            self.assertTrue(bool(np.array_equal(pa.keys, ps.keys)))
+            self.assertTrue(bool(np.array_equal(pa.l0_keys, ps.l0_keys)))
+            self.assertTrue(bool(np.array_equal(pa.l1_keys, ps.l1_keys)))
+            occ = np.any(pa.keys[0] != 0, axis=-1)
+            val_sh = np.any(ps.vals[0] != 0, axis=-1)
+            self.assertEqual(int(np.sum(occ & ~val_sh)), 0, "Shuffled store left live keys with empty payloads!")
+            self.assertEqual(int(np.sum(~occ & val_sh)), 0, "Shuffled store placed payloads into empty slots!")
+            self.assertEqual(
+                Counter(row.tobytes() for row in ps.vals[0, occ]),
+                Counter(row.tobytes() for row in pa.vals[0, occ]),
+                "Occupied value multiset changed under shuffle!",
+            )
+            self.assertGreater(int(st["n_queried_changed"]), 0)
+            self.assertGreater(float(st["queried_changed_frac"]), 0.5)
+            if pa.keys.shape[1] == REG_ROM_SLOTS + REG_RAM_SLOTS:
+                self.assertEqual(int(val_sh[-REG_RAM_SLOTS:].sum()), 0, "Shuffled 4 MiB store leaked into RAM tail!")
+                self.assertEqual(int(st["ram_nonzero_values"]), 0)
 
 
 if __name__ == "__main__":

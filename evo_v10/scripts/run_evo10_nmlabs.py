@@ -30,6 +30,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -49,7 +50,87 @@ from evo_v10_hosts import (
     mutate_interface_v10,
     verify_host_has_feedback_cycle_v10,
 )
+from evo_v10_worker import EXPECTED_SWAP_PAIRS_V10, WORLD_SWAP_CANONICAL_FIELDS_V10
 from evo_v10_worlds import ARENA_V10_VERSION, build_or_load_stream_v10
+
+
+def _canonical_json_sha256(obj) -> str:
+    """Deterministic SHA-256 over canonical JSON (sorted keys, compact separators, no NaN)."""
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def extract_canonical_world_swap_v10(
+    ws: dict | None,
+    required_pairs: int = EXPECTED_SWAP_PAIRS_V10,
+) -> dict | None:
+    """Validate `required_pairs` distinct planned world pairs and compute canonical within-seed means.
+
+    Returns `None` if the observation is incomplete (missing `per_pair`, wrong pair count, duplicate
+    `pair_id`s, or missing/non-finite core metrics). Completely invariant to pair ordering and recovers
+    exact 3-pair canonical means from archived Gate 0 v3 rows without retraining!
+    """
+    if not isinstance(ws, dict):
+        return None
+    pp = ws.get("per_pair")
+    if not isinstance(pp, list) or len(pp) != int(required_pairs):
+        return None
+    pair_ids: list[int] = []
+    for item in pp:
+        if not isinstance(item, dict) or item.get("pair_id") is None:
+            return None
+        try:
+            pid = int(item["pair_id"])
+            b_val = float(item["both_correct_frac"])
+            u_val = float(item["unchanged_acc_mean"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not (math.isfinite(b_val) and math.isfinite(u_val)):
+            return None
+        pair_ids.append(pid)
+    if len(set(pair_ids)) != int(required_pairs):
+        return None
+
+    out: dict = {}
+    for fk in WORLD_SWAP_CANONICAL_FIELDS_V10:
+        vals: list[float] = []
+        all_present = True
+        for item in pp:
+            if fk in item and item[fk] is not None:
+                try:
+                    fv = float(item[fk])
+                except (TypeError, ValueError):
+                    all_present = False
+                    break
+                if not math.isfinite(fv):
+                    all_present = False
+                    break
+                vals.append(fv)
+            else:
+                all_present = False
+                break
+        if all_present and len(vals) == int(required_pairs):
+            out[fk] = float(statistics.mean(vals))
+        elif fk in ("both_correct_frac", "unchanged_acc_mean"):
+            return None
+        else:
+            # Optional secondary field missing from archived/minimal per_pair: fall back safely
+            mp_key = f"multi_pair_{fk}"
+            raw_v = ws.get(mp_key, ws.get(fk, 0.0))
+            try:
+                fv = float(raw_v)
+                out[fk] = fv if math.isfinite(fv) else 0.0
+            except (TypeError, ValueError):
+                out[fk] = 0.0
+
+    boths = [float(item["both_correct_frac"]) for item in pp]
+    out["multi_pair_n"] = int(required_pairs)
+    out["multi_pair_both_mean"] = out["both_correct_frac"]
+    out["multi_pair_both_std"] = float(statistics.pstdev(boths)) if len(boths) > 1 else 0.0
+    out["multi_pair_unchanged_acc_mean"] = out["unchanged_acc_mean"]
+    out["pair_ids"] = sorted(pair_ids)
+    out["canonical_source"] = "per_pair_mean"
+    return out
 
 
 def _derive_round_rng_v10(base_seed: int, stage_tag: str, round_idx: int) -> random.Random:
@@ -372,8 +453,13 @@ def load_rows_v10(folder: Path) -> list[dict]:
     return rows
 
 
-def aggregate_complete_v10(rows: list[dict], req_seeds: list[int]) -> tuple[list[dict], list[dict]]:
-    """Aggregate by `(host_id, mode, interface_id)`, requiring ALL `req_seeds` stable (0 failed)."""
+def aggregate_complete_v10(
+    rows: list[dict],
+    req_seeds: list[int],
+    required_swap_pairs: int = EXPECTED_SWAP_PAIRS_V10,
+) -> tuple[list[dict], list[dict]]:
+    """Aggregate by `(host_id, mode, interface_id)`, requiring ALL `req_seeds` stable with complete
+    `required_swap_pairs` distinct world-swap observations (0 failed, 0 incomplete)."""
     req_set = set(int(s) for s in req_seeds)
     by_key: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
     for r in rows:
@@ -383,11 +469,24 @@ def aggregate_complete_v10(rows: list[dict], req_seeds: list[int]) -> tuple[list
     confirmed, provisional = [], []
     for (host_id, mode, iid), grp in by_key.items():
         per_seed = {int(r["seed"]): r for r in grp if (not req_set or int(r["seed"]) in req_set)}
-        st = [per_seed[s] for s in sorted(per_seed) if per_seed[s].get("stable")]
-        fl = [per_seed[s] for s in sorted(per_seed) if not per_seed[s].get("stable")]
         if not per_seed:
             continue
-        rep = st[0] if st else fl[0]
+        st: list[dict] = []
+        canon_ws_list: list[dict] = []
+        inc: list[dict] = []
+        fl: list[dict] = []
+        for s in sorted(per_seed):
+            row = per_seed[s]
+            if not row.get("stable"):
+                fl.append(row)
+                continue
+            cws = extract_canonical_world_swap_v10(row.get("world_swap_probe"), required_pairs=required_swap_pairs)
+            if cws is None:
+                inc.append(row)
+                continue
+            st.append(row)
+            canon_ws_list.append(cws)
+        rep = st[0] if st else (inc[0] if inc else fl[0])
 
         def _m(k: str, d: float = 0.0) -> float:
             return float(statistics.mean(float(r.get(k, d)) for r in st)) if st else d
@@ -397,14 +496,17 @@ def aggregate_complete_v10(rows: list[dict], req_seeds: list[int]) -> tuple[list
             return float(statistics.mean(vals)) if vals else d
 
         ws = {
-            wk: _m_sub("world_swap_probe", wk)
-            for wk in (
-                "world_a_acc", "world_b_acc", "both_correct_frac", "answer_followed_swap_frac",
-                "unchanged_acc_a", "unchanged_acc_b", "unchanged_acc_mean", "unchanged_stability",
-                "unchanged_incorrect_flip_rate", "empty_store_acc", "shuffled_store_acc",
-                "disabled_reads_acc", "enabled_a_minus_disabled_a",
-            )
+            wk: (float(statistics.mean(float(c[wk]) for c in canon_ws_list)) if canon_ws_list else 0.0)
+            for wk in WORLD_SWAP_CANONICAL_FIELDS_V10
         }
+        ws["multi_pair_n"] = int(required_swap_pairs) if canon_ws_list else 0
+        ws["multi_pair_both_mean"] = ws["both_correct_frac"]
+        ws["multi_pair_both_std"] = (
+            float(statistics.mean(float(c["multi_pair_both_std"]) for c in canon_ws_list)) if canon_ws_list else 0.0
+        )
+        ws["multi_pair_unchanged_acc_mean"] = ws["unchanged_acc_mean"]
+        ws["canonical_source"] = "per_pair_mean" if canon_ws_list else "incomplete"
+
         h2 = {
             "hop1_both": float(statistics.mean(float(r["hop2_cf_probe"]["hop1_only_cf"]["both_correct_frac"]) for r in st if isinstance(r.get("hop2_cf_probe"), dict) and "hop1_only_cf" in r["hop2_cf_probe"])) if st and any(isinstance(r.get("hop2_cf_probe"), dict) and "hop1_only_cf" in r["hop2_cf_probe"] for r in st) else 0.0,
             "hop2_both": float(statistics.mean(float(r["hop2_cf_probe"]["hop2_only_cf"]["both_correct_frac"]) for r in st if isinstance(r.get("hop2_cf_probe"), dict) and "hop2_only_cf" in r["hop2_cf_probe"])) if st and any(isinstance(r.get("hop2_cf_probe"), dict) and "hop2_only_cf" in r["hop2_cf_probe"] for r in st) else 0.0,
@@ -424,6 +526,7 @@ def aggregate_complete_v10(rows: list[dict], req_seeds: list[int]) -> tuple[list
             "gen": int(rep.get("gen", 0)),
             "origin": rep.get("origin", "panel"),
             "n_stable": len(st),
+            "n_incomplete_swap": len(inc),
             "n_failed": len(fl),
             "n_req": len(req_set) if req_set else len(per_seed),
             "quality_q": _m("quality_q"),
@@ -444,7 +547,7 @@ def aggregate_complete_v10(rows: list[dict], req_seeds: list[int]) -> tuple[list
             "reg_telemetry": rt,
             "swap_4mb_probe": s4,
         }
-        if len(fl) == 0 and len(st) >= rec["n_req"]:
+        if len(fl) == 0 and len(inc) == 0 and len(st) >= rec["n_req"]:
             confirmed.append(rec)
         else:
             provisional.append(rec)
@@ -549,7 +652,8 @@ def select_transfer_interfaces_v10(
 
     scored = []
     for iid, grp in by_iface.items():
-        n_hosts = len({x["host_id"] for x in grp})
+        hosts_tested = sorted({x["host_id"] for x in grp})
+        n_hosts = len(hosts_tested)
         mean_both = float(statistics.mean(float(x["world_swap_probe"].get("both_correct_frac", 0.0)) for x in grp))
         mean_unch = float(statistics.mean(float(x["world_swap_probe"].get("unchanged_acc_mean", 0.0)) for x in grp))
         mean_know = float(statistics.mean(float(x.get("knowledge_mean", 0.0)) for x in grp))
@@ -560,11 +664,17 @@ def select_transfer_interfaces_v10(
         ]
         mean_leg_d = float(statistics.mean(leg_deltas))
         hosts_with_both = sum(1 for x in grp if float(x["world_swap_probe"].get("both_correct_frac", 0.0)) >= 0.15)
+        flags: list[str] = []
+        if hosts_with_both == 0:
+            flags.append("zero_hosts_with_retrieval")
+        if n_hosts < len(EVO10_SEARCH_HOSTS):
+            flags.append("incomplete_cross_host_coverage")
         scored.append({
             "interface_id": iid,
             "interface_label": grp[0]["interface_label"],
             "interface": grp[0]["interface"],
             "disabled_ctrl_key": grp[0].get("disabled_ctrl_key", ""),
+            "hosts_tested": hosts_tested,
             "n_hosts_tested": n_hosts,
             "n_hosts_with_retrieval": hosts_with_both,
             "mean_both": round(mean_both, 4),
@@ -572,6 +682,7 @@ def select_transfer_interfaces_v10(
             "mean_unchanged_acc": round(mean_unch, 4),
             "mean_knowledge": round(mean_know, 4),
             "mean_legacy_delta_vs_disabled": round(mean_leg_d, 4),
+            "flags": flags,
         })
 
     scored.sort(
@@ -586,6 +697,176 @@ def select_transfer_interfaces_v10(
         )
     )
     return scored[:2]
+
+
+def compute_transfer_manifest_digest_v10(manifest: dict) -> str:
+    """Cryptographic SHA-256 digest covering every field of `transfer_manifest.json` except `manifest_sha256`."""
+    body = {k: v for k, v in manifest.items() if k != "manifest_sha256"}
+    return _canonical_json_sha256(body)
+
+
+def build_transfer_manifest_v10(cfg_now: dict, winners: list[dict]) -> dict:
+    """Build a frozen, self-verifying transfer manifest bound to immutable scientific config."""
+    smoke = bool(cfg_now["smoke_split"])
+    matched_controls = []
+    review_flags: list[str] = []
+    for idx_w, w_item in enumerate(winners):
+        role = "transfer_winner_disabled" if idx_w == 0 else "transfer_runner_up_disabled"
+        g = RegisterInterfaceGeneV10.from_dict(w_item["interface"])
+        dkey = disabled_control_key_v10(g)
+        matched_controls.append({
+            "role": role,
+            "interface_id": g.canonical_key,
+            "disabled_ctrl_key": dkey,
+        })
+        for flg in w_item.get("flags", []):
+            tag = f"finalist_{idx_w}_{flg}"
+            if tag not in review_flags:
+                review_flags.append(tag)
+
+    manifest = {
+        "schema_version": "evo10_transfer_manifest_v2",
+        "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ"),
+        "config_sha256": _canonical_json_sha256(cfg_now),
+        "arena_version": cfg_now["arena_version"],
+        "dev_split": "smoke" if smoke else "dev",
+        "test_split": "smoke" if smoke else "test",
+        "smoke_split": smoke,
+        "skip_4mb_transfer": bool(cfg_now["skip_4mb_transfer"]),
+        "reserved_transfer_host": EVO10_RESERVED_HOST,
+        "search_hosts": list(EVO10_SEARCH_HOSTS),
+        "seeds": [int(s) for s in cfg_now["seeds"]],
+        "confirm_seeds": [int(s) for s in cfg_now["confirm_seeds"]],
+        "test_seed_offset": int(cfg_now["test_seed_offset"]),
+        "selection_criterion": (
+            "lexicographic(n_hosts_with_retrieval>=0.15, mean_both_3pair, mean_hop2_both, "
+            "mean_unchanged_acc_3pair, mean_knowledge, mean_legacy_delta_vs_disabled)"
+        ),
+        "selected_interfaces": winners,
+        "matched_controls": {
+            "native_control": True,
+            "disabled_twins": matched_controls,
+        },
+        "review_flags": review_flags,
+        "requires_override_to_release": bool(review_flags),
+    }
+    manifest["manifest_sha256"] = compute_transfer_manifest_digest_v10(manifest)
+    return manifest
+
+
+def _build_transfer_jobs_v10(
+    root: Path,
+    stream_cache: Path,
+    ckpt_dir: Path,
+    cfg_now: dict,
+    t_manifest: dict,
+) -> list[dict]:
+    """Deterministically build the exact Phase 3 transfer job list from a verified `transfer_manifest.json`."""
+    test_split = "smoke" if cfg_now["smoke_split"] else "test"
+    inc_4mb = not bool(cfg_now["skip_4mb_transfer"])
+    t_jobs: list[dict] = []
+    for sd in cfg_now["confirm_seeds"]:
+        t_jobs.append(_make_job_v10(
+            root / "transfer_test" / f"{EVO10_RESERVED_HOST}_native_s{sd}.json", stream_cache,
+            EVO10_RESERVED_HOST, "native_unmodified", None, sd, int(cfg_now["steps"]), int(cfg_now["batch_size"]),
+            str(cfg_now["arena_mix"]), "transfer_test", 0, "transfer_native", test_split, final=True,
+            test_seed_offset=int(cfg_now["test_seed_offset"]), eval_n=cfg_now["eval_n"], include_4mb=inc_4mb,
+            save_ckpt=str(ckpt_dir / f"transfer_native_s{sd}.pt"),
+        ))
+    for idx_w, w_item in enumerate(t_manifest["selected_interfaces"]):
+        w_gene = RegisterInterfaceGeneV10.from_dict(w_item["interface"])
+        role = "transfer_winner" if idx_w == 0 else "transfer_runner_up"
+        dis_role = "transfer_winner_disabled" if idx_w == 0 else "transfer_runner_up_disabled"
+        for sd in cfg_now["confirm_seeds"]:
+            t_jobs.append(_make_job_v10(
+                root / "transfer_test" / f"{EVO10_RESERVED_HOST}_{dis_role}_{w_gene.canonical_key}_s{sd}.json",
+                stream_cache, EVO10_RESERVED_HOST, "access_disabled", w_gene, sd, int(cfg_now["steps"]), int(cfg_now["batch_size"]),
+                str(cfg_now["arena_mix"]), "transfer_test", 0, dis_role, test_split, final=True,
+                test_seed_offset=int(cfg_now["test_seed_offset"]), eval_n=cfg_now["eval_n"], include_4mb=inc_4mb,
+                save_ckpt=str(ckpt_dir / f"transfer_{dis_role}_{w_gene.canonical_key}_s{sd}.pt"),
+            ))
+            t_jobs.append(_make_job_v10(
+                root / "transfer_test" / f"{EVO10_RESERVED_HOST}_{role}_{w_gene.canonical_key}_s{sd}.json",
+                stream_cache, EVO10_RESERVED_HOST, "learned_access", w_gene, sd, int(cfg_now["steps"]), int(cfg_now["batch_size"]),
+                str(cfg_now["arena_mix"]), "transfer_test", 0, role, test_split, final=True,
+                test_seed_offset=int(cfg_now["test_seed_offset"]), eval_n=cfg_now["eval_n"], include_4mb=inc_4mb,
+                save_ckpt=str(ckpt_dir / f"transfer_{role}_{w_gene.canonical_key}_s{sd}.pt"),
+            ))
+    return t_jobs
+
+
+def verify_transfer_manifest_v10(
+    cfg_now: dict,
+    t_manifest: dict,
+    existing_phase3_jobs: list[dict] | None = None,
+    expected_phase3_jobs: list[dict] | None = None,
+) -> None:
+    """Strictly verify frozen `transfer_manifest.json` digest, scientific config binding, reserved host,
+    seeds, split, finalist interface IDs, matched disabled controls, and any existing Phase 3 manifest."""
+    if not isinstance(t_manifest, dict):
+        raise RuntimeError("Invalid transfer_manifest.json: not a JSON object")
+    saved_digest = t_manifest.get("manifest_sha256")
+    calc_digest = compute_transfer_manifest_digest_v10(t_manifest)
+    if not saved_digest or saved_digest != calc_digest:
+        raise RuntimeError(f"Transfer manifest digest mismatch: saved={saved_digest} vs computed={calc_digest}")
+    exp_cfg_sha = _canonical_json_sha256(cfg_now)
+    if t_manifest.get("config_sha256") != exp_cfg_sha:
+        raise RuntimeError(f"Transfer manifest config_sha256 mismatch: saved={t_manifest.get('config_sha256')} vs current={exp_cfg_sha}")
+    if t_manifest.get("arena_version") != cfg_now["arena_version"]:
+        raise RuntimeError(f"Transfer manifest arena_version mismatch: {t_manifest.get('arena_version')} vs {cfg_now['arena_version']}")
+    if t_manifest.get("reserved_transfer_host") != EVO10_RESERVED_HOST:
+        raise RuntimeError(f"Transfer manifest reserved host mismatch: {t_manifest.get('reserved_transfer_host')} vs {EVO10_RESERVED_HOST}")
+    if [int(s) for s in t_manifest.get("seeds", [])] != [int(s) for s in cfg_now["seeds"]]:
+        raise RuntimeError(f"Transfer manifest dev seeds mismatch: {t_manifest.get('seeds')} vs {cfg_now['seeds']}")
+    if [int(s) for s in t_manifest.get("confirm_seeds", [])] != [int(s) for s in cfg_now["confirm_seeds"]]:
+        raise RuntimeError(f"Transfer manifest confirm_seeds mismatch: {t_manifest.get('confirm_seeds')} vs {cfg_now['confirm_seeds']}")
+    if int(t_manifest.get("test_seed_offset", -1)) != int(cfg_now["test_seed_offset"]):
+        raise RuntimeError(f"Transfer manifest test_seed_offset mismatch: {t_manifest.get('test_seed_offset')} vs {cfg_now['test_seed_offset']}")
+    exp_test_split = "smoke" if cfg_now["smoke_split"] else "test"
+    if bool(t_manifest.get("smoke_split")) != bool(cfg_now["smoke_split"]) or t_manifest.get("test_split") != exp_test_split:
+        raise RuntimeError(f"Transfer manifest split mismatch: {t_manifest.get('test_split')} vs {exp_test_split}")
+    if bool(t_manifest.get("skip_4mb_transfer")) != bool(cfg_now["skip_4mb_transfer"]):
+        raise RuntimeError(f"Transfer manifest skip_4mb_transfer mismatch")
+
+    winners = t_manifest.get("selected_interfaces")
+    if not isinstance(winners, list) or len(winners) != 2:
+        raise RuntimeError(f"Transfer manifest must contain exactly 2 selected_interfaces, got {len(winners) if isinstance(winners, list) else None}")
+    seen_ids: set[str] = set()
+    expected_twins = []
+    for idx_w, w_item in enumerate(winners):
+        if not isinstance(w_item, dict) or not isinstance(w_item.get("interface"), dict):
+            raise RuntimeError(f"Transfer manifest finalist {idx_w} missing interface dict")
+        g = RegisterInterfaceGeneV10.from_dict(w_item["interface"])
+        if g.canonical_key != w_item.get("interface_id"):
+            raise RuntimeError(f"Transfer manifest finalist {idx_w} interface_id mismatch: {w_item.get('interface_id')} vs {g.canonical_key}")
+        if g.canonical_key in seen_ids:
+            raise RuntimeError(f"Transfer manifest contains duplicate finalist interface_id: {g.canonical_key}")
+        seen_ids.add(g.canonical_key)
+        dkey = disabled_control_key_v10(g)
+        if w_item.get("disabled_ctrl_key") != dkey:
+            raise RuntimeError(f"Transfer manifest finalist {idx_w} disabled_ctrl_key mismatch: {w_item.get('disabled_ctrl_key')} vs {dkey}")
+        expected_twins.append({
+            "role": "transfer_winner_disabled" if idx_w == 0 else "transfer_runner_up_disabled",
+            "interface_id": g.canonical_key,
+            "disabled_ctrl_key": dkey,
+        })
+
+    mc = t_manifest.get("matched_controls")
+    if not isinstance(mc, dict) or mc.get("native_control") is not True or mc.get("disabled_twins") != expected_twins:
+        raise RuntimeError("Transfer manifest matched_controls mismatch with selected_interfaces")
+
+    if existing_phase3_jobs is not None and expected_phase3_jobs is not None:
+        def _sig(jlist: list[dict]) -> list[tuple]:
+            return [
+                (
+                    j.get("job_id"), j.get("host_id"), j.get("mode"), j.get("interface_id"),
+                    j.get("disabled_ctrl_key"), int(j.get("seed", -1)), j.get("split"),
+                    bool(j.get("final")), int(j.get("test_seed_offset", -1)), bool(j.get("include_4mb")),
+                )
+                for j in jlist
+            ]
+        if _sig(existing_phase3_jobs) != _sig(expected_phase3_jobs):
+            raise RuntimeError("Existing manifests/phase3_transfer_test.json does not match verified transfer_manifest.json")
 
 
 def _make_job_v10(
@@ -666,9 +947,21 @@ def main() -> None:
     ap.add_argument("--progress-every", type=int, default=25)
     ap.add_argument("--smoke-split", action="store_true")
     ap.add_argument("--skip-4mb-transfer", action="store_true")
-    ap.add_argument("--stop-after-discovery", action="store_true", help="Freeze transfer_manifest.json and stop before reserved TEST")
+    ap.add_argument(
+        "--mode",
+        choices=("discovery", "transfer"),
+        default="discovery",
+        help="Execution mode (kept separate from immutable scientific config.json!). Defaults to 'discovery' (freezes manifest and pauses before TEST).",
+    )
+    ap.add_argument("--stop-after-discovery", action="store_true", help="Explicit alias for --mode discovery (pause after freezing transfer_manifest.json)")
+    ap.add_argument("--release-transfer", action="store_true", help="Explicitly release Phase 3 reserved TEST transfer against a frozen, verified transfer_manifest.json")
+    ap.add_argument("--allow-flagged-transfer", action="store_true", help="Allow releasing transfer even when transfer_manifest.json carries review_flags (e.g. zero retrieval hosts)")
     ap.add_argument("--seed", type=int, default=10001)
     args = ap.parse_args()
+
+    if args.stop_after_discovery and (args.release_transfer or args.mode == "transfer"):
+        raise RuntimeError("Conflicting run mode flags: cannot combine --stop-after-discovery with --release-transfer / --mode transfer")
+    run_mode = "transfer" if (args.release_transfer or args.mode == "transfer") else "discovery"
 
     # Enforce causal feedback-cycle recurrence across ALL Evo10 competing hosts!
     for h_id in EVO10_ALL_HOSTS:
@@ -686,6 +979,7 @@ def main() -> None:
     manifest_dir = root / "manifests"
     ckpt_dir = root / "checkpoints"
 
+    # Immutable scientific configuration ONLY (NEVER stores execution run_mode or stop/release flags!)
     cfg_now = {
         "arena_version": ARENA_V10_VERSION,
         "arena_mix": args.arena_mix,
@@ -700,7 +994,6 @@ def main() -> None:
         "eval_n": args.eval_n,
         "smoke_split": bool(args.smoke_split),
         "skip_4mb_transfer": bool(args.skip_4mb_transfer),
-        "stop_after_discovery": bool(args.stop_after_discovery),
         "seed": int(args.seed),
     }
     cfg_p = root / "config.json"
@@ -710,6 +1003,8 @@ def main() -> None:
             if old_cfg.get(k) != v:
                 raise RuntimeError(f"Resume config mismatch on '{k}': saved={old_cfg.get(k)} vs requested={v}")
     else:
+        if run_mode == "transfer":
+            raise RuntimeError(f"Cannot run transfer release in '{root}': missing config.json (run discovery first)")
         write_json(cfg_p, cfg_now)
 
     state_p = root / "run_state.json"
@@ -736,10 +1031,110 @@ def main() -> None:
                     out_m[(r["host_id"], dkey)] = float(r["evo8_legacy_overall"])
         return out_m
 
+    def _validate_transfer_outputs(t_jobs_chk: list[dict]) -> list[str]:
+        issues: list[str] = []
+        for j in t_jobs_chk:
+            jp = Path(j["path"])
+            if not jp.exists():
+                issues.append(f"missing:{j['job_id']}")
+                continue
+            try:
+                rj = read_json(jp)
+            except Exception:
+                issues.append(f"corrupt:{j['job_id']}")
+                continue
+            if not rj.get("stable"):
+                issues.append(f"unstable:{j['job_id']}:{rj.get('abort_reason')}")
+                continue
+            if extract_canonical_world_swap_v10(rj.get("world_swap_probe")) is None:
+                issues.append(f"incomplete_swap:{j['job_id']}")
+        return issues
+
+    tm_p = root / "transfer_manifest.json"
+    m3_p = manifest_dir / "phase3_transfer_test.json"
+
     try:
-        # Pre-generate training streams once so workers never race!
+        # ------------------------------------------------------------------
+        # EXPLICIT TRANSFER RELEASE MODE (`--release-transfer` / `--mode transfer`)
+        # ------------------------------------------------------------------
+        if run_mode == "transfer":
+            if not run_state.get("discovery_frozen") or not tm_p.exists():
+                raise RuntimeError(
+                    f"Cannot release transfer in '{root}': discovery is not frozen (missing transfer_manifest.json or discovery_frozen=True)"
+                )
+            t_manifest = read_json(tm_p)
+            expected_t_jobs = _build_transfer_jobs_v10(root, stream_cache, ckpt_dir, cfg_now, t_manifest)
+            existing_m3 = read_json(m3_p) if m3_p.exists() else None
+            verify_transfer_manifest_v10(cfg_now, t_manifest, existing_phase3_jobs=existing_m3, expected_phase3_jobs=expected_t_jobs)
+
+            if not args.smoke_split:
+                if int(args.test_seed_offset) < 10000:
+                    raise RuntimeError(f"Production transfer TEST requires disjoint --test-seed-offset >= 10000 (got {args.test_seed_offset})")
+                if not set(int(s) for s in args.confirm_seeds).isdisjoint(set(int(s) for s in args.seeds)):
+                    raise RuntimeError("Production --confirm-seeds must be disjoint from dev --seeds")
+
+            rev_flags = list(t_manifest.get("review_flags") or [])
+            if rev_flags and not args.allow_flagged_transfer:
+                save_state(done=False, blocked_transfer_flags=rev_flags)
+                write_status_v10(
+                    root, "READY_FOR_TRANSFER_AUDIT", "transfer_flagged_hold", 1, 1, 0, 0,
+                    counters["restarts"], counters["timeouts"],
+                    note=f"Transfer held due to review_flags={rev_flags}; pass --allow-flagged-transfer to override",
+                )
+                raise RuntimeError(
+                    f"Refusing transfer release due to flagged finalists {rev_flags} (re-run with --allow-flagged-transfer to override)"
+                )
+
+            if existing_m3 is None:
+                write_json(m3_p, expected_t_jobs)
+                t_jobs = expected_t_jobs
+            else:
+                t_jobs = existing_m3
+
+            # Zero-job completed restart check: if ALL transfer outputs already exist & validate, dispatch 0 jobs!
+            pending_t = [j for j in t_jobs if not Path(j["path"]).exists()]
+            if not pending_t:
+                issues = _validate_transfer_outputs(t_jobs)
+                if not issues:
+                    save_state(transfer_done=True, done=True)
+                    write_status_v10(root, "COMPLETED", "all_done", len(t_jobs), len(t_jobs), 0, 0, counters["restarts"], counters["timeouts"], note="Evo10 transfer already completed cleanly (0 jobs dispatched)")
+                    return
+
+            # Pre-generate only the confirm-seed streams required for pending transfer jobs
+            write_status_v10(root, "RUNNING", "stream_cache_transfer", 0, 1, 0, 0, counters["restarts"], counters["timeouts"])
+            for sd in sorted(set(int(s) for s in args.confirm_seeds)):
+                build_or_load_stream_v10(stream_cache, seed=sd, steps=args.steps, batch_size=args.batch_size, arena_mix=args.arena_mix)
+
+            dispatch_workers_v10(root, "phase3_transfer_test", t_jobs, args.n_gpus, cpu=args.cpu, inactivity_stall_sec=args.inactivity_stall_sec, max_wall_sec=args.max_wall_sec, progress_every=args.progress_every, counters=counters)
+
+            missing_or_failed = _validate_transfer_outputs(t_jobs)
+            if missing_or_failed:
+                save_state(done=False, failed_gate="transfer_incomplete", transfer_issues=missing_or_failed)
+                write_status_v10(root, "FAILED_GATE", "phase3_transfer_test", len(t_jobs) - len(missing_or_failed), len(t_jobs), 0, 0, counters["restarts"], counters["timeouts"], note=f"Incomplete transfer: {missing_or_failed[:3]}")
+                raise RuntimeError(f"Phase 3 transfer incomplete (refusing done=True): {missing_or_failed}")
+
+            save_state(transfer_done=True, done=True)
+            write_status_v10(root, "COMPLETED", "all_done", len(t_jobs), len(t_jobs), 0, 0, counters["restarts"], counters["timeouts"], note="Evo10 completed cleanly")
+            return
+
+        # ------------------------------------------------------------------
+        # DISCOVERY MODE (Default): Freeze `transfer_manifest.json` & Pause!
+        # Plain restart after freeze strictly preserves the pause with 0 jobs!
+        # ------------------------------------------------------------------
+        if run_state.get("discovery_frozen") and tm_p.exists():
+            t_manifest = read_json(tm_p)
+            expected_t_jobs = _build_transfer_jobs_v10(root, stream_cache, ckpt_dir, cfg_now, t_manifest)
+            existing_m3 = read_json(m3_p) if m3_p.exists() else None
+            verify_transfer_manifest_v10(cfg_now, t_manifest, existing_phase3_jobs=existing_m3, expected_phase3_jobs=expected_t_jobs)
+            if run_state.get("done") and existing_m3 is not None and not _validate_transfer_outputs(existing_m3):
+                write_status_v10(root, "COMPLETED", "all_done", len(existing_m3), len(existing_m3), 0, 0, counters["restarts"], counters["timeouts"], note="Evo10 already completed cleanly (0 jobs dispatched)")
+                return
+            write_status_v10(root, "READY_FOR_TRANSFER_AUDIT", "discovery_frozen", 1, 1, 0, 0, counters["restarts"], counters["timeouts"], note="Discovery frozen; plain restart preserved pause before reserved TEST (use --release-transfer to release)")
+            return
+
+        # Pre-generate discovery training streams once so workers never race!
         write_status_v10(root, "RUNNING", "stream_cache", 0, 1, 0, 0, counters["restarts"], counters["timeouts"])
-        specs = {(s, args.steps) for s in args.seeds} | {(s, args.steps) for s in args.confirm_seeds}
+        specs = {(s, args.steps) for s in args.seeds}
         if args.long_steps > 0:
             specs.add((args.seeds[0], args.long_steps))
         for sd, stp in sorted(specs):
@@ -974,96 +1369,28 @@ def main() -> None:
             write_status_v10(root, "FAILED_GATE", "discovery_gate", 0, 1, 0, 0, counters["restarts"], counters["timeouts"], note=f"No valid candidates on {hosts_missing_cands}")
             raise RuntimeError(f"Discovery gate failed (refusing TEST): missing valid candidates on {hosts_missing_cands}")
 
-        tm_p = root / "transfer_manifest.json"
         if tm_p.exists():
             t_manifest = read_json(tm_p)
+            verify_transfer_manifest_v10(cfg_now, t_manifest)
         else:
             winners = select_transfer_interfaces_v10(conf_dev, dis_leg_map)
             if len(winners) < 2:
                 save_state(done=False, failed_gate="discovery_two_winners", n_winners=len(winners))
                 write_status_v10(root, "FAILED_GATE", "discovery_gate", 0, 1, 0, 0, counters["restarts"], counters["timeouts"], note=f"Need 2 eligible transfer designs, got {len(winners)}")
                 raise RuntimeError(f"Discovery gate failed (refusing TEST): need 2 distinct eligible designs, got {len(winners)}")
-            t_manifest = {
-                "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ"),
-                "arena_version": ARENA_V10_VERSION,
-                "reserved_transfer_host": EVO10_RESERVED_HOST,
-                "confirm_seeds": [int(s) for s in args.confirm_seeds],
-                "test_seed_offset": int(args.test_seed_offset),
-                "selection_criterion": "lexicographic(n_hosts_with_retrieval>=0.15, mean_both, mean_hop2_both, mean_unchanged_acc, mean_knowledge, mean_legacy_delta_vs_disabled)",
-                "selected_interfaces": winners,
-            }
+            t_manifest = build_transfer_manifest_v10(cfg_now, winners)
             write_json(tm_p, t_manifest)
 
-        if args.stop_after_discovery:
-            save_state(discovery_frozen=True, done=False)
-            write_status_v10(root, "READY_FOR_TRANSFER_AUDIT", "discovery_frozen", 1, 1, 0, 0, counters["restarts"], counters["timeouts"], note="transfer_manifest.json frozen; stopped before TEST per --stop-after-discovery")
-            return
-
-        # Phase 3: Reserved `host_evo6_middle` & Fresh TEST (with matched disabled controls for BOTH finalists + checkpoints!)
-        if not args.smoke_split:
-            if int(args.test_seed_offset) < 10000:
-                raise RuntimeError(f"Production transfer TEST requires disjoint --test-seed-offset >= 10000 (got {args.test_seed_offset})")
-            if not set(int(s) for s in args.confirm_seeds).isdisjoint(set(int(s) for s in args.seeds)):
-                raise RuntimeError("Production --confirm-seeds must be disjoint from dev --seeds")
-
-        m3_p = manifest_dir / "phase3_transfer_test.json"
-        if m3_p.exists():
-            t_jobs = read_json(m3_p)
-        else:
-            t_jobs = []
-            inc_4mb = not bool(args.skip_4mb_transfer)
-            for sd in args.confirm_seeds:
-                t_jobs.append(_make_job_v10(
-                    root / "transfer_test" / f"{EVO10_RESERVED_HOST}_native_s{sd}.json", stream_cache,
-                    EVO10_RESERVED_HOST, "native_unmodified", None, sd, args.steps, args.batch_size,
-                    args.arena_mix, "transfer_test", 0, "transfer_native", test_split, final=True,
-                    test_seed_offset=args.test_seed_offset, eval_n=args.eval_n, include_4mb=inc_4mb,
-                    save_ckpt=str(ckpt_dir / f"transfer_native_s{sd}.pt"),
-                ))
-            for idx_w, w_item in enumerate(t_manifest.get("selected_interfaces", [])):
-                w_gene = RegisterInterfaceGeneV10.from_dict(w_item["interface"])
-                role = "transfer_winner" if idx_w == 0 else "transfer_runner_up"
-                dis_role = "transfer_winner_disabled" if idx_w == 0 else "transfer_runner_up_disabled"
-                for sd in args.confirm_seeds:
-                    # Matched disabled twin for BOTH winner AND runner-up!
-                    t_jobs.append(_make_job_v10(
-                        root / "transfer_test" / f"{EVO10_RESERVED_HOST}_{dis_role}_{w_gene.canonical_key}_s{sd}.json",
-                        stream_cache, EVO10_RESERVED_HOST, "access_disabled", w_gene, sd, args.steps, args.batch_size,
-                        args.arena_mix, "transfer_test", 0, dis_role, test_split, final=True,
-                        test_seed_offset=args.test_seed_offset, eval_n=args.eval_n, include_4mb=inc_4mb,
-                        save_ckpt=str(ckpt_dir / f"transfer_{dis_role}_{w_gene.canonical_key}_s{sd}.pt"),
-                    ))
-                    t_jobs.append(_make_job_v10(
-                        root / "transfer_test" / f"{EVO10_RESERVED_HOST}_{role}_{w_gene.canonical_key}_s{sd}.json",
-                        stream_cache, EVO10_RESERVED_HOST, "learned_access", w_gene, sd, args.steps, args.batch_size,
-                        args.arena_mix, "transfer_test", 0, role, test_split, final=True,
-                        test_seed_offset=args.test_seed_offset, eval_n=args.eval_n, include_4mb=inc_4mb,
-                        save_ckpt=str(ckpt_dir / f"transfer_{role}_{w_gene.canonical_key}_s{sd}.pt"),
-                    ))
-            write_json(m3_p, t_jobs)
-
-        dispatch_workers_v10(root, "phase3_transfer_test", t_jobs, args.n_gpus, cpu=args.cpu, inactivity_stall_sec=args.inactivity_stall_sec, max_wall_sec=args.max_wall_sec, progress_every=args.progress_every, counters=counters)
-
-        # Verify ALL expected transfer rows exist and are stable before setting done=True!
-        missing_or_failed = []
-        for j in t_jobs:
-            jp = Path(j["path"])
-            if not jp.exists():
-                missing_or_failed.append(f"missing:{j['job_id']}")
-            else:
-                try:
-                    rj = read_json(jp)
-                    if not rj.get("stable"):
-                        missing_or_failed.append(f"unstable:{j['job_id']}:{rj.get('abort_reason')}")
-                except Exception:
-                    missing_or_failed.append(f"corrupt:{j['job_id']}")
-        if missing_or_failed:
-            save_state(done=False, failed_gate="transfer_incomplete", transfer_issues=missing_or_failed)
-            write_status_v10(root, "FAILED_GATE", "phase3_transfer_test", len(t_jobs) - len(missing_or_failed), len(t_jobs), 0, 0, counters["restarts"], counters["timeouts"], note=f"Incomplete transfer: {missing_or_failed[:3]}")
-            raise RuntimeError(f"Phase 3 transfer incomplete (refusing done=True): {missing_or_failed}")
-
-        save_state(done=True)
-        write_status_v10(root, "COMPLETED", "all_done", len(t_jobs), len(t_jobs), 0, 0, counters["restarts"], counters["timeouts"], note="Evo10 completed cleanly")
+        # Discovery ALWAYS freezes the manifest and pauses before spending reserved TEST!
+        rev_flags = list(t_manifest.get("review_flags") or [])
+        flag_note = f" | review_flags={rev_flags}" if rev_flags else ""
+        save_state(discovery_frozen=True, done=False, transfer_manifest_sha256=t_manifest["manifest_sha256"], review_flags=rev_flags)
+        write_status_v10(
+            root, "READY_FOR_TRANSFER_AUDIT", "discovery_frozen", 1, 1, 0, 0,
+            counters["restarts"], counters["timeouts"],
+            note=f"transfer_manifest.json frozen (sha256={t_manifest['manifest_sha256'][:12]}){flag_note}; inspect and release explicitly with --release-transfer",
+        )
+        return
 
     except Exception as exc:
         tb = traceback.format_exc()

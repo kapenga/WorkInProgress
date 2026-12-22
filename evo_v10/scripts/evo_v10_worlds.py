@@ -16,6 +16,7 @@ Preserves the exact Evo9 4.000 MiB store protocol (`65,536 x 64 B`, disjoint `61
 """
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 from pathlib import Path
 import random
@@ -108,6 +109,107 @@ def _pack_single_world_compact(
         keys=k[None], vals=v[None], l0_keys=l0[None], l1_keys=l1[None],
         n_l0=4, n_l1=4, n_leaf=32, active_facts_per_world=len(w.raw_records),
     )
+
+
+def _build_factual_shuffled_store_v10(
+    pack_a: WorldStorePack,
+    factual_keys: list[tuple[int, int]],
+    queried_keys: list[tuple[int, int]],
+    seed: int,
+    ram_slots: int = 0,
+    label: str = "shuf",
+) -> tuple[WorldStorePack, dict]:
+    """Permute payloads strictly among occupied factual ROM slots while preserving occupancy,
+    distractors, key layout, padding, RAM tail, and the exact factual value multiset!"""
+    n_total = int(pack_a.keys.shape[1])
+    rom_limit = n_total - int(ram_slots)
+    assert rom_limit > 0, f"{label}: invalid rom_limit={rom_limit}"
+
+    # Build exact key->slot lookup within ROM region so every factual key resolves to its exact occupied slot
+    keys_rom = pack_a.keys[0, :rom_limit]
+    slot_by_key: dict[bytes, list[int]] = {}
+    for s_idx in range(rom_limit):
+        row = keys_rom[s_idx]
+        if np.any(row != 0):
+            slot_by_key.setdefault(row.tobytes(), []).append(s_idx)
+
+    fact_slots_list: list[int] = []
+    used_slots: set[int] = set()
+    for e, r in sorted(factual_keys):
+        kb = encode_public_key(e, r).astype(np.float16).tobytes()
+        cands = [idx for idx in slot_by_key.get(kb, []) if idx not in used_slots]
+        assert len(cands) >= 1, f"{label}: factual key {(e, r)} missing from ROM keys!"
+        chosen = cands[0]
+        fact_slots_list.append(chosen)
+        used_slots.add(chosen)
+    fact_slots = np.asarray(fact_slots_list, dtype=np.int64)
+    assert len(fact_slots) == len(factual_keys) and len(used_slots) == len(factual_keys)
+
+    occ_all = np.any(pack_a.keys[0] != 0, axis=-1)
+    val_all = np.any(pack_a.vals[0] != 0, axis=-1)
+    assert np.array_equal(occ_all, val_all), f"{label}: base pack_a occupancy/value mismatch!"
+    if ram_slots > 0:
+        assert not np.any(occ_all[-ram_slots:]), f"{label}: base pack_a has nonzero RAM keys!"
+        assert not np.any(val_all[-ram_slots:]), f"{label}: base pack_a has nonzero RAM values!"
+
+    fact_mask = np.zeros((n_total,), dtype=bool)
+    fact_mask[fact_slots] = True
+    dist_mask = occ_all & (~fact_mask)
+    pad_mask = ~occ_all
+
+    rng_sh = np.random.RandomState(int(seed) & 0x7FFFFFFF)
+    perm = rng_sh.permutation(len(fact_slots))
+    if len(fact_slots) > 1 and np.array_equal(perm, np.arange(len(fact_slots))):
+        perm = np.roll(perm, 1)
+
+    vals_sh = pack_a.vals.copy()
+    vals_sh[0, fact_slots] = pack_a.vals[0, fact_slots[perm]]
+
+    pack_shuf = WorldStorePack(
+        keys=pack_a.keys.copy(),
+        vals=vals_sh,
+        l0_keys=pack_a.l0_keys.copy(),
+        l1_keys=pack_a.l1_keys.copy(),
+        n_l0=pack_a.n_l0,
+        n_l1=pack_a.n_l1,
+        n_leaf=pack_a.n_leaf,
+        active_facts_per_world=pack_a.active_facts_per_world,
+    )
+
+    # Strictly verify ALL shuffle invariants!
+    assert np.array_equal(pack_shuf.keys, pack_a.keys), f"{label}: keys modified!"
+    assert np.array_equal(pack_shuf.l0_keys, pack_a.l0_keys), f"{label}: l0_keys modified!"
+    assert np.array_equal(pack_shuf.l1_keys, pack_a.l1_keys), f"{label}: l1_keys modified!"
+    sh_val_occ = np.any(pack_shuf.vals[0] != 0, axis=-1)
+    assert np.array_equal(occ_all, sh_val_occ), f"{label}: live key occupancy != nonzero payload occupancy!"
+    assert np.array_equal(pack_shuf.vals[0, dist_mask], pack_a.vals[0, dist_mask]), f"{label}: distractor payloads modified!"
+    assert not np.any(pack_shuf.vals[0, pad_mask] != 0), f"{label}: padding slots became nonzero!"
+    if ram_slots > 0:
+        assert not np.any(pack_shuf.vals[0, -ram_slots:] != 0), f"{label}: RAM tail became nonzero!"
+    assert Counter(row.tobytes() for row in pack_shuf.vals[0, fact_slots]) == Counter(
+        row.tobytes() for row in pack_a.vals[0, fact_slots]
+    ), f"{label}: factual value multiset changed!"
+
+    n_q_changed = 0
+    for e, r in queried_keys:
+        va = oracle_lookup_world(pack_a, 0, e, r)
+        vs = oracle_lookup_world(pack_shuf, 0, e, r)
+        n_q_changed += int(vs != va)
+    if len(queried_keys) > 0 and len(fact_slots) > 1:
+        assert n_q_changed > 0, f"{label}: shuffled store changed 0 queried values!"
+
+    stats = {
+        "n_slots": n_total,
+        "n_occupied": int(occ_all.sum()),
+        "n_factual_shuffled": int(len(fact_slots)),
+        "n_distractors_preserved": int(dist_mask.sum()),
+        "n_padding_preserved": int(pad_mask.sum()),
+        "ram_nonzero_values": int(np.any(pack_shuf.vals[0, -ram_slots:] != 0, axis=-1).sum()) if ram_slots > 0 else 0,
+        "n_queried": int(len(queried_keys)),
+        "n_queried_changed": int(n_q_changed),
+        "queried_changed_frac": round(float(n_q_changed / max(1, len(queried_keys))), 4),
+    }
+    return pack_shuf, stats
 
 
 def _verify_paired_bsp_stores_v10(
@@ -364,18 +466,19 @@ def build_full_4mb_swap_bench_v10(
     ch_a, ch_b, ch_m, ora_ch_a, ora_ch_b = _build_q(changed_keys, n_pairs)
     un_a, un_b, un_m, ora_un_a, ora_un_b = _build_q(unchanged_keys, n_pairs)
 
-    # Empty & value-shuffled negative-control 4 MiB stores
+    # Empty & occupancy-preserving factual-ROM value-shuffled negative-control 4 MiB stores
     pack_empty = WorldStorePack(
         keys=np.zeros_like(pack_a.keys), vals=np.zeros_like(pack_a.vals),
         l0_keys=np.zeros_like(pack_a.l0_keys), l1_keys=np.zeros_like(pack_a.l1_keys),
         n_l0=pack_a.n_l0, n_l1=pack_a.n_l1, n_leaf=pack_a.n_leaf, active_facts_per_world=0,
     )
-    rng_sh = np.random.RandomState(base_seed + 922)
-    perm_v = rng_sh.permutation(pack_a.vals.shape[1])
-    pack_shuf = WorldStorePack(
-        keys=pack_a.keys.copy(), vals=pack_a.vals[:, perm_v, :].copy(),
-        l0_keys=pack_a.l0_keys.copy(), l1_keys=pack_a.l1_keys.copy(),
-        n_l0=pack_a.n_l0, n_l1=pack_a.n_l1, n_leaf=pack_a.n_leaf, active_facts_per_world=pack_a.active_facts_per_world,
+    pack_shuf, shuf_stats_4mb = _build_factual_shuffled_store_v10(
+        pack_a,
+        factual_keys=keys_all,
+        queried_keys=[changed_keys[i % len(changed_keys)] for i in range(n_pairs)],
+        seed=base_seed + 922,
+        ram_slots=REG_RAM_SLOTS,
+        label="swap_4mb_shuf",
     )
 
     return {
@@ -383,6 +486,7 @@ def build_full_4mb_swap_bench_v10(
         "pack_b": pack_b,
         "pack_empty": pack_empty,
         "pack_shuf": pack_shuf,
+        "shuffled_stats": shuf_stats_4mb,
         "store_bytes": int(pack_a.keys.nbytes + pack_a.vals.nbytes),
         "n_slots": REG_TOTAL_SLOTS,
         "n_distractors": int(n_distractors),
@@ -504,12 +608,13 @@ def build_knowledge_suite_v10(
             l0_keys=np.zeros_like(pk_a.l0_keys), l1_keys=np.zeros_like(pk_a.l1_keys),
             n_l0=pk_a.n_l0, n_l1=pk_a.n_l1, n_leaf=pk_a.n_leaf, active_facts_per_world=0,
         )
-        rng_sh2 = np.random.RandomState(base_seed + 722 + pair_idx * 31)
-        perm_v2 = rng_sh2.permutation(pk_a.vals.shape[1])
-        pk_shuf = WorldStorePack(
-            keys=pk_a.keys.copy(), vals=pk_a.vals[:, perm_v2, :].copy(),
-            l0_keys=pk_a.l0_keys.copy(), l1_keys=pk_a.l1_keys.copy(),
-            n_l0=pk_a.n_l0, n_l1=pk_a.n_l1, n_leaf=pk_a.n_leaf, active_facts_per_world=pk_a.active_facts_per_world,
+        pk_shuf, shuf_stats_p = _build_factual_shuffled_store_v10(
+            pk_a,
+            factual_keys=keys_all,
+            queried_keys=[ch_keys[i % len(ch_keys)] for i in range(n_sw)],
+            seed=base_seed + 722 + pair_idx * 31,
+            ram_slots=0,
+            label=f"direct_swap_p{pair_idx}_shuf",
         )
         assert ora_a == n_sw and ora_b == n_sw and ora_ua == n_sw and ora_ub == n_sw
         swap_bench_pairs.append({
@@ -519,6 +624,7 @@ def build_knowledge_suite_v10(
             "pack_b": pk_b,
             "pack_empty": pk_empty,
             "pack_shuf": pk_shuf,
+            "shuffled_stats": shuf_stats_p,
             "world_a": sw_wa,
             "world_b": sw_wb,
             "changed_tokens_a": ch_ta,

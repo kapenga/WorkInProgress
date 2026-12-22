@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Start Evo10 (NM Labs) in background on 4x H200 (GPUs 4,5,6,7).
+# DEFAULTS TO DISCOVERY-ONLY (freezes transfer_manifest.json and pauses BEFORE reserved TEST!).
 # Usage:
-#   bash start_evo_v10.sh                                        # default 1800 steps + 3600 long + 2 evo rounds
-#   bash start_evo_v10.sh runs/h200_evo10_panel 1800 3600 0      # pure 24-variant panel + long cont + transfer
+#   bash start_evo_v10.sh                                                    # discovery only (default!)
+#   bash start_evo_v10.sh runs/h200_evo10_interface 1800 3600 2 discovery    # explicit discovery / safe restart
+#   bash start_evo_v10.sh runs/h200_evo10_interface 1800 3600 2 transfer     # EXPLICIT verified transfer release!
 # Resume: re-run the EXACT same command after any stop/crash (deterministic manifest resume!).
 set -euo pipefail
 
@@ -26,7 +28,16 @@ OUT_DIR="${1:-runs/h200_evo10_interface}"
 STEPS="${2:-1800}"
 LONG_STEPS="${3:-3600}"
 EVO_ROUNDS="${4:-2}"
-LOG_FILE="${5:-evo_v10.log}"
+RUN_MODE="${5:-discovery}"
+LOG_FILE="${6:-evo_v10.log}"
+
+case "$RUN_MODE" in
+  discovery|transfer|transfer_allow_flagged) ;;
+  *)
+    echo "[ERROR] Invalid RUN_MODE='$RUN_MODE' (expected: discovery | transfer | transfer_allow_flagged)." >&2
+    exit 1
+    ;;
+esac
 
 if pgrep -f "run_evo10_nmlabs.py.*--run-dir $OUT_DIR" >/dev/null 2>&1; then
   echo "[START] Evolution v10 is ALREADY running for --run-dir $OUT_DIR:"
@@ -35,10 +46,10 @@ if pgrep -f "run_evo10_nmlabs.py.*--run-dir $OUT_DIR" >/dev/null 2>&1; then
   exit 0
 fi
 
-nohup bash scripts/run_h200_evo_v10.sh "$OUT_DIR" "$STEPS" "$LONG_STEPS" "$EVO_ROUNDS" > "$LOG_FILE" 2>&1 < /dev/null &
+nohup bash scripts/run_h200_evo_v10.sh "$OUT_DIR" "$STEPS" "$LONG_STEPS" "$EVO_ROUNDS" "$RUN_MODE" > "$LOG_FILE" 2>&1 < /dev/null &
 PID=$!
 sleep 1
 
-echo "[STARTED] PID=$PID | GPUs=$CUDA_VISIBLE_DEVICES | steps=$STEPS | long=$LONG_STEPS | evo_rounds=$EVO_ROUNDS | out=$OUT_DIR"
+echo "[STARTED] PID=$PID | mode=$RUN_MODE | GPUs=$CUDA_VISIBLE_DEVICES | steps=$STEPS | long=$LONG_STEPS | evo_rounds=$EVO_ROUNDS | out=$OUT_DIR"
 echo "[LOG]     tail -f $LOG_FILE"
 echo "[WATCH]   bash watch_evo_v10.sh $OUT_DIR"
