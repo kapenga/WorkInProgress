@@ -1,33 +1,48 @@
 """Local Neural Mechanic: Bounded Research Tools, DeepSeek Local Client, Scripted Double & Strict Validator.
 
-Key safety & epistemic guarantees:
+Key safety & epistemic guarantees (v2):
   - Bounded read-only queries (`search_experiments`, `trace_ancestry`, `compare_architectures`,
     `find_recurring_subgraphs`, `inspect_equations`, `review_previous_hypotheses`) NEVER read sealed
     TEST holdouts, raw logs, shell, or production controls.
-  - Typed action requests (`propose_blueprint`, `request_ablation`, `request_experiment`, `abstain`)
-    pass through a deterministic validator before ANY budget reservation or job scheduling.
-  - Two-pass local model protocol (Pass 1 Proposer -> Pass 2 Fresh-Context Critic) counted as ONE
-    research suggestion, persisted with evidence snapshot hash, model ID, prompt version, token costs,
-    decisions, and outcomes.
-  - Strictly local-only endpoint (`GET /v1/models` discovery for DeepSeek V4.1 Flash 1214 on the H200
-    host; NEVER silently sends data to any cloud model!). If unreachable, cleanly queues the review
-    so ordinary evolution continues uninterrupted.
+  - Automatically mines NEW `ever_evo` measured results once available (`source_version="auto"`), rather
+    than remaining stuck on historical Evo8 packets!
+  - Supplies explicit bounded JSON schemas, allowed executable primitive operations, bounds, edge types,
+    and host targets to live local models so DeepSeek V4.1 Flash 1214 receives exact structural contracts.
+  - Strictly local-only endpoint parsed via `urllib.parse.urlparse` (rejecting non-loopback lookalikes
+    such as `localhost.invalid`), preserved across HTTP redirects via a custom `HTTPRedirectHandler`, and
+    properly distinguishing HTTP 4xx `HTTPError` (triggers JSON-mode fallback) from network outages.
+  - Deterministic validator rejects fabricated/sealed IDs in BOTH `cited_exp_ids` AND `blueprint.evidence_ids`,
+    validates BOTH outer AND expanded graphs (unknown inner ops, `dim > 2048`, arity overflow, unwired
+    `vreg_read`, `max_nodes`, `max_state_floats`, exact compiled `max_params`), rejects duplicate/aliased
+    proposals, enforces token & rolling AI/exploration budgets, and supports only scheduler-honored actions.
 """
 from __future__ import annotations
 
-import copy
 import json
 import time
 from typing import Any
 import urllib.error
 import urllib.request
 
-from ever_evo.config import BudgetPolicy, CampaignPolicy, ResearcherConfig, canonical_sha256
+from ever_evo.config import (
+    BudgetPolicy,
+    CampaignPolicy,
+    ResearcherConfig,
+    validate_local_endpoint_url,
+)
 from ever_evo.db import EverEvoStore
 from ever_evo.graph_ir import (
+    AVAILABLE_INTERNAL_HOSTS_V1,
+    EDGE_TYPES_V8,
+    EXECUTABLE_MAX_ARITY_V1,
+    EXECUTABLE_PRIMITIVE_OPS_V1,
+    INIT_MODES_V8,
+    NODE_BOUNDS_V8,
     BlueprintSpec,
+    CompiledEverEvoModel,
     EverEvoGraph,
     PortSpec,
+    bypass_component,
     insert_component,
     make_internal_register_recurrent_host,
     verify_graph_v1,
@@ -38,24 +53,75 @@ from ever_evo.miner import (
     trace_ancestry,
 )
 
-NEURAL_MECHANIC_PROMPT_VERSION = "neural_mechanic_v1"
+NEURAL_MECHANIC_PROMPT_VERSION = "neural_mechanic_v2"
+
+SUPPORTED_PROPOSAL_ACTIONS: tuple[str, ...] = (
+    "propose_blueprint",
+    "request_experiment",
+    "request_ablation",
+    "abstain",
+)
+SUPPORTED_ABLATION_KINDS: tuple[str, ...] = (
+    "disable_reads",
+    "bypass_node",
+)
+
+PROPOSAL_SCHEMA_V2: dict[str, Any] = {
+    "required_keys": [
+        "action",
+        "proposal_name",
+        "cited_exp_ids",
+        "hypothesis_statement",
+        "strongest_competing_explanation",
+        "what_would_change_mind",
+        "target_host",
+        "failure_criterion",
+    ],
+    "actions": list(SUPPORTED_PROPOSAL_ACTIONS),
+    "ablation_kinds": list(SUPPORTED_ABLATION_KINDS),
+    "blueprint_fields": {
+        "blueprint_id": "str (unique id)",
+        "version": "int (>=1)",
+        "name": "str",
+        "kind": "'subgraph' | 'cell' | 'adapter'",
+        "evidence_ids": "list[str] of verified dev exp_ids from evidence_packet",
+        "constituent_graph": {
+            "entry_nodes": "list[int]",
+            "exit_node": "int",
+            "nodes": "[{'dim': int(1..2048), 'op': allowed_op, 'bound': allowed_bound, 'init_mode': allowed_init}]",
+            "edges": "[{'src': int, 'dst': int, 'delay': int(0..16), 'etype': allowed_etype, 'port': int(0..2)}]",
+        },
+    },
+    "allowed_ops": sorted(EXECUTABLE_PRIMITIVE_OPS_V1 - {"input", "output"}),
+    "op_max_arity": dict(EXECUTABLE_MAX_ARITY_V1),
+    "allowed_bounds": list(NODE_BOUNDS_V8),
+    "allowed_init_modes": list(INIT_MODES_V8),
+    "allowed_etypes": list(EDGE_TYPES_V8),
+    "allowed_hosts": list(AVAILABLE_INTERNAL_HOSTS_V1),
+}
+
+CRITIC_SCHEMA_V2: dict[str, Any] = {
+    "required_keys": ["verdict", "identified_confounders", "cheaper_falsification_test"],
+    "verdicts": ["approve", "revise", "reject", "abstain"],
+    "note": "ONLY explicit verdict='approve' permits trial scheduling; 'revise' routes back for bounded revision.",
+}
 
 NEURAL_MECHANIC_SYSTEM_PROMPT = (
     "You are the Neural Mechanic at NM Labs. Find one testable, reusable computational mechanism in the "
-    "supplied evidence. Cite exact experiment IDs. Explain the strongest competing explanation and what "
-    "would change your mind. Propose the smallest executable graph and a matched experiment that "
-    "distinguishes the explanations. State the expected effect, cost, failure criterion and what to "
-    "measure on unrelated architectures. Search previous hypotheses before proposing a duplicate. "
-    "Return a schema-valid JSON proposal or abstain when evidence is insufficient. Never invent "
-    "measurements or claim a proposed mechanism has been validated."
+    "supplied evidence_packet. Cite ONLY exact exp_ids present in evidence_packet. Explain the strongest "
+    "competing explanation and what would change your mind. Propose the smallest executable graph conforming "
+    "strictly to proposal_schema (only allowed_ops, valid op_max_arity, dims <= 2048, valid allowed_hosts). "
+    "State expected_effect, cost, failure_criterion, and what to measure on unrelated architectures. "
+    "Review previous_hypotheses before proposing a duplicate. Return a single schema-valid JSON object "
+    "(or action='abstain' when evidence is insufficient). Never invent measurements or claim validation."
 )
 
 CRITIC_SYSTEM_PROMPT = (
     "You are an independent Fresh-Context Critic auditing a proposed neural mechanism at NM Labs. "
     "You have no commitment to the proposer's hypothesis. Check for shared-ancestry lineage inflation, "
-    "capacity/parameter/state confounds, promotion bias, missing controls, and ungrounded claims. "
-    "Propose a cheaper falsification test or ablation and return a schema-valid JSON verdict "
-    "('approve', 'revise', 'reject', or 'abstain'). Never invent measurements."
+    "capacity/parameter/state confounds, promotion bias, missing controls, arity/wiring errors, and ungrounded "
+    "citations. Propose a cheaper falsification test and return a JSON object conforming strictly to "
+    "critic_schema with verdict in ('approve', 'revise', 'reject', 'abstain'). Never invent measurements."
 )
 
 
@@ -72,22 +138,42 @@ class ResearchToolbox:
     def __init__(self, store: EverEvoStore):
         self.store = store
 
+    def _resolve_source_version(self, source_version: str) -> str:
+        """Select `ever_evo` automatically once measured Ever_Evo results exist, else `evo8`."""
+        sv = str(source_version or "auto")
+        if sv != "auto":
+            return sv
+        counts = self.store.count_experiments(include_fixtures=False, include_sealed=False)
+        n_ee = sum(v for k, v in counts.items() if k.startswith("ever_evo_"))
+        n_e8 = sum(v for k, v in counts.items() if k.startswith("evo8_"))
+        if n_ee >= 3:
+            mined_ee = mine_recurring_subgraphs(
+                self.store, source_version="ever_evo", sizes=(2,), min_unique_archs=2, top_k=2, include_exposure=False
+            )
+            if mined_ee.get("motifs") or n_e8 == 0:
+                return "ever_evo"
+        if n_e8 > 0:
+            return "evo8"
+        return "ever_evo" if n_ee > 0 else "evo8"
+
     def search_experiments(
         self,
         *,
-        source_version: str | None = "evo8",
+        source_version: str | None = "auto",
         rung: int = 2,
         stable_only: bool = True,
         min_score: float | None = None,
         anatomy_class: str | None = None,
         limit: int = 12,
     ) -> list[dict[str, Any]]:
+        eff_sv = self._resolve_source_version(source_version) if source_version is not None else None
         rows = self.store.query_experiments(
-            source_version=source_version,
+            source_version=eff_sv,
             rung=rung,
             stable_only=stable_only,
             include_fixtures=False,
             include_sealed_holdouts=False,
+            include_quarantined=False,
         )
         out: list[dict[str, Any]] = []
         for r in rows:
@@ -115,11 +201,12 @@ class ResearchToolbox:
         out.sort(key=lambda x: (-(float(x["primary_score"]) if x["primary_score"] is not None else -1.0), x["exp_id"]))
         return out[: max(1, min(50, int(limit)))]
 
-    def trace_ancestry(self, arch_id: str, *, source_version: str = "evo8") -> dict[str, Any]:
-        return trace_ancestry(self.store, arch_id, source_version=source_version)
+    def trace_ancestry(self, arch_id: str, *, source_version: str = "auto") -> dict[str, Any]:
+        return trace_ancestry(self.store, arch_id, source_version=self._resolve_source_version(source_version))
 
-    def compare_architectures(self, arch_ids: list[str], *, source_version: str = "evo8") -> list[dict[str, Any]]:
-        confirmed, incomplete = aggregate_dev_architectures(self.store, source_version=source_version, rung=2)
+    def compare_architectures(self, arch_ids: list[str], *, source_version: str = "auto") -> list[dict[str, Any]]:
+        eff_sv = self._resolve_source_version(source_version)
+        confirmed, incomplete = aggregate_dev_architectures(self.store, source_version=eff_sv, rung=2)
         by_id = {x["arch_id"]: x for x in (confirmed + incomplete)}
         res = []
         for aid in arch_ids[:10]:
@@ -149,25 +236,26 @@ class ResearchToolbox:
     def find_recurring_subgraphs(
         self,
         *,
-        source_version: str = "evo8",
+        source_version: str = "auto",
         sizes: tuple[int, ...] = (2,),
         min_unique_archs: int = 3,
         top_k: int = 8,
         include_exposure: bool = True,
     ) -> dict[str, Any]:
+        eff_sv = self._resolve_source_version(source_version)
         return mine_recurring_subgraphs(
             self.store,
-            source_version=source_version,
+            source_version=eff_sv,
             sizes=sizes,
             min_unique_archs=min_unique_archs,
             top_k=top_k,
-            include_exposure=include_exposure,
+            include_exposure=include_exposure if eff_sv == "evo8" else False,
         )
 
-    def inspect_equations(self, arch_id: str, *, source_version: str = "evo8") -> dict[str, Any]:
-        """Reconstruct exact node-by-node equations from saved `genome.nodes` & `genome.edges` (never display diagrams!)."""
+    def inspect_equations(self, arch_id: str, *, source_version: str = "auto") -> dict[str, Any]:
+        eff_sv = self._resolve_source_version(source_version)
         rows = self.store.query_experiments(
-            source_version=source_version,
+            source_version=eff_sv,
             arch_id=arch_id,
             include_fixtures=False,
             include_sealed_holdouts=False,
@@ -205,13 +293,18 @@ class ResearchToolbox:
     def build_compact_evidence_packet(
         self,
         *,
-        source_version: str = "evo8",
+        source_version: str = "auto",
         top_motifs: int = 5,
         include_exposure: bool = True,
     ) -> dict[str, Any]:
-        """Build a bounded, deterministic, auditable evidence packet for one Neural Mechanic cycle."""
+        """Build a bounded, deterministic, auditable evidence packet for one Neural Mechanic cycle.
+
+        Defaults to `source_version="auto"` so newly generated Ever_Evo results automatically become
+        the active motif corpus once available!
+        """
+        eff_sv = self._resolve_source_version(source_version)
         mined = self.find_recurring_subgraphs(
-            source_version=source_version,
+            source_version=eff_sv,
             sizes=(2,),
             min_unique_archs=3,
             top_k=top_motifs,
@@ -220,12 +313,24 @@ class ResearchToolbox:
         prev_hyps = self.review_previous_hypotheses()
         blueprints = self.store.list_blueprints(include_fixtures=False)
         exp_counts = self.store.count_experiments(include_fixtures=False, include_sealed=False)
+        recent_ee = self.search_experiments(source_version="ever_evo", rung=2, stable_only=True, limit=8)
+        resolvable_ids: list[str] = []
+        for m in mined.get("motifs", []):
+            for ex in (m.get("successful_examples") or []) + (m.get("unsuccessful_examples") or []):
+                for eid in ex.get("exp_ids", []):
+                    if eid not in resolvable_ids:
+                        resolvable_ids.append(eid)
+        for r in recent_ee:
+            if r["exp_id"] not in resolvable_ids:
+                resolvable_ids.append(r["exp_id"])
         return {
-            "evidence_schema": "ever_evo_packet_v1",
-            "source_version": source_version,
+            "evidence_schema": "ever_evo_packet_v2",
+            "source_version": eff_sv,
             "experiment_counts": exp_counts,
             "top10_ancestry_audit": mined.get("top10_ancestry_audit", {}),
             "recurring_motifs": mined.get("motifs", []),
+            "recent_ever_evo_experiments": recent_ee,
+            "resolvable_exp_ids": resolvable_ids[:64],
             "previous_hypotheses": prev_hyps[-12:],
             "available_blueprints": [
                 {
@@ -238,13 +343,25 @@ class ResearchToolbox:
                 }
                 for b in blueprints
             ],
-            "available_unrelated_hosts": ["gru_internal_reg", "hilbert_internal_reg", "evo8_d17194ce_internal_reg"],
+            "available_unrelated_hosts": list(AVAILABLE_INTERNAL_HOSTS_V1),
         }
 
 
 # ---------------------------------------------------------------------------
-# Local DeepSeek OpenAI-Compatible Client (Zero Cloud Fallback!)
+# Local DeepSeek OpenAI-Compatible Client (Redirect-Safe, Zero Cloud Fallback!)
 # ---------------------------------------------------------------------------
+class _LocalOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Enforces local-only loopback policy across EVERY HTTP redirect target!"""
+
+    def __init__(self, allow_remote_hosts: bool = False):
+        super().__init__()
+        self._allow_remote = bool(allow_remote_hosts)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_local_endpoint_url(newurl, allow_remote_hosts=self._allow_remote)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class LiveDeepSeekClient:
     """Strictly local OpenAI-compatible client for DeepSeek V4.1 Flash 1214 (default http://localhost:8001/v1)."""
 
@@ -253,21 +370,29 @@ class LiveDeepSeekClient:
         self.cfg = cfg
         self.base_url = str(cfg.base_url).rstrip("/")
         self._discovered_model_id: str | None = cfg.model_id
+        self._opener = urllib.request.build_opener(_LocalOnlyRedirectHandler(allow_remote_hosts=cfg.allow_remote_hosts))
 
     def _http_json(self, method: str, path: str, body: dict[str, Any] | None = None, timeout: float | None = None) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
+        validate_local_endpoint_url(url, allow_remote_hosts=self.cfg.allow_remote_hosts)
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.cfg.api_key}"}
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=float(timeout or self.cfg.timeout_seconds)) as resp:
+            with self._opener.open(req, timeout=float(timeout or self.cfg.timeout_seconds)) as resp:
                 return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError:
+            # Propagate HTTP status errors (e.g. 400/422 unsupported response_format) separately from outages!
+            raise
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise EndpointUnavailableError(f"Local endpoint '{url}' unreachable: {exc}") from exc
 
     def discover_model_id(self) -> str:
         """Discover actual served model ID via `GET {base_url}/models`."""
-        payload = self._http_json("GET", "/models", timeout=min(10.0, self.cfg.timeout_seconds))
+        try:
+            payload = self._http_json("GET", "/models", timeout=min(10.0, self.cfg.timeout_seconds))
+        except urllib.error.HTTPError as exc:
+            raise EndpointUnavailableError(f"Local endpoint '/models' HTTP {exc.code}: {exc}") from exc
         models = payload.get("data") or []
         if not models:
             raise EndpointUnavailableError(f"Local endpoint '{self.base_url}/models' returned empty model list")
@@ -282,21 +407,26 @@ class LiveDeepSeekClient:
         t0 = time.monotonic()
         try:
             mid = self.discover_model_id()
-            resp = self._http_json(
-                "POST",
-                "/chat/completions",
-                body={
-                    "model": mid,
-                    "temperature": 0.0,
-                    "max_tokens": 96,
-                    "response_format": {"type": "json_object"},
-                    "messages": [
-                        {"role": "system", "content": "Return ONLY a JSON object with keys {\"ok\": true, \"role\": \"neural_mechanic\"}."},
-                        {"role": "user", "content": "Respond with the readiness JSON object."},
-                    ],
-                },
-                timeout=min(20.0, self.cfg.timeout_seconds),
-            )
+            body: dict[str, Any] = {
+                "model": mid,
+                "temperature": 0.0,
+                "max_tokens": 96,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": 'Return ONLY a JSON object with keys {"ok": true, "role": "neural_mechanic"}.'},
+                    {"role": "user", "content": "Respond with the readiness JSON object."},
+                ],
+            }
+            used_fallback = False
+            try:
+                resp = self._http_json("POST", "/chat/completions", body=body, timeout=min(20.0, self.cfg.timeout_seconds))
+            except urllib.error.HTTPError as exc:
+                if exc.code in (400, 422):
+                    body.pop("response_format", None)
+                    used_fallback = True
+                    resp = self._http_json("POST", "/chat/completions", body=body, timeout=min(20.0, self.cfg.timeout_seconds))
+                else:
+                    raise
             content = resp["choices"][0]["message"]["content"]
             parsed = _extract_json_object(content)
             return {
@@ -304,6 +434,7 @@ class LiveDeepSeekClient:
                 "base_url": self.base_url,
                 "model_id": mid,
                 "json_mode_ok": isinstance(parsed, dict),
+                "used_json_fallback": used_fallback,
                 "probe_response": parsed,
                 "usage": resp.get("usage", {}),
                 "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
@@ -320,6 +451,13 @@ class LiveDeepSeekClient:
 
     def chat_json(self, system_prompt: str, user_payload: dict[str, Any], *, max_tokens: int | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
         mid = self._discovered_model_id or self.discover_model_id()
+        # Inject explicit bounded schemas & allowed ops automatically on live calls!
+        enriched = dict(user_payload)
+        if "proposal_to_critique" in enriched:
+            enriched.setdefault("critic_schema", CRITIC_SCHEMA_V2)
+        else:
+            enriched.setdefault("proposal_schema", PROPOSAL_SCHEMA_V2)
+
         body: dict[str, Any] = {
             "model": mid,
             "temperature": float(self.cfg.temperature),
@@ -327,19 +465,29 @@ class LiveDeepSeekClient:
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": json.dumps(user_payload, sort_keys=True)},
+                {"role": "user", "content": json.dumps(enriched, sort_keys=True)},
             ],
         }
         try:
             resp = self._http_json("POST", "/chat/completions", body=body)
-        except urllib.error.HTTPError:
-            # Some local servers reject response_format; retry once without response_format
-            body.pop("response_format", None)
-            resp = self._http_json("POST", "/chat/completions", body=body)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (400, 422):
+                # Local server rejected response_format; retry once cleanly without response_format!
+                body.pop("response_format", None)
+                try:
+                    resp = self._http_json("POST", "/chat/completions", body=body)
+                except urllib.error.HTTPError as exc2:
+                    raise EndpointUnavailableError(f"Local endpoint HTTP {exc2.code} after JSON fallback: {exc2}") from exc2
+            elif exc.code >= 500:
+                raise EndpointUnavailableError(f"Local endpoint server HTTP {exc.code}: {exc}") from exc
+            else:
+                raise ValueError(f"Local endpoint rejected request with HTTP {exc.code}: {exc}") from exc
         raw_txt = str(resp["choices"][0]["message"]["content"])
         parsed = _extract_json_object(raw_txt)
         usage = dict(resp.get("usage") or {})
         usage.setdefault("model_id", mid)
+        if "total_tokens" not in usage:
+            usage["total_tokens"] = max(1, (len(json.dumps(enriched)) + len(raw_txt)) // 4)
         return parsed, usage
 
 
@@ -366,10 +514,10 @@ class ScriptedResearcherClient:
     """Deterministic offline Neural Mechanic test double tied directly to the supplied evidence packet.
 
     Uses the exact same two-pass (Proposer -> Fresh-Context Critic) schema and deterministic validator
-    as `LiveDeepSeekClient`. Reacts genuinely to Cycle 1 outcomes when running Cycle 2!
+    as `LiveDeepSeekClient`. Never permitted in `journal_mode='live'`.
     """
 
-    def __init__(self, *, model_id: str = "scripted_neural_mechanic_v1", force_fail_endpoint: bool = False):
+    def __init__(self, *, model_id: str = "scripted_neural_mechanic_v2", force_fail_endpoint: bool = False):
         self.model_id = str(model_id)
         self.force_fail_endpoint = bool(force_fail_endpoint)
 
@@ -382,7 +530,12 @@ class ScriptedResearcherClient:
         m_nodes = motif.get("nodes") or []
         m_edges = motif.get("edges") or []
         cg_nodes = [
-            {"dim": int(dim), "op": str(nd["op"]), "bound": str(nd.get("bound", "rmsnorm")), "init_mode": "zeros"}
+            {
+                "dim": int(dim),
+                "op": str(nd["op"]) if str(nd["op"]) in EXECUTABLE_PRIMITIVE_OPS_V1 else "silu",
+                "bound": str(nd.get("bound", "rmsnorm")),
+                "init_mode": "zeros",
+            }
             for nd in m_nodes
         ]
         cg_edges = [
@@ -395,9 +548,19 @@ class ScriptedResearcherClient:
             }
             for e in m_edges
         ]
-        # Ensure clean single entry (node 0) and exit (last node) with causal connectivity
+        # Respect executable arity on entry/exit nodes!
         if len(cg_nodes) >= 2 and not any(e["src"] == 0 and e["dst"] == len(cg_nodes) - 1 for e in cg_edges):
-            cg_edges.append({"src": 0, "dst": len(cg_nodes) - 1, "delay": 0, "etype": "linear", "port": 0})
+            ex_op = cg_nodes[-1]["op"]
+            if sum(1 for e in cg_edges if e["dst"] == len(cg_nodes) - 1) < EXECUTABLE_MAX_ARITY_V1.get(ex_op, 99):
+                cg_edges.append({"src": 0, "dst": len(cg_nodes) - 1, "delay": 0, "etype": "linear", "port": 0})
+        # Ensure entry node 0 has arity headroom for 1 external incoming edge!
+        if cg_nodes:
+            en_op = cg_nodes[0]["op"]
+            max_en = EXECUTABLE_MAX_ARITY_V1.get(en_op, 99)
+            in0 = [e for e in cg_edges if e["dst"] == 0]
+            if len(in0) + 1 > max_en:
+                cg_edges = [e for e in cg_edges if e["dst"] != 0] + in0[: max(0, max_en - 1)]
+
         max_d = max([int(e["delay"]) for e in cg_edges], default=0)
         bp = BlueprintSpec(
             blueprint_id=bp_id,
@@ -454,50 +617,51 @@ class ScriptedResearcherClient:
             }
             return critique, {"prompt_tokens": 420, "completion_tokens": 180, "total_tokens": 600, "model_id": self.model_id}
 
-        # Pass 1: Proposer
+        # Pass 1: Proposer (also supports revision_feedback cleanly!)
         pkt = user_payload.get("evidence_packet", {})
         motifs = pkt.get("recurring_motifs") or []
         prev_hyps = pkt.get("previous_hypotheses") or []
         prev_hashes = {h["canonical_blueprint_hash"] for h in prev_hyps}
         dim = int(user_payload.get("target_dim", 64))
 
-        # Check if a validated blueprint from Cycle 1 can be reused on a second unrelated host!
+        # Check if a validated/specialist blueprint from an earlier cycle can be tested on a second unrelated host!
         validated_bps = [
             b for b in (pkt.get("available_blueprints") or [])
             if b.get("status") in ("validated", "established") and b.get("blueprint_id", "").startswith("bp_mined_")
         ]
         if prev_hyps and validated_bps:
             vbp = validated_bps[-1]
-            # Reuse validated blueprint on a DIFFERENT unrelated host (`hilbert_internal_reg`)!
-            cited = []
-            for m in motifs[:1]:
-                for ex in m.get("successful_examples", [])[:1]:
-                    cited.extend(ex.get("exp_ids", [])[:1])
+            cited = list((pkt.get("resolvable_exp_ids") or [])[:2])
+            if not cited:
+                for m in motifs[:1]:
+                    for ex in m.get("successful_examples", [])[:1]:
+                        cited.extend(ex.get("exp_ids", [])[:1])
+            used_hosts = {h.get("prediction", {}).get("target_host") for h in prev_hyps if h.get("canonical_blueprint_hash") == vbp["canonical_hash"]}
+            next_host = next((h for h in AVAILABLE_INTERNAL_HOSTS_V1 if h not in used_hosts), "hilbert_internal_reg")
             proposal = {
                 "action": "request_experiment",
-                "proposal_name": f"Cross-Host Reuse of {vbp['name']}",
+                "proposal_name": f"Cross-Host Reuse of {vbp['name']} on {next_host}",
                 "reuse_blueprint_id": vbp["blueprint_id"],
                 "reuse_blueprint_version": int(vbp["version"]),
                 "cited_exp_ids": cited or [prev_hyps[-1]["cycle_id"]],
                 "hypothesis_statement": (
                     f"Validated blueprint '{vbp['blueprint_id']}' improved performance on its first host; "
-                    f"reusing it in unrelated host 'hilbert_internal_reg' tests cross-family generalization."
+                    f"reusing it in unrelated host '{next_host}' tests cross-family generalization."
                 ),
-                "strongest_competing_explanation": "Gain may be host-specific to GRU rather than general across recurrent families.",
-                "what_would_change_mind": "Zero or negative paired gain vs matched control on hilbert_internal_reg.",
-                "target_host": "hilbert_internal_reg",
-                "matched_control_spec": {"kind": "matched_capacity_baseline", "host": "hilbert_internal_reg"},
+                "strongest_competing_explanation": "Gain may be host-specific rather than general across recurrent families.",
+                "what_would_change_mind": f"Zero or negative paired gain vs matched control on {next_host}.",
+                "target_host": next_host,
+                "matched_control_spec": {"kind": "matched_capacity_baseline", "host": next_host},
                 "expected_effect": {"metric": "quality_q", "min_delta": 0.015},
                 "failure_criterion": "Paired quality_q delta <= 0.0 or legacy regression > 0.02.",
                 "metrics_to_measure": ["quality_q", "evo8_legacy_overall", "world_swap_both", "hop2_cf_both", "tokens_per_second"],
             }
             return proposal, {"prompt_tokens": 580, "completion_tokens": 240, "total_tokens": 820, "model_id": self.model_id}
 
-        # Otherwise pick the highest-ranked recurring motif whose canonical blueprint has NOT yet been tried!
         chosen_motif = None
         chosen_bp_dict = None
         chosen_cited: list[str] = []
-        for idx_m, m in enumerate(motifs):
+        for m in motifs:
             cited: list[str] = []
             for ex in m.get("successful_examples", [])[:2]:
                 cited.extend(ex.get("exp_ids", [])[:2])
@@ -523,7 +687,6 @@ class ScriptedResearcherClient:
                 "cited_exp_ids": [],
             }, {"prompt_tokens": 300, "completion_tokens": 60, "total_tokens": 360, "model_id": self.model_id}
 
-        # Target an unrelated recurrent host; if Cycle 1 failed/dormant, follow up on an alternative host & motif!
         prior_failed = [h for h in prev_hyps if h.get("status") in ("dormant", "rejected")]
         target_host = "hilbert_internal_reg" if prior_failed else "gru_internal_reg"
         follow_up_note = (
@@ -558,8 +721,19 @@ class ScriptedResearcherClient:
 
 
 # ---------------------------------------------------------------------------
-# Deterministic Proposal Validator (Rejects Fabricated, Defective, Duplicate, Over-Budget!)
+# Strict Deterministic Proposal Validator (Outer + Expanded + Citations + Budget!)
 # ---------------------------------------------------------------------------
+def _verify_cited_ids_resolvable(store: EverEvoStore, ids: list[str]) -> list[str]:
+    """Return list of IDs that are NOT present in non-sealed, non-fixture dev evidence or completed cycles."""
+    clean = [str(x) for x in ids if str(x).strip()]
+    if not clean:
+        return []
+    found_rows = store.query_experiments(exp_ids=clean, include_fixtures=False, include_sealed_holdouts=False)
+    found_set = {r["exp_id"] for r in found_rows}
+    known_cycles = {c["cycle_id"] for c in store.list_cycles() if c["status"] in ("decided", "completed")}
+    return [cid for cid in clean if (cid not in found_set and cid not in known_cycles)]
+
+
 def validate_research_proposal(
     store: EverEvoStore,
     proposal: dict[str, Any],
@@ -571,19 +745,19 @@ def validate_research_proposal(
     target_dim: int = 64,
     allow_reopen_dormant: bool = True,
 ) -> dict[str, Any]:
-    """Deterministically validate EVERY ID, graph operation, resource limit, duplicate, and budget rule."""
+    """Deterministically validate EVERY ID, outer & expanded graph op, parameter budget, duplicate, and GPU cap."""
     errors: list[str] = []
     if not isinstance(proposal, dict):
         return {"valid": False, "errors": ["proposal is not a JSON object"]}
 
     action = str(proposal.get("action", ""))
-    if action not in ("propose_blueprint", "request_ablation", "request_experiment", "abstain"):
-        return {"valid": False, "errors": [f"invalid action '{action}'"]}
+    if action not in SUPPORTED_PROPOSAL_ACTIONS:
+        return {"valid": False, "errors": [f"invalid or unsupported action '{action}'"]}
 
     if action == "abstain":
         return {"valid": True, "abstained": True, "errors": [], "reason": str(proposal.get("abstain_reason", ""))}
 
-    # 1) Token budget check
+    # 1) Token budget check (across ALL passes/retries/revisions!)
     if int(token_usage_total) > int(budget_policy.max_ai_tokens_per_review):
         errors.append(f"token budget exceeded: {token_usage_total} > {budget_policy.max_ai_tokens_per_review}")
 
@@ -592,78 +766,125 @@ def validate_research_proposal(
         if not str(proposal.get(req_k, "")).strip():
             errors.append(f"missing required field '{req_k}'")
 
-    # 3) Verify EVERY cited experiment ID exists in NON-SEALED, NON-FIXTURE dev evidence!
+    # 3) Verify EVERY top-level cited_exp_id exists in NON-SEALED, NON-FIXTURE dev evidence!
     cited_ids = list(proposal.get("cited_exp_ids") or [])
     if not cited_ids:
         errors.append("proposal must cite at least one verified dev experiment ID")
     else:
-        found_rows = store.query_experiments(exp_ids=cited_ids, include_fixtures=False, include_sealed_holdouts=False)
-        found_set = {r["exp_id"] for r in found_rows}
-        # Also allow citing prior Ever_Evo completed cycle IDs
-        known_cycles = {c["cycle_id"] for c in store.list_cycles() if c["status"] in ("decided", "completed")}
-        missing_or_sealed = [cid for cid in cited_ids if (cid not in found_set and cid not in known_cycles)]
-        if missing_or_sealed:
-            errors.append(f"fabricated or sealed cited_exp_ids rejected: {missing_or_sealed}")
+        missing_top = _verify_cited_ids_resolvable(store, cited_ids)
+        if missing_top:
+            errors.append(f"fabricated or sealed cited_exp_ids rejected: {missing_top}")
 
-    # 4) Validate & compile blueprint + verify insertion into target unrelated host!
+    # 4) Validate host, action-specific spec, inner blueprint citations, AND expanded graph + param budget!
+    target_host = str(proposal.get("target_host", "gru_internal_reg"))
+    if target_host not in AVAILABLE_INTERNAL_HOSTS_V1:
+        errors.append(f"unknown target_host '{target_host}' (allowed: {list(AVAILABLE_INTERNAL_HOSTS_V1)})")
+
     bp_spec: BlueprintSpec | None = None
     compiled_candidate_graph: EverEvoGraph | None = None
-    target_host = str(proposal.get("target_host", "gru_internal_reg"))
-    if target_host not in ("gru_internal_reg", "hilbert_internal_reg", "evo8_d17194ce_internal_reg"):
-        errors.append(f"unknown target_host '{target_host}'")
-
-    if action == "request_experiment" and proposal.get("reuse_blueprint_id"):
-        bp_row = store.get_blueprint(str(proposal["reuse_blueprint_id"]), int(proposal.get("reuse_blueprint_version", 1)))
-        if bp_row is None or bp_row["is_fixture"]:
-            errors.append(f"requested reuse blueprint '{proposal.get('reuse_blueprint_id')}' not found in measured library")
-        else:
-            bp_spec = BlueprintSpec.from_dict(bp_row["spec"])
-    else:
-        bp_raw = proposal.get("blueprint")
-        if not isinstance(bp_raw, dict):
-            errors.append("missing blueprint specification dict")
-        else:
-            try:
-                bp_spec = BlueprintSpec.from_dict(bp_raw)
-            except Exception as exc:
-                errors.append(f"malformed blueprint spec: {exc}")
-
+    compiled_control_graph: EverEvoGraph | None = None
     reopening_dormant = False
-    if bp_spec is not None and not errors:
-        # Check duplicate proposal against previous hypotheses!
-        prev_hyps = store.list_hypotheses(include_fixtures=False)
-        matching = [h for h in prev_hyps if h["canonical_blueprint_hash"] == bp_spec.canonical_hash]
-        if matching and action == "propose_blueprint":
-            # Only allow reopening a dormant hypothesis if NEW complementary evidence IDs were cited!
-            if allow_reopen_dormant and all(h["status"] == "dormant" for h in matching):
-                prev_eids = set()
-                for h in matching:
-                    prev_eids.update(h.get("prediction", {}).get("cited_exp_ids", []))
-                if set(cited_ids) - prev_eids:
-                    reopening_dormant = True
-                else:
-                    errors.append(f"duplicate proposal rejected: canonical_hash={bp_spec.canonical_hash[:12]} already tested without new evidence")
-            else:
-                errors.append(f"duplicate proposal rejected: canonical_hash={bp_spec.canonical_hash[:12]} already exists in hypotheses")
 
-        # Verify inserting the blueprint into the target host compiles & satisfies campaign policy!
-        try:
+    if action == "request_ablation":
+        ab_kind = str(proposal.get("ablation_kind", ""))
+        if ab_kind not in SUPPORTED_ABLATION_KINDS:
+            errors.append(f"unsupported ablation_kind '{ab_kind}' (allowed: {list(SUPPORTED_ABLATION_KINDS)})")
+        if not errors:
             host_g = make_internal_register_recurrent_host(target_host, dim=target_dim)
-            compiled_candidate_graph = insert_component(host_g, bp_spec, attach_src=1, attach_dst=4, as_composite=True)
+            compiled_control_graph = host_g
+            if ab_kind == "disable_reads":
+                compiled_candidate_graph = make_internal_register_recurrent_host(target_host, dim=target_dim, access_disabled=True)
+            else:
+                b_idx = int(proposal.get("bypass_node_idx", 4))
+                compiled_candidate_graph = bypass_component(host_g, b_idx)
             v_rep = verify_graph_v1(compiled_candidate_graph, policy=campaign_policy)
             if not v_rep["valid"]:
-                errors.append(f"defective candidate graph rejected: {v_rep['errors']}")
-        except Exception as exc:
-            errors.append(f"graph compilation/insertion failed: {exc}")
+                errors.append(f"defective ablation graph rejected: {v_rep['errors']}")
+    else:
+        if action == "request_experiment" and proposal.get("reuse_blueprint_id"):
+            bp_row = store.get_blueprint(str(proposal["reuse_blueprint_id"]), int(proposal.get("reuse_blueprint_version", 1)))
+            if bp_row is None or bp_row["is_fixture"]:
+                errors.append(f"requested reuse blueprint '{proposal.get('reuse_blueprint_id')}' not found in measured library")
+            else:
+                bp_spec = BlueprintSpec.from_dict(bp_row["spec"])
+        else:
+            bp_raw = proposal.get("blueprint")
+            if not isinstance(bp_raw, dict):
+                errors.append("missing blueprint specification dict")
+            else:
+                try:
+                    bp_spec = BlueprintSpec.from_dict(bp_raw)
+                except Exception as exc:
+                    errors.append(f"malformed blueprint spec: {exc}")
 
-    # 5) AI Trial Budget Cap check (10% of total search GPU time, charging controls & retries!)
+        if bp_spec is not None:
+            # Verify EVERY inner `blueprint.evidence_ids` entry against non-sealed dev evidence!
+            if bp_spec.evidence_ids:
+                missing_inner = _verify_cited_ids_resolvable(store, list(bp_spec.evidence_ids))
+                if missing_inner:
+                    errors.append(f"fabricated or sealed blueprint.evidence_ids rejected: {missing_inner}")
+
+            # Verify no conflicting identity under an existing (blueprint_id, version)!
+            existing_id_row = store.get_blueprint(bp_spec.blueprint_id, bp_spec.version)
+            if existing_id_row is not None and existing_id_row["canonical_hash"] != bp_spec.canonical_hash:
+                errors.append(
+                    f"blueprint identity conflict: ({bp_spec.blueprint_id}, v{bp_spec.version}) already exists with hash "
+                    f"{existing_id_row['canonical_hash'][:12]} != {bp_spec.canonical_hash[:12]}"
+                )
+
+            # Check duplicate proposal against previous hypotheses!
+            prev_hyps = store.list_hypotheses(include_fixtures=False)
+            matching = [h for h in prev_hyps if h["canonical_blueprint_hash"] == bp_spec.canonical_hash]
+            if matching and action == "propose_blueprint":
+                if allow_reopen_dormant and all(h["status"] == "dormant" for h in matching):
+                    prev_eids = set()
+                    for h in matching:
+                        prev_eids.update(h.get("prediction", {}).get("cited_exp_ids", []))
+                    if set(cited_ids) - prev_eids:
+                        reopening_dormant = True
+                    else:
+                        errors.append(f"duplicate proposal rejected: canonical_hash={bp_spec.canonical_hash[:12]} already tested without new evidence")
+                else:
+                    errors.append(f"duplicate proposal rejected: canonical_hash={bp_spec.canonical_hash[:12]} already exists in hypotheses")
+
+            # Verify inserting blueprint into target host compiles, passes FULL expanded verification, AND fits max_params!
+            if not errors:
+                try:
+                    host_g = make_internal_register_recurrent_host(target_host, dim=target_dim)
+                    compiled_candidate_graph = insert_component(host_g, bp_spec, attach_src=1, attach_dst=4, as_composite=True)
+                    v_rep = verify_graph_v1(compiled_candidate_graph, policy=campaign_policy)
+                    if not v_rep["valid"]:
+                        errors.append(f"defective candidate graph rejected: {v_rep['errors']}")
+                    else:
+                        # Compile actual PyTorch module to check exact parameter count <= max_params!
+                        m_chk = CompiledEverEvoModel(compiled_candidate_graph, seed=0)
+                        exact_p = int(sum(p.numel() for p in m_chk.parameters()))
+                        if exact_p > int(campaign_policy.max_params):
+                            errors.append(f"compiled candidate parameters {exact_p} exceed max_params={campaign_policy.max_params}")
+                except Exception as exc:
+                    errors.append(f"graph compilation/insertion failed: {exc}")
+
+    # 5) Rolling Budget Cap Checks (AI 10% cap + aggregate search cap + protected >=15% exploration floor!)
     if not budget_policy.allow_unbounded_budget:
-        b_sum = store.budget_summary()
+        b_sum = store.budget_summary(window_seconds=budget_policy.budget_window_seconds)
         used_ai = float(b_sum.get("ai_trial", {}).get("committed_gpu_s", 0.0))
+        used_all = sum(float(v.get("committed_gpu_s", 0.0)) for v in b_sum.values())
+        used_exp = float(b_sum.get("exploration", {}).get("committed_gpu_s", 0.0))
+        used_non_exp = used_all - used_exp
+
         cap_ai = budget_policy.ai_trial_cap_gpu_seconds
         if used_ai + float(estimated_trial_gpu_s) > cap_ai + 1e-9:
             errors.append(
                 f"AI trial budget cap exceeded: used={used_ai:.2f}s + est={estimated_trial_gpu_s:.2f}s > cap={cap_ai:.2f}s"
+            )
+        if used_all + float(estimated_trial_gpu_s) > float(budget_policy.total_search_gpu_seconds) + 1e-9:
+            errors.append(
+                f"aggregate search budget exceeded: used={used_all:.2f}s + est={estimated_trial_gpu_s:.2f}s > total={budget_policy.total_search_gpu_seconds:.2f}s"
+            )
+        if used_non_exp + float(estimated_trial_gpu_s) > budget_policy.non_exploration_cap_gpu_seconds + 1e-9:
+            errors.append(
+                f"independent exploration floor (>={budget_policy.min_exploration_gpu_frac:.0%}) protected: "
+                f"non-exploration used={used_non_exp:.2f}s + est={estimated_trial_gpu_s:.2f}s > {budget_policy.non_exploration_cap_gpu_seconds:.2f}s"
             )
 
     return {
@@ -674,4 +895,5 @@ def validate_research_proposal(
         "blueprint_canonical_hash": bp_spec.canonical_hash if bp_spec is not None else "",
         "blueprint": bp_spec.to_dict() if bp_spec is not None else None,
         "candidate_graph": compiled_candidate_graph.to_dict() if compiled_candidate_graph is not None else None,
+        "control_graph": compiled_control_graph.to_dict() if compiled_control_graph is not None else None,
     }

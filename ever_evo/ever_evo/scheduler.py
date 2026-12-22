@@ -1,0 +1,325 @@
+"""Asynchronous Multi-GPU / Multi-Worker Scheduler for NM Labs Ever_Evo.
+
+Key guarantees:
+  - Explicit local CUDA ordinal binding within the allowed physical GPU set (`CUDA_VISIBLE_DEVICES`
+    and `HardwareTarget.allowed_gpu_slots`, strictly rejecting forbidden slots on 8-GPU hosts).
+  - Refuses silent CUDA -> CPU fallback when real CUDA execution is requested and unavailable!
+  - Honors calibrated `HardwareTarget.concurrent_jobs_per_gpu` (dynamic work-stealing from SQLite).
+  - Supports BOTH:
+      * Subprocess worker mode (true isolated multi-GPU processes pinned via `CUDA_VISIBLE_DEVICES`
+        for real CUDA production/disposable GPU runs), AND
+      * Thread-pool worker mode (for CPU runs and in-process unit/simulation tests).
+  - Supports solo finalist re-timing (`kind="retime_solo"`, exclusive `c=1` on one device slot).
+  - Emits exact per-device job timelines (`started_epoch`, `finished_epoch`, `device_assigned`,
+    `physical_gpu_slot`, `worker_id`, `status`) directly from SQLite job state.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from typing import Any
+
+import torch
+
+from ever_evo.config import EverEvoConfig
+from ever_evo.db import EverEvoStore
+import ever_evo.executor as ex
+
+_REAL_TRIAL_FN = ex.run_ever_evo_trial
+
+
+@dataclass(frozen=True)
+class WorkerSlotSpec:
+    worker_id: str
+    device_str: str
+    physical_gpu_slot: int
+    lane: int
+
+
+def resolve_worker_slots(
+    cfg: EverEvoConfig,
+    device_str: str = "cpu",
+    *,
+    allow_simulated_devices: bool = False,
+) -> list[WorkerSlotSpec]:
+    """Resolve explicit worker slots `(worker_id, local_device_str, physical_gpu_slot, lane)`.
+
+    Strictly refuses silent CUDA -> CPU fallback unless `allow_simulated_devices=True` or
+    `ever_evo.executor.run_ever_evo_trial` has been explicitly patched by an in-process test!
+    """
+    ds = str(device_str or "cpu").strip()
+    conc = max(1, int(cfg.hardware.concurrent_jobs_per_gpu))
+    trial_is_mocked = ex.run_ever_evo_trial is not _REAL_TRIAL_FN
+
+    if ds == "cpu":
+        return [
+            WorkerSlotSpec(worker_id=f"worker_cpu_c{lane}", device_str="cpu", physical_gpu_slot=-1, lane=lane)
+            for lane in range(conc)
+        ]
+
+    if not ds.startswith("cuda"):
+        return [WorkerSlotSpec(worker_id=f"worker_{ds}_c{lane}", device_str=ds, physical_gpu_slot=-1, lane=lane) for lane in range(conc)]
+
+    # CUDA requested! Always verify BOTH is_available() AND device_count() > 0 (Windows CUDA_VISIBLE_DEVICES="" returns True/0!)
+    n_vis = int(torch.cuda.device_count()) if torch.cuda.is_available() else 0
+    cuda_ok = bool(torch.cuda.is_available() and n_vis > 0)
+    if not cuda_ok and not (allow_simulated_devices or trial_is_mocked):
+        raise RuntimeError(
+            f"CUDA execution requested (device='{ds}', hardware='{cfg.hardware.name}'), "
+            f"but visible CUDA device_count={n_vis}. Refusing silent CPU fallback!"
+        )
+
+    # Parse explicit physical GPU slots from CUDA_VISIBLE_DEVICES or HardwareTarget.allowed_gpu_slots
+    env_vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    env_slots: list[int] = []
+    if env_vis:
+        for tok in env_vis.split(","):
+            t = tok.strip()
+            if t.isdigit():
+                env_slots.append(int(t))
+
+    forbidden = set(int(x) for x in cfg.hardware.forbidden_gpu_slots)
+    allowed_cfg = list(int(x) for x in cfg.hardware.allowed_gpu_slots)
+
+    if env_slots:
+        # Validate env slots do not violate forbidden slots when forbidden slots are configured on multi-GPU host
+        bad = [g for g in env_slots if g in forbidden and (allowed_cfg and g not in allowed_cfg)]
+        if bad:
+            raise RuntimeError(
+                f"CUDA_VISIBLE_DEVICES={env_vis} includes forbidden GPU slot(s) {bad} "
+                f"(allowed={allowed_cfg}, forbidden={sorted(forbidden)})"
+            )
+        phys_slots = [g for g in env_slots if (not allowed_cfg or g in allowed_cfg)] or env_slots
+        # Inside a CUDA_VISIBLE_DEVICES-masked process, local ordinals are 0..len(phys_slots)-1!
+        local_ordinals = list(range(len(phys_slots)))
+    elif allowed_cfg:
+        phys_slots = allowed_cfg
+        if cuda_ok and not allow_simulated_devices:
+            if max(phys_slots) < n_vis:
+                local_ordinals = phys_slots
+            elif len(phys_slots) <= n_vis:
+                local_ordinals = list(range(len(phys_slots)))
+            else:
+                local_ordinals = list(range(n_vis))
+                phys_slots = phys_slots[:n_vis]
+        else:
+            # Simulated multi-GPU test: assign explicit local ordinals cuda:0..cuda:{K-1} mapped to physical slots!
+            local_ordinals = list(range(len(phys_slots)))
+    else:
+        if ":" in ds:
+            idx = int(ds.split(":", 1)[1])
+            phys_slots = [idx]
+            local_ordinals = [idx]
+        else:
+            phys_slots = list(range(max(1, n_vis if cuda_ok else 1)))
+            local_ordinals = list(range(max(1, n_vis if cuda_ok else 1)))
+
+    if cuda_ok and not allow_simulated_devices:
+        if any(ord_i >= n_vis for ord_i in local_ordinals):
+            raise RuntimeError(
+                f"Resolved local CUDA ordinals {local_ordinals} exceed visible CUDA device_count={n_vis}"
+            )
+
+    slots: list[WorkerSlotSpec] = []
+    for phys_g, loc_i in zip(phys_slots, local_ordinals):
+        for lane in range(conc):
+            slots.append(
+                WorkerSlotSpec(
+                    worker_id=f"worker_gpu{phys_g}_c{lane}",
+                    device_str=f"cuda:{loc_i}",
+                    physical_gpu_slot=int(phys_g),
+                    lane=int(lane),
+                )
+            )
+    return slots
+
+
+class MultiDeviceWorkerPool:
+    """Asynchronous dynamic work-stealing worker pool over `EverEvoStore`'s fenced SQLite queue."""
+
+    def __init__(
+        self,
+        store: EverEvoStore,
+        cfg: EverEvoConfig,
+        *,
+        device_str: str = "cpu",
+        allow_simulated_devices: bool = False,
+        use_subprocesses: bool | None = None,
+    ):
+        self.store = store
+        self.cfg = cfg
+        self.device_str = str(device_str)
+        self.allow_simulated_devices = bool(allow_simulated_devices)
+        self.slots = resolve_worker_slots(cfg, device_str=device_str, allow_simulated_devices=allow_simulated_devices)
+        trial_is_mocked = ex.run_ever_evo_trial is not _REAL_TRIAL_FN
+        # Use isolated OS subprocesses for REAL multi-worker CUDA runs; threads for CPU or mocked tests!
+        if use_subprocesses is None:
+            self.use_subprocesses = (
+                (not trial_is_mocked)
+                and (not allow_simulated_devices)
+                and str(device_str).startswith("cuda")
+                and len(self.slots) > 1
+            )
+        else:
+            self.use_subprocesses = bool(use_subprocesses) and (not trial_is_mocked)
+
+    def _run_thread_worker(
+        self,
+        slot: WorkerSlotSpec,
+        *,
+        max_jobs: int,
+        kinds: tuple[str, ...],
+    ) -> list[dict[str, Any]]:
+        runner = ex.EverEvoQueueRunner(
+            self.store,
+            self.cfg,
+            worker_id=slot.worker_id,
+            device_str=slot.device_str,
+            physical_gpu_slot=slot.physical_gpu_slot,
+        )
+        return runner.drain_all_pending(device_str=slot.device_str, max_jobs=max_jobs, kinds=kinds)
+
+    def _run_subprocess_pool(
+        self,
+        slots: list[WorkerSlotSpec],
+        *,
+        max_jobs_per_worker: int,
+        kinds: tuple[str, ...],
+    ) -> list[dict[str, Any]]:
+        """Spawn one isolated Python worker process per `(GPU, lane)` pinning CUDA_VISIBLE_DEVICES per GPU."""
+        pkg_root = str(Path(__file__).resolve().parent.parent)
+        cfg_json = json.dumps(self.cfg.to_dict())
+        worker_script = "\n".join([
+            "import json, sys",
+            "from pathlib import Path",
+            f"sys.path.insert(0, {pkg_root!r})",
+            "from ever_evo.config import EverEvoConfig",
+            "from ever_evo.db import EverEvoStore",
+            "from ever_evo.executor import EverEvoQueueRunner",
+            "args = json.loads(sys.argv[1])",
+            "cfg = EverEvoConfig.from_dict(args['cfg'])",
+            "st = EverEvoStore(Path(args['db_path']), journal_mode=args['journal_mode'])",
+            "r = EverEvoQueueRunner(st, cfg, worker_id=args['worker_id'], device_str=args['local_device'], physical_gpu_slot=args['phys_slot'])",
+            "out = r.drain_all_pending(device_str=args['local_device'], max_jobs=args['max_jobs'], kinds=tuple(args['kinds']))",
+            "print(json.dumps({'worker_id': args['worker_id'], 'n_done': len(out)}))",
+        ])
+        procs: list[tuple[WorkerSlotSpec, subprocess.Popen]] = []
+        for sl in slots:
+            env = dict(os.environ)
+            if sl.physical_gpu_slot >= 0:
+                env["CUDA_VISIBLE_DEVICES"] = str(sl.physical_gpu_slot)
+                local_dev = "cuda:0"
+            else:
+                local_dev = sl.device_str
+            payload = json.dumps({
+                "cfg": json.loads(cfg_json),
+                "db_path": str(self.store.db_path),
+                "journal_mode": self.store.journal_mode,
+                "worker_id": sl.worker_id,
+                "local_device": local_dev,
+                "phys_slot": sl.physical_gpu_slot,
+                "max_jobs": int(max_jobs_per_worker),
+                "kinds": list(kinds),
+            })
+            p = subprocess.Popen(
+                [sys.executable, "-c", worker_script, payload],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            procs.append((sl, p))
+
+        summaries: list[dict[str, Any]] = []
+        for sl, p in procs:
+            out_s, err_s = p.communicate()
+            summaries.append({
+                "worker_id": sl.worker_id,
+                "device": sl.device_str,
+                "physical_gpu_slot": sl.physical_gpu_slot,
+                "returncode": int(p.returncode),
+                "stdout": (out_s or "").strip()[-400:],
+                "stderr": (err_s or "").strip()[-400:],
+            })
+        return summaries
+
+    def drain_pending(
+        self,
+        *,
+        max_jobs_per_worker: int = 200,
+        kinds: tuple[str, ...] = ("train_eval",),
+    ) -> dict[str, Any]:
+        """Drain pending jobs asynchronously across ALL configured device/lane workers!"""
+        t0 = time.monotonic()
+        if self.store.is_paused() or self.store.is_draining():
+            return {"results": [], "worker_slots": len(self.slots), "elapsed_s": 0.0, "paused_or_draining": True}
+
+        if self.use_subprocesses:
+            sub_res = self._run_subprocess_pool(self.slots, max_jobs_per_worker=max_jobs_per_worker, kinds=kinds)
+            return {
+                "mode": "subprocess_pool",
+                "worker_slots": len(self.slots),
+                "subprocess_summaries": sub_res,
+                "elapsed_s": round(time.monotonic() - t0, 4),
+                "paused_or_draining": False,
+            }
+
+        results: list[dict[str, Any]] = []
+        if len(self.slots) == 1:
+            results = self._run_thread_worker(self.slots[0], max_jobs=max_jobs_per_worker, kinds=kinds)
+        else:
+            with ThreadPoolExecutor(max_workers=len(self.slots)) as ex_pool:
+                futs = [
+                    ex_pool.submit(self._run_thread_worker, sl, max_jobs=max_jobs_per_worker, kinds=kinds)
+                    for sl in self.slots
+                ]
+                for f in as_completed(futs):
+                    results.extend(f.result())
+
+        return {
+            "mode": "thread_pool",
+            "worker_slots": len(self.slots),
+            "n_processed": len(results),
+            "results": results,
+            "elapsed_s": round(time.monotonic() - t0, 4),
+            "paused_or_draining": False,
+        }
+
+    def drain_solo_retime_jobs(self, *, max_jobs: int = 16) -> dict[str, Any]:
+        """Execute `kind='retime_solo'` jobs strictly at `c=1` on a single exclusive device slot!"""
+        if not self.slots:
+            return {"n_processed": 0, "results": []}
+        solo_slot = self.slots[0]
+        if self.use_subprocesses:
+            sub = self._run_subprocess_pool([solo_slot], max_jobs_per_worker=max_jobs, kinds=("retime_solo",))
+            return {"mode": "subprocess_solo", "slot": solo_slot.worker_id, "subprocess_summaries": sub}
+        res = self._run_thread_worker(solo_slot, max_jobs=max_jobs, kinds=("retime_solo",))
+        return {"mode": "thread_solo", "slot": solo_slot.worker_id, "n_processed": len(res), "results": res}
+
+
+def build_device_timeline(store: EverEvoStore, *, batch_id: str | None = None) -> list[dict[str, Any]]:
+    """Build an auditable per-device job execution timeline from SQLite job timestamps."""
+    jobs = store.list_jobs(batch_id=batch_id)
+    timeline: list[dict[str, Any]] = []
+    for j in jobs:
+        if j["started_epoch"] > 0.0 or j["status"] in ("completed", "failed"):
+            timeline.append({
+                "job_id": j["job_id"],
+                "worker_id": j["worker_id"],
+                "device_assigned": j["device_assigned"],
+                "physical_gpu_slot": j["physical_gpu_slot"],
+                "status": j["status"],
+                "attempts": j["attempts"],
+                "started_epoch": round(j["started_epoch"], 4),
+                "finished_epoch": round(j["finished_epoch"], 4),
+                "duration_s": round(max(0.0, j["finished_epoch"] - j["started_epoch"]), 4) if j["finished_epoch"] >= j["started_epoch"] else 0.0,
+                "actual_gpu_s": round(j["actual_gpu_s"], 4),
+            })
+    timeline.sort(key=lambda x: (x["started_epoch"], x["device_assigned"], x["job_id"]))
+    return timeline

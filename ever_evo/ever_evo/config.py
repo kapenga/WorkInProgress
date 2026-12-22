@@ -1,7 +1,7 @@
-"""Configurable policies, hardware targets, researcher settings, and registries for Ever_Evo.
+"""Configurable policies, hardware targets, seed namespaces, researcher settings, and registries for Ever_Evo.
 
 Introducing a new operation, host, task, research policy, or hardware target requires only
-configuration / registry registration — never forking another Evo runner.
+configuration / registry registration -- never forking another Evo runner.
 """
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import hashlib
 import json
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 
 def canonical_json(obj: Any) -> str:
@@ -20,10 +21,172 @@ def canonical_sha256(obj: Any) -> str:
     return hashlib.sha256(canonical_json(obj).encode("utf-8")).hexdigest()
 
 
+# ---------------------------------------------------------------------------
+# Strict Local-Only Endpoint Validation (Exact Hostname Parsing, Zero Cloud Fallback!)
+# ---------------------------------------------------------------------------
+LOCAL_LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def validate_local_endpoint_url(url: str, *, allow_remote_hosts: bool = False) -> str:
+    """Strictly parse and validate that a researcher endpoint URL targets loopback only.
+
+    Rejects non-loopback lookalikes such as `http://localhost.invalid/v1`, userinfo tricks
+    (`http://localhost@evil.com/v1`), or non-HTTP(S) schemes.
+    """
+    raw = str(url or "").strip()
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"Refusing researcher endpoint '{raw}': unsupported scheme '{parsed.scheme}'")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"Refusing researcher endpoint '{raw}': URL credentials/userinfo forbidden")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError(f"Refusing researcher endpoint '{raw}': missing hostname")
+    if not allow_remote_hosts and host not in LOCAL_LOOPBACK_HOSTS:
+        raise ValueError(
+            f"Refusing non-local researcher endpoint '{raw}' (parsed host='{host}'; "
+            f"cloud fallback is strictly forbidden; set allow_remote_hosts=True only for private LAN servers)."
+        )
+    return raw
+
+
+# ---------------------------------------------------------------------------
+# Immutable Dataset Seed Namespace Allocations & Protected Holdout Guards
+# ---------------------------------------------------------------------------
+# Matches `scripts/evo_v10_worlds.py` (`EVO10_SPLIT_BASES`) and `evo_v8` sealed test ranges.
+EVO10_KNOWN_SPLIT_BASES: dict[str, int] = {
+    "train": 1_200_000,
+    "smoke": 1_200_000,
+    "dev": 1_230_000,
+    "test": 1_260_000,
+}
+
+# Half-open `[start, end)` integer seed intervals strictly off-limits to Ever_Evo dev/smoke/disposable!
+PROTECTED_SEED_RANGES: dict[str, tuple[int, int]] = {
+    "evo8_final_test_sealed": (80_000, 120_000),
+    "evo10_train_and_smoke": (1_200_000, 1_230_000),
+    "evo10_dev_original": (1_230_000, 1_260_000),
+    "evo10_test_sealed_and_transfer": (1_260_000, 2_000_000),  # Includes 1,260,000 + 180,000 = 1,440,000!
+}
+
+# Dedicated disjoint Ever_Evo namespaces `[start, end)` by `(project, purpose/split)`!
+EVER_EVO_SEED_NAMESPACES: dict[str, tuple[int, int]] = {
+    "ever_evo:smoke": (3_100_000, 3_600_000),
+    "ever_evo:dev": (4_100_000, 5_600_000),
+    "ever_evo:disposable": (6_100_000, 6_600_000),
+    "ever_evo:feedback_probe": (7_100_000, 7_600_000),
+    "ever_evo:legacy_smoke": (8_100_000, 8_600_000),
+    "ever_evo:legacy_dev": (9_100_000, 10_600_000),
+}
+
+EVER_EVO_EVAL_PROTOCOL_VERSION = "ever_evo_eval_v2_ref_scorer"
+LEGACY_QUARANTINED_PROTOCOL_VERSION = "ever_evo_eval_v1_compact"
+
+
+def _ranges_overlap(a0: int, a1: int, b0: int, b1: int) -> bool:
+    return max(int(a0), int(b0)) < min(int(a1), int(b1))
+
+
+def validate_derived_seeds_disjoint(
+    split: str,
+    seed_offset: int,
+    *,
+    purpose: str | None = None,
+    derived_span: int = 1000,
+    legacy_seed_offset: int | None = None,
+) -> dict[str, Any]:
+    """Verify ALL derived world, swap, hop2, and legacy seeds are strictly disjoint from EVERY protected range.
+
+    Raises `ValueError` immediately BEFORE any dataset or world store is instantiated!
+    """
+    sp = str(split)
+    if sp == "test":
+        raise ValueError("Refusing to instantiate split='test' inside Ever_Evo discovery/dev pipeline (sealed holdout!)")
+    if sp not in EVO10_KNOWN_SPLIT_BASES:
+        raise ValueError(f"Unknown split '{sp}'")
+
+    base_know = int(EVO10_KNOWN_SPLIT_BASES[sp]) + int(seed_offset)
+    end_know = base_know + max(1, int(derived_span))
+    eff_leg_off = int(legacy_seed_offset) if legacy_seed_offset is not None else ((8_100_000 if sp == "smoke" else 9_100_000) + int(seed_offset) - (3_100_000 - EVO10_KNOWN_SPLIT_BASES["smoke"] if sp == "smoke" else 4_100_000 - EVO10_KNOWN_SPLIT_BASES["dev"]))
+    # Normalize legacy base deterministically so it never falls near historical 160k/860k/80k
+    if legacy_seed_offset is None:
+        leg_ns = EVER_EVO_SEED_NAMESPACES["ever_evo:legacy_smoke" if sp == "smoke" else "ever_evo:legacy_dev"]
+        know_ns = EVER_EVO_SEED_NAMESPACES["ever_evo:smoke" if sp == "smoke" else "ever_evo:dev"]
+        rel = base_know - know_ns[0]
+        eff_leg_off = leg_ns[0] + (rel if rel >= 0 else abs(int(seed_offset)))
+    end_leg = eff_leg_off + max(1, int(derived_span))
+
+    for pname, (p0, p1) in PROTECTED_SEED_RANGES.items():
+        if _ranges_overlap(base_know, end_know, p0, p1):
+            raise ValueError(
+                f"Seed namespace collision detected! Derived knowledge seeds [{base_know}, {end_know}) "
+                f"(split='{sp}', seed_offset={seed_offset}) overlap protected allocation '{pname}' [{p0}, {p1})!"
+            )
+        if _ranges_overlap(eff_leg_off, end_leg, p0, p1):
+            raise ValueError(
+                f"Seed namespace collision detected! Derived legacy seeds [{eff_leg_off}, {end_leg}) "
+                f"overlap protected allocation '{pname}' [{p0}, {p1})!"
+            )
+
+    if purpose is not None:
+        ns_key = f"ever_evo:{purpose}"
+        if ns_key not in EVER_EVO_SEED_NAMESPACES:
+            raise ValueError(f"Unknown Ever_Evo seed namespace purpose '{purpose}'")
+        ns0, ns1 = EVER_EVO_SEED_NAMESPACES[ns_key]
+        if not (ns0 <= base_know and end_know <= ns1):
+            raise ValueError(
+                f"Derived knowledge seeds [{base_know}, {end_know}) exceed allocated namespace "
+                f"'{ns_key}' [{ns0}, {ns1})!"
+            )
+
+    return {
+        "split": sp,
+        "seed_offset": int(seed_offset),
+        "knowledge_range": [base_know, end_know],
+        "legacy_range": [eff_leg_off, end_leg],
+        "disjoint_from_all_protected": True,
+    }
+
+
+def allocate_ever_evo_seed_offset(
+    split: str,
+    *,
+    purpose: str | None = None,
+    slot_index: int = 0,
+    stride: int = 1000,
+) -> int:
+    """Allocate a deterministic, verified-disjoint `seed_offset` for `build_knowledge_suite_v10(split=split)`.
+
+    Ensures `EVO10_KNOWN_SPLIT_BASES[split] + seed_offset` lands strictly inside Ever_Evo's immutable
+    namespace and NEVER overlaps Evo10 dev/test (`1_440_000`) or Evo8 `final_test`!
+    """
+    sp = str(split)
+    eff_purpose = str(purpose or ("smoke" if sp == "smoke" else "dev"))
+    ns_key = f"ever_evo:{eff_purpose}"
+    if ns_key not in EVER_EVO_SEED_NAMESPACES:
+        raise ValueError(f"Unknown Ever_Evo seed purpose '{eff_purpose}'")
+    if sp not in EVO10_KNOWN_SPLIT_BASES:
+        raise ValueError(f"Unsupported split '{sp}'")
+    ns0, ns1 = EVER_EVO_SEED_NAMESPACES[ns_key]
+    slot = max(0, int(slot_index))
+    target_base = ns0 + slot * int(stride)
+    if target_base + int(stride) > ns1:
+        raise ValueError(
+            f"Seed slot_index={slot} (stride={stride}) exhausted immutable namespace '{ns_key}' [{ns0}, {ns1})"
+        )
+    seed_offset = target_base - int(EVO10_KNOWN_SPLIT_BASES[sp])
+    validate_derived_seeds_disjoint(sp, seed_offset, purpose=eff_purpose, derived_span=stride)
+    return int(seed_offset)
+
+
+# ---------------------------------------------------------------------------
+# Policies & Configuration Dataclasses
+# ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class CampaignPolicy:
     """Configurable architectural eligibility constraints for a research campaign."""
-    name: str = "ever_evo_campaign_v1"
+    name: str = "ever_evo_campaign_v2"
+    eval_protocol_version: str = EVER_EVO_EVAL_PROTOCOL_VERSION
     require_feedback_cycle: bool = True
     require_reachable_external_read: bool = True
     allow_learned_skipping: bool = True
@@ -36,6 +199,8 @@ class CampaignPolicy:
     fast_niche_tps: float = 800_000.0
     preserve_slower_discoveries: bool = True
     require_fresh_weights_for_comparison: bool = True
+    max_founder_share: float = 0.50
+    enable_markov_prior: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -47,15 +212,17 @@ class CampaignPolicy:
 
 @dataclass(frozen=True)
 class BudgetPolicy:
-    """Provisional configurable compute, exploration, AI trial, and review cadence defaults."""
-    total_search_gpu_seconds: float = 36_000.0          # 10 GPU-hours default window
-    min_exploration_gpu_frac: float = 0.15              # Protect >= 15% for independent exploration
+    """Configurable compute, exploration floor, AI trial cap, and review cadence policy."""
+    total_search_gpu_seconds: float = 36_000.0          # 10 GPU-hours default rolling window
+    budget_window_seconds: float = 86_400.0             # 24-hour rolling wall-clock window
+    min_exploration_gpu_frac: float = 0.15              # Protect >= 15% strictly for independent exploration
     max_ai_trial_gpu_frac: float = 0.10                 # Cap AI-requested trials at <= 10% (incl. controls & retries)
     charge_controls_and_retries: bool = True
     review_trigger_new_evals: int = 5000
     review_trigger_hours: float = 6.0
     max_ai_tokens_per_review: int = 8192
     max_ai_retries: int = 2
+    max_ai_revisions: int = 1
     max_trial_jobs_per_proposal: int = 12
     allow_unbounded_budget: bool = False
 
@@ -66,6 +233,11 @@ class BudgetPolicy:
     @property
     def min_exploration_gpu_seconds(self) -> float:
         return float(self.total_search_gpu_seconds * self.min_exploration_gpu_frac)
+
+    @property
+    def non_exploration_cap_gpu_seconds(self) -> float:
+        """Maximum GPU-seconds consumable by non-exploration buckets while protecting the >=15% exploration floor."""
+        return float(self.total_search_gpu_seconds * max(0.0, 1.0 - self.min_exploration_gpu_frac))
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -85,26 +257,11 @@ class ResearcherConfig:
     timeout_seconds: float = 60.0
     temperature: float = 0.2
     max_tokens: int = 2048
-    prompt_version: str = "neural_mechanic_v1"
+    prompt_version: str = "neural_mechanic_v2"
     allow_remote_hosts: bool = False                    # Strictly reject non-localhost URLs unless explicitly opted in
 
     def validate_local_only(self) -> None:
-        if self.allow_remote_hosts:
-            return
-        url_l = str(self.base_url).strip().lower()
-        allowed = (
-            "http://localhost",
-            "https://localhost",
-            "http://127.0.0.1",
-            "https://127.0.0.1",
-            "http://[::1]",
-            "https://[::1]",
-        )
-        if not any(url_l.startswith(pfx) for pfx in allowed):
-            raise ValueError(
-                f"Refusing non-local researcher endpoint '{self.base_url}' "
-                f"(cloud fallback is strictly forbidden; set allow_remote_hosts=True only for private LAN servers)."
-            )
+        validate_local_endpoint_url(self.base_url, allow_remote_hosts=self.allow_remote_hosts)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -150,7 +307,7 @@ class PromotionPolicy:
     min_complete_seeds: int = 2
     min_primary_delta: float = 0.015                    # >= +1.5 pp paired gain over matched control
     max_legacy_regression: float = 0.020                # <= 2.0 pp legacy drop vs matched control
-    min_swap_both_if_external: float = 0.15
+    min_swap_both_if_external: float = 0.15             # Required external paired BOTH when external reads are active!
     max_unchanged_flip_rate: float = 0.35
     specialist_min_primary_delta: float = 0.025         # Single-host reproducible gain -> specialist
 
@@ -177,6 +334,43 @@ class EverEvoConfig:
     default_batch_size: int = 128
     default_seeds: tuple[int, ...] = (6101, 6102)
     lease_ttl_seconds: float = 1800.0
+
+    def validate_mode_compatibility(self) -> None:
+        if self.journal_mode not in ("offline_demo", "live"):
+            raise ValueError(f"Invalid journal_mode '{self.journal_mode}'; expected 'offline_demo' or 'live'")
+        if self.journal_mode == "live" and self.researcher.mode == "scripted":
+            raise ValueError(
+                "Refusing researcher.mode='scripted' with journal_mode='live': "
+                "scripted offline doubles may NEVER write to live research journals!"
+            )
+        if self.researcher.mode == "live_local":
+            self.researcher.validate_local_only()
+
+    def db_path(self) -> Path:
+        fname = "ever_evo_offline_demo.sqlite" if self.journal_mode == "offline_demo" else "ever_evo_live.sqlite"
+        return Path(self.workspace_dir) / fname
+
+    def config_path(self) -> Path:
+        fname = "config_offline_demo.json" if self.journal_mode == "offline_demo" else "config_live.json"
+        return Path(self.workspace_dir) / fname
+
+    def journal_path(self) -> Path:
+        fname = "RESEARCH_JOURNAL_OFFLINE_DEMO.md" if self.journal_mode == "offline_demo" else "RESEARCH_JOURNAL_LIVE.md"
+        return Path(self.workspace_dir) / fname
+
+    def stream_cache_dir(self) -> Path:
+        dname = "stream_cache_offline_demo" if self.journal_mode == "offline_demo" else "stream_cache_live"
+        return Path(self.workspace_dir) / dname
+
+    def immutable_policy_sha256(self) -> str:
+        """Hash of immutable campaign/promotion/protocol settings verified on resume."""
+        return canonical_sha256({
+            "journal_mode": self.journal_mode,
+            "campaign": self.campaign.to_dict(),
+            "promotion": self.promotion.to_dict(),
+            "arena_mix": self.arena_mix,
+            "default_seeds": list(self.default_seeds),
+        })
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -211,11 +405,13 @@ class EverEvoConfig:
             lease_ttl_seconds=float(d.get("lease_ttl_seconds", 1800.0)),
         )
 
-    def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
+    def save(self, path: Path | None = None) -> Path:
+        out_p = Path(path) if path is not None else self.config_path()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out_p.with_suffix(out_p.suffix + ".tmp")
         tmp.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
-        tmp.replace(path)
+        tmp.replace(out_p)
+        return out_p
 
     @classmethod
     def load(cls, path: Path) -> "EverEvoConfig":
@@ -225,13 +421,13 @@ class EverEvoConfig:
 # Built-in hardware presets (extensible without forking runners!)
 HARDWARE_PRESETS: dict[str, HardwareTarget] = {
     "cpu_dev": HardwareTarget(name="cpu_dev", device_kind="cpu", allowed_gpu_slots=(), concurrent_jobs_per_gpu=1),
-    "rtx5000_dev": HardwareTarget(name="rtx5000_dev", device_kind="cuda", allowed_gpu_slots=(0,), forbidden_gpu_slots=(), concurrent_jobs_per_gpu=1),
+    "rtx5000_dev": HardwareTarget(name="rtx5000_dev", device_kind="cuda", allowed_gpu_slots=(0,), forbidden_gpu_slots=(), concurrent_jobs_per_gpu=2),
     "h200_4gpu_shared": HardwareTarget(
         name="h200_4gpu_shared",
         device_kind="cuda",
         allowed_gpu_slots=(4, 5, 6, 7),
         forbidden_gpu_slots=(0, 1, 2, 3),
-        concurrent_jobs_per_gpu=1,
+        concurrent_jobs_per_gpu=2,
         retime_finalists_solo=True,
     ),
 }

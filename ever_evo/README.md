@@ -60,10 +60,13 @@ bash probe_endpoint.sh http://localhost:8001/v1
 
 ### 8. Continuous Operation, Status, Drain, Pause & Resume (**HOLD Until Astra's Independent Review Clears!**)
 ```bash
-# Launch (strictly locked to CUDA_VISIBLE_DEVICES=4,5,6,7 on shared 8-GPU node):
-CUDA_VISIBLE_DEVICES=4,5,6,7 bash start_ever_evo.sh runs/ever_evo_live 2 live_local http://localhost:8001/v1
+# Persistent multi-GPU launch (ROUNDS=0 runs continuously until drain/pause/budget; GPUs locked to 4,5,6,7):
+CUDA_VISIBLE_DEVICES=4,5,6,7 bash start_ever_evo.sh runs/ever_evo_live 0 live_local http://localhost:8001/v1 2
 
-# Status & render RESEARCH_JOURNAL.md:
+# Bounded multi-GPU run using the exact same worker pool (e.g. 2 rounds):
+CUDA_VISIBLE_DEVICES=4,5,6,7 bash start_ever_evo.sh runs/ever_evo_live 2 live_local http://localhost:8001/v1 2
+
+# Status & render RESEARCH_JOURNAL_LIVE.md:
 bash watch_ever_evo.sh runs/ever_evo_live live
 
 # Graceful drain / pause / resume:

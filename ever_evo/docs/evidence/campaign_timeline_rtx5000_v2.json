@@ -1,0 +1,173 @@
+{
+  "rounds_completed": [
+    {
+      "round": 1,
+      "enqueued": 4,
+      "worker_slots": 2,
+      "pool_mode": "subprocess_pool",
+      "ai_cycle_status": "not_triggered"
+    },
+    {
+      "round": 2,
+      "enqueued": 5,
+      "worker_slots": 2,
+      "pool_mode": "subprocess_pool",
+      "ai_cycle_status": "not_triggered"
+    }
+  ],
+  "worker_slots": [
+    {
+      "worker_id": "worker_gpu0_c0",
+      "device": "cuda:0",
+      "physical_gpu_slot": 0
+    },
+    {
+      "worker_id": "worker_gpu0_c1",
+      "device": "cuda:0",
+      "physical_gpu_slot": 0
+    }
+  ],
+  "proposal_source_counts": {
+    "component_composition": 1,
+    "multiseed_confirmation": 1,
+    "primitive_scratch": 2,
+    "structural_mutation": 4,
+    "unrelated_crossover": 1
+  },
+  "device_timeline": [
+    {
+      "job_id": "exp_r001_p00_primitive_scratch_s6101",
+      "worker_id": "worker_gpu0_c0",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797973557.8088,
+      "finished_epoch": 1797973566.155,
+      "duration_s": 8.3463,
+      "actual_gpu_s": 8.3342
+    },
+    {
+      "job_id": "exp_r001_p01_structural_mutation_s6101",
+      "worker_id": "worker_gpu0_c1",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797973557.8251,
+      "finished_epoch": 1797973569.0362,
+      "duration_s": 11.2112,
+      "actual_gpu_s": 11.1999
+    },
+    {
+      "job_id": "exp_r001_p02_structural_mutation_s6101",
+      "worker_id": "worker_gpu0_c0",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797973566.1685,
+      "finished_epoch": 1797973574.7528,
+      "duration_s": 8.5843,
+      "actual_gpu_s": 8.5758
+    },
+    {
+      "job_id": "exp_r001_p03_component_composition_s6101",
+      "worker_id": "worker_gpu0_c1",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797973569.0756,
+      "finished_epoch": 1797973578.314,
+      "duration_s": 9.2384,
+      "actual_gpu_s": 9.2284
+    },
+    {
+      "job_id": "cfm_r002_0_dd06363e_s6102",
+      "worker_id": "worker_gpu0_c0",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797973580.2209,
+      "finished_epoch": 1797973591.2713,
+      "duration_s": 11.0504,
+      "actual_gpu_s": 11.0369
+    },
+    {
+      "job_id": "exp_r002_p00_primitive_scratch_s6101",
+      "worker_id": "worker_gpu0_c1",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797973580.2363,
+      "finished_epoch": 1797973589.8498,
+      "duration_s": 9.6135,
+      "actual_gpu_s": 9.6039
+    },
+    {
+      "job_id": "exp_r002_p01_structural_mutation_s6101",
+      "worker_id": "worker_gpu0_c1",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797973589.8888,
+      "finished_epoch": 1797973599.7517,
+      "duration_s": 9.8628,
+      "actual_gpu_s": 9.8525
+    },
+    {
+      "job_id": "exp_r002_p02_unrelated_crossover_s6101",
+      "worker_id": "worker_gpu0_c0",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797973591.2845,
+      "finished_epoch": 1797973601.7699,
+      "duration_s": 10.4855,
+      "actual_gpu_s": 10.475
+    },
+    {
+      "job_id": "exp_r002_p03_structural_mutation_s6101",
+      "worker_id": "worker_gpu0_c1",
+      "device_assigned": "cuda:0",
+      "physical_gpu_slot": 0,
+      "status": "completed",
+      "attempts": 1,
+      "started_epoch": 1797973599.7916,
+      "finished_epoch": 1797973606.1638,
+      "duration_s": 6.3722,
+      "actual_gpu_s": 6.3632
+    }
+  ],
+  "queue": {
+    "completed": 9,
+    "total": 9
+  },
+  "budget": {
+    "evolution": {
+      "n_charges": 3,
+      "reserved_gpu_s": 27.684,
+      "actual_gpu_s": 26.6907,
+      "committed_gpu_s": 26.6907
+    },
+    "exploration": {
+      "n_charges": 5,
+      "reserved_gpu_s": 13.228,
+      "actual_gpu_s": 46.9422,
+      "committed_gpu_s": 46.9422
+    },
+    "validation": {
+      "n_charges": 1,
+      "reserved_gpu_s": 9.228,
+      "actual_gpu_s": 11.0369,
+      "committed_gpu_s": 11.0369
+    }
+  },
+  "paused": false,
+  "draining": false
+}

@@ -2,7 +2,8 @@
 # Start NM Labs Ever_Evo continuous / bounded loop (GPUs strictly locked to 4,5,6,7 on shared 8-GPU node).
 # HOLD PRODUCTION LAUNCH UNTIL ASTRA'S INDEPENDENT REVIEW CLEARS!
 # Usage:
-#   bash start_ever_evo.sh runs/ever_evo_live 2 live_local http://localhost:8001/v1
+#   bash start_ever_evo.sh runs/ever_evo_live 0 live_local http://localhost:8001/v1 2
+#   (ROUNDS=0 runs the persistent continuous multi-GPU scheduler until drain/pause/budget; ROUNDS>0 runs bounded rounds)
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -39,10 +40,16 @@ fi
 PY_BIN="${PY_BIN:-python3}"
 
 WORKSPACE="${1:-runs/ever_evo_live}"
-ROUNDS="${2:-1}"
+ROUNDS="${2:-0}"
 R_MODE="${3:-live_local}"
 BASE_URL="${4:-http://localhost:8001/v1}"
-LOG_FILE="${5:-ever_evo.log}"
+CONCURRENCY="${5:-2}"
+LOG_FILE="${6:-ever_evo.log}"
+
+if [ "$R_MODE" = "scripted" ]; then
+  echo "[ERROR] Refusing scripted researcher mode on live journal workspace!" >&2
+  exit 1
+fi
 
 nohup "$PY_BIN" -u scripts/run_ever_evo.py run \
   --workspace "$WORKSPACE" \
@@ -50,6 +57,7 @@ nohup "$PY_BIN" -u scripts/run_ever_evo.py run \
   --researcher-mode "$R_MODE" \
   --base-url "$BASE_URL" \
   --hardware h200_4gpu_shared \
+  --concurrency "$CONCURRENCY" \
   --rounds "$ROUNDS" \
   --steps 1800 \
   --batch-size 128 \
@@ -59,6 +67,6 @@ nohup "$PY_BIN" -u scripts/run_ever_evo.py run \
   --device cuda > "$LOG_FILE" 2>&1 < /dev/null &
 PID=$!
 sleep 1
-echo "[EVER_EVO STARTED] PID=$PID | workspace=$WORKSPACE | rounds=$ROUNDS | researcher=$R_MODE | GPUs=$CUDA_VISIBLE_DEVICES"
-echo "[STATUS] bash watch_ever_evo.sh $WORKSPACE"
-echo "[DRAIN]  bash drain_ever_evo.sh $WORKSPACE"
+echo "[EVER_EVO STARTED] PID=$PID | workspace=$WORKSPACE | rounds=$ROUNDS | conc=$CONCURRENCY | researcher=$R_MODE | GPUs=$CUDA_VISIBLE_DEVICES"
+echo "[STATUS] bash watch_ever_evo.sh $WORKSPACE live"
+echo "[DRAIN]  bash drain_ever_evo.sh $WORKSPACE live"

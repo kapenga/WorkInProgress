@@ -11,8 +11,9 @@ import math
 import statistics
 from typing import Any
 
-from ever_evo.config import canonical_sha256
+from ever_evo.config import LEGACY_QUARANTINED_PROTOCOL_VERSION, canonical_sha256
 from ever_evo.db import EverEvoStore
+from ever_evo.graph_ir import EverEvoGraph, expand_all_components
 
 
 def _canonical_subgraph_signature(
@@ -102,11 +103,22 @@ def extract_connected_motifs(
     sizes: tuple[int, ...] = (2,),
     exclude_io: bool = True,
 ) -> dict[str, dict[str, Any]]:
-    """Extract all connected induced subgraphs of given node sizes from a saved graph genome."""
+    """Extract all connected induced subgraphs of given node sizes from a saved graph genome.
+
+    If the genome contains composite `component` nodes (Ever_Evo graphs), expands them deterministically
+    first so motifs inside composite cells and newly composed architectures are mined accurately.
+    """
     nodes = genome.get("nodes") or []
     edges = genome.get("edges") or []
     if not nodes or not edges:
         return {}
+    if any(str(nd.get("op", "")) == "component" for nd in nodes):
+        try:
+            exp_g = expand_all_components(EverEvoGraph.from_dict(genome))
+            nodes = [n.to_dict() for n in exp_g.nodes]
+            edges = [e.to_dict() for e in exp_g.edges]
+        except Exception:
+            pass
     n = len(nodes)
     valid_idxs = [
         i for i in range(n)
@@ -173,18 +185,48 @@ def aggregate_dev_architectures(
     *,
     source_version: str = "evo8",
     rung: int = 2,
-    req_seeds: tuple[int, ...] = (2201, 2202),
+    req_seeds: tuple[int, ...] | None = None,
+    min_seeds_ever_evo: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Aggregate complete-seed dev architectures strictly within one source_version & rung.
 
+    Supports both historical `evo8` (default seeds `(2201, 2202)`) AND newly generated `ever_evo`
+    measured results (using `quality_q` and excluding quarantined `v1_compact` rows).
     Returns `(confirmed_archs, incomplete_or_failed_archs)`. Never reads sealed holdouts or fixtures.
     """
-    rows = store.query_experiments(source_version=source_version, rung=rung, include_fixtures=False, include_sealed_holdouts=False)
+    rows = store.query_experiments(
+        source_version=source_version,
+        rung=rung,
+        include_fixtures=False,
+        include_sealed_holdouts=False,
+        include_quarantined=False,
+    )
     by_arch: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
+        proto = r.get("protocol") or {}
+        if source_version == "ever_evo" and proto.get("eval_protocol_version") == LEGACY_QUARANTINED_PROTOCOL_VERSION:
+            continue
         by_arch[r["arch_id"]].append(r)
 
-    req_set = set(int(s) for s in req_seeds)
+    if req_seeds is None:
+        eff_req_seeds: tuple[int, ...] = (2201, 2202) if source_version == "evo8" else ()
+    else:
+        eff_req_seeds = tuple(int(s) for s in req_seeds)
+    req_set = set(eff_req_seeds)
+
+    # For Ever_Evo: prefer multi-seed confirmed when >= 3 multi-seed archs exist, else allow 1-seed provisional mining!
+    if source_version == "ever_evo" and not req_set:
+        if min_seeds_ever_evo is not None:
+            eff_min_seeds = max(1, int(min_seeds_ever_evo))
+        else:
+            n_multi = sum(
+                1 for grp in by_arch.values()
+                if len({int(r["seed"]) for r in grp if r["stable"]}) >= 2
+            )
+            eff_min_seeds = 2 if n_multi >= 3 else 1
+    else:
+        eff_min_seeds = max(1, len(req_set))
+
     confirmed: list[dict[str, Any]] = []
     incomplete: list[dict[str, Any]] = []
 
@@ -199,7 +241,13 @@ def aggregate_dev_architectures(
             return float(statistics.mean(vals)) if vals else 0.0
 
         def _axis_mean(ax: str) -> float:
-            vals = [float(r["metrics"].get("axes", {}).get(ax, 0.0)) for r in st if r["metrics"].get("axes")]
+            vals = []
+            for r in st:
+                m = r["metrics"]
+                if isinstance(m.get("axes"), dict) and m["axes"].get(ax) is not None:
+                    vals.append(float(m["axes"][ax]))
+                elif m.get(ax) is not None:
+                    vals.append(float(m[ax]))
             return float(statistics.mean(vals)) if vals else 0.0
 
         def _cost_mean(key: str) -> float:
@@ -234,7 +282,12 @@ def aggregate_dev_architectures(
             "total_state_floats": int(round(_cost_mean("total_state_floats"))),
             "tokens_per_second": round(_cost_mean("tokens_per_second"), 2),
         }
-        if len(fl) == 0 and (not req_set or req_set.issubset(set(rec["seeds_stable"]))):
+        is_complete = (
+            len(fl) == 0
+            and len(rec["seeds_stable"]) >= eff_min_seeds
+            and (not req_set or req_set.issubset(set(rec["seeds_stable"])))
+        )
+        if is_complete:
             confirmed.append(rec)
         else:
             incomplete.append(rec)
@@ -312,7 +365,7 @@ def audit_top_k_ancestry(
     *,
     source_version: str = "evo8",
     rung: int = 2,
-    req_seeds: tuple[int, ...] = (2201, 2202),
+    req_seeds: tuple[int, ...] | None = None,
     top_k: int = 10,
 ) -> dict[str, Any]:
     """Audit lineage concentration among the top-K confirmed dev architectures!
@@ -367,7 +420,7 @@ def mine_recurring_subgraphs(
     *,
     source_version: str = "evo8",
     rung: int = 2,
-    req_seeds: tuple[int, ...] = (2201, 2202),
+    req_seeds: tuple[int, ...] | None = None,
     sizes: tuple[int, ...] = (2,),
     min_unique_archs: int = 3,
     top_k: int = 12,
@@ -377,6 +430,7 @@ def mine_recurring_subgraphs(
     confirmed, incomplete = aggregate_dev_architectures(store, source_version=source_version, rung=rung, req_seeds=req_seeds)
     if not confirmed:
         return {"source_version": source_version, "n_confirmed": 0, "motifs": []}
+    eff_min_archs = min(int(min_unique_archs), 2) if (source_version == "ever_evo" and len(confirmed) < 12) else int(min_unique_archs)
 
     # Optional R0/R1 exposure census for promotion-bias checks!
     r0_motif_archs: dict[str, set[str]] = defaultdict(set)
@@ -438,7 +492,7 @@ def mine_recurring_subgraphs(
 
     scored_motifs: list[dict[str, Any]] = []
     for mid, carriers in motif_confirmed_carriers.items():
-        if len(carriers) < int(min_unique_archs):
+        if len(carriers) < eff_min_archs:
             continue
         meta = motif_meta[mid]
         carrier_ids = {a["arch_id"] for a in carriers}
@@ -449,7 +503,7 @@ def mine_recurring_subgraphs(
             a for a in confirmed
             if a["arch_id"] not in carrier_ids and a["anatomy_class"] in carrier_anatomies
         ]
-        if len(matched_controls) < 3:
+        if len(matched_controls) < 2:
             matched_controls = [a for a in confirmed if a["arch_id"] not in carrier_ids]
         if not matched_controls:
             continue
@@ -619,7 +673,7 @@ def mine_recurring_subgraphs(
     return {
         "source_version": source_version,
         "rung": rung,
-        "req_seeds": list(req_seeds),
+        "req_seeds": list(req_seeds) if req_seeds is not None else ([2201, 2202] if source_version == "evo8" else []),
         "n_confirmed_archs": len(confirmed),
         "n_incomplete_or_failed_archs": len(incomplete),
         "exposure_totals": {"r0_unique_archs": total_r0_archs, "r1_unique_archs": total_r1_archs},

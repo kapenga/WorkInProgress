@@ -1,28 +1,36 @@
-"""Real Training/Evaluation Executor, Validation Decision Engine, Async Queue Runner & GPU Concurrency Bench.
+"""Real Training/Evaluation Executor, Exact Reference Scorer, Frozen Decision Engine & Queue Runner.
 
-Retains Evo10's verified scientific evaluation guarantees:
-  - Balanced 32-world masked 75/25 causal stream (`build_or_load_stream_v10`, `compute_mixed_ce_loss_v9`)
-  - Canonical 3-pair world-swap evaluation (changed, unchanged, flip rate, empty, occupancy-preserving
-    factual ROM shuffle, and disabled controls)
-  - Second-hop counterfactuals (`hop1_only_cf` & `hop2_only_cf`)
-  - Full `Q` breakdown + legacy axes + state bytes + index/payload traffic + useful throughput
-  - Matched-capacity fresh-weight comparison on identical training stream & seeds
-  - Disposable 1-vs-N concurrent jobs/GPU benchmarker + solo finalist re-timing
+Upgrades in Ever_Evo v2:
+  1. Exact Reference Scorer: delegates directly to `evo_v4_worker.evaluate_arena_v4` (0/19 task accuracy
+     discrepancies; preserves valid_slice, paired twin correctness, reassignment harmonic mean, task-switch
+     macro average, sticky nonfinite state/logit flags, and records ALL individual task scores).
+  2. Strict Seed Namespace Enforcement: checks EVERY derived knowledge & legacy seed against protected
+     Evo8/Evo10 ranges BEFORE instantiating any world or eval suite.
+  3. Strict CUDA Policy: NEVER silently falls back from requested `cuda` to `cpu`!
+  4. Race-Safe Stream Cache: per-file lock + atomic temp-file promotion prevents multi-worker cache races.
+  5. Air-Tight Frozen Validation Engine: enforces unique seeds, rejects conflicting duplicate rows
+     order-invariantly, enforces frozen contract policy, enforces `min_swap_both_if_external` &
+     `min_independent_families_general`, quarantines old `ever_evo_eval_v1_compact` rows, and reports
+     actual parameter/state/speed differences vs matched controls.
+  6. Atomic Fenced Queue Runner: commits `complete_job` + `record_experiment` + `settle_budget` inside
+     ONE SQLite transaction with `attempt_id` fencing and periodic lease heartbeat renewal.
 """
 from __future__ import annotations
 
 from collections import defaultdict
-import copy
+from contextlib import contextmanager
 import json
 import math
+import os
 from pathlib import Path
 import random
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from typing import Any
+from typing import Any, Callable, Iterator
 
 import numpy as np
 import torch
@@ -32,7 +40,7 @@ for _sc in _ROOT_CANDS:
     if _sc.exists() and str(_sc) not in sys.path:
         sys.path.insert(0, str(_sc))
 
-from evo_v4_worker import make_lr_schedule_v4
+from evo_v4_worker import evaluate_arena_v4, make_lr_schedule_v4
 from evo_v5_reasoning_domains import build_eval_suite_v5, score_axes_v5
 from evo_v9_worker import compute_mixed_ce_loss_v9, evaluate_knowledge_suite_v9
 from evo_v9_worlds import KNOWLEDGE_TASKS_V9, compute_evo9_fitness
@@ -44,21 +52,68 @@ from evo_v10_worker import (
     eval_world_swap_extended_v10,
 )
 from evo_v10_worlds import ARENA_V10_VERSION, build_knowledge_suite_v10, build_or_load_stream_v10
-from ever_evo.config import CampaignPolicy, EverEvoConfig, PromotionPolicy, canonical_sha256
+from ever_evo.config import (
+    EVER_EVO_EVAL_PROTOCOL_VERSION,
+    LEGACY_QUARANTINED_PROTOCOL_VERSION,
+    CampaignPolicy,
+    EverEvoConfig,
+    PromotionPolicy,
+    allocate_ever_evo_seed_offset,
+    canonical_sha256,
+    validate_derived_seeds_disjoint,
+)
 from ever_evo.db import EverEvoStore, utc_now
+from ever_evo.evolution import build_evolution_proposals
 from ever_evo.graph_ir import (
+    HOST_FAMILIES_V1,
     BlueprintSpec,
     CompiledEverEvoModel,
     EverEvoGraph,
-    GraphEdgeV1,
-    GraphNodeV1,
     PortSpec,
-    build_seed_blueprint_library,
-    duplicate_component,
     insert_component,
     make_internal_register_recurrent_host,
     verify_graph_v1,
 )
+
+_STREAM_CACHE_THREAD_LOCK = threading.Lock()
+
+
+@contextmanager
+def _stream_cache_file_lock(cache_dir: Path, key: str, timeout_s: float = 120.0) -> Iterator[None]:
+    """Cross-thread AND cross-process lock guarding `build_or_load_stream_v10` cache writes."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    lock_p = cache_dir / f".lock_{canonical_sha256(key)[:16]}.lck"
+    with _STREAM_CACHE_THREAD_LOCK:
+        deadline = time.monotonic() + float(timeout_s)
+        fd: int | None = None
+        while True:
+            try:
+                fd = os.open(str(lock_p), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+                os.write(fd, f"{os.getpid()}".encode("ascii"))
+                break
+            except FileExistsError:
+                # Reclaim stale lock older than 10 minutes
+                try:
+                    if time.time() - lock_p.stat().st_mtime > 600.0:
+                        lock_p.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    pass
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"Timed out waiting for stream cache lock '{lock_p}'")
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                lock_p.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def build_matched_capacity_control_graph(
@@ -105,37 +160,38 @@ def build_matched_capacity_control_graph(
     )
 
 
+class _LegacyDisabledReadWrapper:
+    """Thin adapter exposing `CompiledEverEvoModel` to `evaluate_arena_v4` with reads disabled."""
+
+    def __init__(self, net: CompiledEverEvoModel):
+        self._net = net
+
+    def eval(self):
+        self._net.eval()
+        return self
+
+    def forward_logits(self, *args, **kwargs):
+        kwargs.setdefault("world_store", None)
+        kwargs.setdefault("world_ids", None)
+        kwargs["disable_reads"] = True
+        return self._net.forward_logits(*args, **kwargs)
+
+
 @torch.no_grad()
 def _eval_legacy_suite_compact(
     net: CompiledEverEvoModel,
     legacy_suite: dict[str, dict[str, Any]],
     device: torch.device,
     batch_size: int = 32,
-) -> tuple[dict[str, dict[str, float]], float]:
-    """Evaluate legacy arena tasks cleanly on `CompiledEverEvoModel` (zero external reads during legacy eval)."""
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Evaluate legacy arena tasks via the EXACT shared reference scorer `evaluate_arena_v4`!
+
+    Guarantees 0/19 task-accuracy discrepancy vs Evo4/Evo5/Evo9/Evo10 reference scoring (exact
+    `valid_slice`, paired twin both-correct scoring, entity_reassign harmonic mean, task_switch
+    macro average, and sticky `nonfinite_state` / `nonfinite_logits` telemetry).
+    """
     net.eval()
-    metrics: dict[str, dict[str, float]] = {}
-    max_psi = 0.0
-    for name, item in legacy_suite.items():
-        toks_all = item["tokens"]
-        mask_all = item["mask"]
-        lo = int(item.get("valid_lo", 0))
-        hi = int(item.get("valid_hi", 64))
-        n = int(toks_all.shape[0])
-        correct = 0.0
-        total = 0.0
-        for s in range(0, n, batch_size):
-            e = min(n, s + batch_size)
-            bt = torch.as_tensor(toks_all[s:e], device=device, dtype=torch.long)
-            bm = torch.as_tensor(mask_all[s:e], device=device, dtype=torch.bool)
-            lg, diag = net.forward_logits(bt, return_diag=True, world_store=None, world_ids=None, disable_reads=True)
-            mp = diag.get("max_abs_psi", 0.0)
-            max_psi = max(max_psi, float(mp.item()) if isinstance(mp, torch.Tensor) else float(mp))
-            pred = lg[:, :, lo:hi].argmax(dim=-1) + lo
-            correct += float(((pred == bt) & bm).float().sum().item())
-            total += float(bm.float().sum().item())
-        metrics[name] = {"accuracy": float(correct / max(1.0, total))}
-    return metrics, max_psi
+    return evaluate_arena_v4(_LegacyDisabledReadWrapper(net), legacy_suite, device, batch_size=batch_size)
 
 
 @torch.no_grad()
@@ -143,7 +199,6 @@ def _measure_batch1_decode_ms(net: CompiledEverEvoModel, world_store, device: to
     net.eval()
     toks = torch.randint(0, 64, (1, 16), device=device, dtype=torch.long)
     w0 = torch.zeros((1,), device=device, dtype=torch.long)
-    # Warmup
     _, st = net.forward_logits(toks[:, :2], world_store=world_store, world_ids=w0, return_final_state=True)
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -156,27 +211,58 @@ def _measure_batch1_decode_ms(net: CompiledEverEvoModel, world_store, device: to
 
 
 _EVAL_SUITE_CACHE: dict[tuple, tuple[dict[str, Any], dict[str, Any]]] = {}
+_EVAL_CACHE_LOCK = threading.Lock()
 
 
-def _get_cached_eval_suites(split: str, eval_n: int, seed_offset: int, include_4mb: bool, arena_mix: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    key = (str(split), int(eval_n), int(seed_offset), bool(include_4mb), str(arena_mix))
-    if key not in _EVAL_SUITE_CACHE:
-        eb = build_knowledge_suite_v10(
-            split=split,
-            n_per_task=max(8, int(eval_n)),
-            seed_offset=int(seed_offset),
-            include_4mb=bool(include_4mb),
-        )
-        leg_offset = (860_000 if split == "smoke" else 160_000) + int(seed_offset)
-        ls = build_eval_suite_v5(
-            seed_offset=leg_offset,
-            arena_mix=arena_mix,
-            n_per_task=max(8, int(eval_n)),
-        )
-        if len(_EVAL_SUITE_CACHE) > 8:
-            _EVAL_SUITE_CACHE.clear()
-        _EVAL_SUITE_CACHE[key] = (eb, ls)
-    return _EVAL_SUITE_CACHE[key]
+def _get_cached_eval_suites(
+    split: str,
+    eval_n: int,
+    seed_offset: int,
+    include_4mb: bool,
+    arena_mix: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    # Strictly validate derived seeds BEFORE instantiating ANY eval world or suite!
+    chk = validate_derived_seeds_disjoint(split, seed_offset)
+    leg_offset = int(chk["legacy_range"][0])
+    key = (str(split), int(eval_n), int(seed_offset), int(leg_offset), bool(include_4mb), str(arena_mix))
+    with _EVAL_CACHE_LOCK:
+        if key not in _EVAL_SUITE_CACHE:
+            eb = build_knowledge_suite_v10(
+                split=split,
+                n_per_task=max(8, int(eval_n)),
+                seed_offset=int(seed_offset),
+                include_4mb=bool(include_4mb),
+            )
+            ls = build_eval_suite_v5(
+                seed_offset=leg_offset,
+                arena_mix=arena_mix,
+                n_per_task=max(8, int(eval_n)),
+            )
+            if len(_EVAL_SUITE_CACHE) > 8:
+                _EVAL_SUITE_CACHE.clear()
+            _EVAL_SUITE_CACHE[key] = (eb, ls)
+        return _EVAL_SUITE_CACHE[key]
+
+
+def _resolve_strict_device(device_str: str) -> torch.device:
+    """Resolve requested device strictly; NEVER silently fall back from CUDA to CPU!"""
+    ds = str(device_str or "cpu").strip()
+    if ds == "cpu":
+        return torch.device("cpu")
+    if ds.startswith("cuda"):
+        n_vis = int(torch.cuda.device_count()) if torch.cuda.is_available() else 0
+        if not (torch.cuda.is_available() and n_vis > 0):
+            raise RuntimeError(
+                f"CUDA device '{ds}' requested, but visible CUDA device_count={n_vis}. "
+                f"Refusing silent CPU fallback!"
+            )
+        dev = torch.device(ds)
+        if dev.index is not None and dev.index >= n_vis:
+            raise RuntimeError(
+                f"Requested CUDA ordinal '{ds}' out of range (visible CUDA device_count={n_vis})"
+            )
+        return dev
+    return torch.device(ds)
 
 
 def run_ever_evo_trial(
@@ -192,13 +278,23 @@ def run_ever_evo_trial(
     lr_peak: float = 1.5e-3,
     device_str: str = "cpu",
     include_4mb: bool = False,
-    seed_offset: int = 0,
+    seed_offset: int | None = None,
     exp_id: str = "",
     role: str = "candidate",
+    heartbeat_fn: Callable[[], None] | None = None,
+    heartbeat_every: int = 25,
 ) -> dict[str, Any]:
-    """Train and evaluate an `EverEvoGraph` from fresh weights on Evo10's balanced masked stream."""
+    """Train and evaluate an `EverEvoGraph` from fresh weights using the exact reference scorer."""
     t0 = time.monotonic()
-    device = torch.device(device_str if (device_str == "cpu" or torch.cuda.is_available()) else "cpu")
+    device = _resolve_strict_device(device_str)
+
+    # Resolve & strictly validate disjoint Ever_Evo seed namespace BEFORE instantiating ANY worlds!
+    eff_seed_offset = (
+        allocate_ever_evo_seed_offset(split, slot_index=0)
+        if (seed_offset is None or int(seed_offset) == 0)
+        else int(seed_offset)
+    )
+    seed_check = validate_derived_seeds_disjoint(split, eff_seed_offset)
 
     # Verify graph statically before compiling
     v_rep = verify_graph_v1(
@@ -213,6 +309,7 @@ def run_ever_evo_trial(
             "exp_id": exp_id or f"ee_{graph.canonical_hash[:10]}_s{seed}",
             "arch_id": f"EE_{graph.canonical_hash[:12]}",
             "canonical_hash": graph.canonical_hash,
+            "role": role,
             "seed": int(seed),
             "stable": False,
             "abort_reason": f"invalid_graph:{v_rep['errors']}",
@@ -221,13 +318,21 @@ def run_ever_evo_trial(
             "cost": {},
         }
 
-    # Build/load deterministic training stream + eval suites (strictly fresh weights!)
-    batches_cpu, wids_cpu, masks_cpu, train_pack, stream_hash = build_or_load_stream_v10(
-        stream_cache_dir, seed=int(seed), steps=int(steps), batch_size=int(batch_size), arena_mix=arena_mix,
-    )
+    # Race-safe stream cache build/load; supports tiny smoke batch_size (<32) by slicing a 32-row stream cleanly!
+    req_bs = max(1, int(batch_size))
+    stream_bs = max(32, ((req_bs + 15) // 16) * 16)
+    lock_key = f"s{int(seed)}_st{int(steps)}_bs{stream_bs}_{arena_mix}"
+    with _stream_cache_file_lock(Path(stream_cache_dir), lock_key):
+        batches_cpu, wids_cpu, masks_cpu, train_pack, stream_hash = build_or_load_stream_v10(
+            Path(stream_cache_dir), seed=int(seed), steps=int(steps), batch_size=int(stream_bs), arena_mix=arena_mix,
+        )
+    if req_bs < stream_bs:
+        batches_cpu = batches_cpu[:, :req_bs]
+        wids_cpu = wids_cpu[:, :req_bs]
+        masks_cpu = masks_cpu[:, :req_bs]
     train_store = train_pack.to_device(device)
 
-    eval_bundle, legacy_suite = _get_cached_eval_suites(split, eval_n, seed_offset, include_4mb, arena_mix)
+    eval_bundle, legacy_suite = _get_cached_eval_suites(split, eval_n, eff_seed_offset, include_4mb, arena_mix)
     know_store = eval_bundle["pack"].to_device(device)
 
     net = CompiledEverEvoModel(graph, seed=int(seed)).to(device)
@@ -248,6 +353,8 @@ def run_ever_evo_trial(
     lr_sched = make_lr_schedule_v4(int(steps), lr_peak, torch.device("cpu"))
     net.train()
     for st in range(1, int(steps) + 1):
+        if heartbeat_fn is not None and (st == 1 or (st % max(1, int(heartbeat_every)) == 0)):
+            heartbeat_fn()
         lr_now = float(lr_sched[st - 1].item())
         for pg in opt.param_groups:
             pg["lr"] = lr_now
@@ -294,20 +401,36 @@ def run_ever_evo_trial(
             "abort_reason": abort_reason,
             "steps_done": steps_done,
             "seconds": round(time.monotonic() - t0, 4),
+            "protocol": {
+                "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION,
+                "arena_version": ARENA_V10_VERSION,
+                "split": split,
+                "seed_offset": eff_seed_offset,
+                "stream_hash": stream_hash,
+            },
             "metrics": {"init_loss": init_loss, "final_loss": final_loss},
-            "cost": {"parameters": tot_params, "state_floats": net.total_state_floats, "tokens_per_second": round(tps, 2)},
+            "cost": {"parameters": tot_params, "total_state_floats": net.total_state_floats, "tokens_per_second": round(tps, 2)},
         }
 
-    # --- Full Multi-Axis & Causal Evaluation ---
+    # --- Full Multi-Axis Reference Scorer & Causal Evaluation ---
     net.eval()
-    leg_metrics, max_psi_leg = _eval_legacy_suite_compact(net, legacy_suite, device, batch_size=min(64, max(8, B)))
+    if heartbeat_fn is not None:
+        heartbeat_fn()
+    leg_metrics, leg_tel = _eval_legacy_suite_compact(net, legacy_suite, device, batch_size=min(64, max(8, B)))
     leg_axes = score_axes_v5(leg_metrics, arena_mix=arena_mix)
 
     k_acc, k_tel = evaluate_knowledge_suite_v9(
         net, eval_bundle["suite"], know_store, device, batch_size=min(64, max(8, B)), tasks=KNOWLEDGE_TASKS_V9
     )
-    max_psi = max(max_psi_leg, float(k_tel.get("max_abs_psi", 0.0)))
-    if not math.isfinite(max_psi) or max_psi >= 200.0:
+
+    leg_nonfin = bool(leg_tel.get("nonfinite_state", False) or leg_tel.get("nonfinite_logits", False))
+    know_nonfin = bool(k_tel.get("nonfinite", False))
+    max_psi_leg = float(leg_tel.get("max_abs_psi", 0.0))
+    max_psi_know = float(k_tel.get("max_abs_psi", 0.0))
+    max_psi = float("nan") if (not math.isfinite(max_psi_leg) or not math.isfinite(max_psi_know)) else max(max_psi_leg, max_psi_know)
+
+    if leg_nonfin or know_nonfin or (not math.isfinite(max_psi)) or max_psi >= 200.0:
+        reason = "eval_nonfinite" if (leg_nonfin or know_nonfin or not math.isfinite(max_psi)) else "eval_state_blowup"
         return {
             "exp_id": exp_id or f"ee_{graph.canonical_hash[:10]}_s{seed}",
             "arch_id": f"EE_{graph.canonical_hash[:12]}",
@@ -315,11 +438,22 @@ def run_ever_evo_trial(
             "role": role,
             "seed": int(seed),
             "stable": False,
-            "abort_reason": "eval_state_blowup",
+            "abort_reason": reason,
             "steps_done": steps_done,
             "seconds": round(time.monotonic() - t0, 4),
-            "metrics": {"max_abs_psi": float(max_psi) if math.isfinite(max_psi) else 999.0},
-            "cost": {"parameters": tot_params, "state_floats": net.total_state_floats, "tokens_per_second": round(tps, 2)},
+            "protocol": {
+                "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION,
+                "arena_version": ARENA_V10_VERSION,
+                "split": split,
+                "seed_offset": eff_seed_offset,
+                "stream_hash": stream_hash,
+            },
+            "metrics": {
+                "max_abs_psi": float(max_psi) if math.isfinite(max_psi) else 999.0,
+                "legacy_nonfinite": leg_nonfin,
+                "knowledge_nonfinite": know_nonfin,
+            },
+            "cost": {"parameters": tot_params, "total_state_floats": net.total_state_floats, "tokens_per_second": round(tps, 2)},
         }
 
     direct_split = eval_direct_store_vs_inline_v10(net, eval_bundle["suite"], know_store, device)
@@ -335,6 +469,18 @@ def run_ever_evo_trial(
     b1_ms = _measure_batch1_decode_ms(net, know_store, device)
     total_sec = max(1e-6, time.monotonic() - t0)
 
+    # Record ALL individual task scores cleanly!
+    legacy_task_scores = {
+        tname: {
+            "accuracy": round(float(tv.get("accuracy", 0.0)), 6),
+            "raw64_accuracy": round(float(tv.get("raw64_accuracy", 0.0)), 6),
+            "bpt": round(float(tv.get("bpt", 0.0)), 6),
+            "axis": str(tv.get("axis", "")),
+        }
+        for tname, tv in sorted(leg_metrics.items())
+    }
+    knowledge_task_scores = {tname: round(float(tv), 6) for tname, tv in sorted(k_acc.items())}
+
     return {
         "exp_id": exp_id or f"ee_{graph.canonical_hash[:10]}_s{seed}",
         "arch_id": f"EE_{graph.canonical_hash[:12]}",
@@ -346,14 +492,21 @@ def run_ever_evo_trial(
         "steps_done": steps_done,
         "seconds": round(total_sec, 4),
         "protocol": {
+            "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION,
             "arena_version": ARENA_V10_VERSION,
             "arena_mix": arena_mix,
             "split": split,
+            "seed_offset": eff_seed_offset,
+            "seed_ranges": {
+                "knowledge_range": seed_check["knowledge_range"],
+                "legacy_range": seed_check["legacy_range"],
+            },
             "steps": int(steps),
-            "batch_size": int(batch_size),
+            "batch_size": int(req_bs),
             "eval_n": int(eval_n),
             "precision": "bf16_amp" if use_amp else "fp32",
             "device": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
+            "device_str": str(device),
             "stream_hash": stream_hash,
             "weights_reused": False,
         },
@@ -365,9 +518,13 @@ def run_ever_evo_trial(
             "reasoning": round(float(fit["reasoning"]), 6),
             "memory": round(float(fit["memory"]), 6),
             "adaptability": round(float(fit["adaptability"]), 6),
+            "legacy_task_scores": legacy_task_scores,
+            "knowledge_task_scores": knowledge_task_scores,
             "init_loss": round(init_loss, 5),
             "final_loss": round(final_loss, 5),
             "max_abs_psi": round(float(max_psi), 4),
+            "legacy_nonfinite": leg_nonfin,
+            "knowledge_nonfinite": know_nonfin,
             "direct_split": direct_split,
             "world_swap_probe": swap_probe,
             "hop2_cf_probe": hop2_probe,
@@ -390,8 +547,31 @@ def run_ever_evo_trial(
 
 
 # ---------------------------------------------------------------------------
-# Frozen Validation Batch Decision Engine (General vs Specialist vs Dormant)
+# Air-Tight Frozen Validation Batch Decision Engine (Order-Invariant!)
 # ---------------------------------------------------------------------------
+def _finite_float(val: Any) -> float | None:
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _rows_agree(rows: list[dict[str, Any]]) -> bool:
+    """Check whether duplicate rows for the same (host, seed) carry identical canonical metrics."""
+    if len(rows) <= 1:
+        return True
+    ref_sig = canonical_sha256({
+        "stable": bool(rows[0].get("stable")),
+        "metrics": rows[0].get("metrics", {}),
+    })
+    for r in rows[1:]:
+        sig = canonical_sha256({"stable": bool(r.get("stable")), "metrics": r.get("metrics", {})})
+        if sig != ref_sig:
+            return False
+    return True
+
+
 def evaluate_validation_batch(
     *,
     contract: dict[str, Any],
@@ -399,81 +579,195 @@ def evaluate_validation_batch(
     control_rows: list[dict[str, Any]],
     policy: PromotionPolicy,
 ) -> dict[str, Any]:
-    """Compare matched candidate vs control rows strictly per planned seed & host under a frozen contract.
+    """Order-invariant frozen-contract comparison of matched candidate vs control rows.
 
-    Requires complete planned seeds on BOTH arms; computes paired deltas, stderr, legacy regressions,
-    and decides `validated` (multi-host/multi-family), `specialist` (single-host reproducible gain),
-    or `dormant` (negative, inconclusive, or incomplete).
+    Enforces:
+      - Frozen `contract['promotion_policy']` whenever present (never relaxed by caller!)
+      - Unique planned seeds (`>= min_complete_seeds`)
+      - Order-invariant rejection of conflicting duplicate rows for the same `(host_id, seed)`
+      - Finite metrics, matching roles/hashes/streams when declared, quarantine of `v1_compact` rows
+      - External retrieval gate (`min_swap_both_if_external`) when external reads are required
+      - Independent host AND independent host-family counts (`min_independent_families_general`)
+      - Explicit capacity & throughput delta reporting (params, state floats, tok/s)
     """
-    planned_seeds = [int(s) for s in contract["planned_seeds"]]
-    cand_by_hs: dict[tuple[str, int], dict[str, Any]] = {}
-    ctrl_by_hs: dict[tuple[str, int], dict[str, Any]] = {}
-    for r in candidate_rows:
-        cand_by_hs[(str(r.get("host_id", "host0")), int(r["seed"]))] = r
-    for r in control_rows:
-        ctrl_by_hs[(str(r.get("host_id", "host0")), int(r["seed"]))] = r
+    eff_policy = (
+        PromotionPolicy.from_dict(contract["promotion_policy"])
+        if isinstance(contract.get("promotion_policy"), dict) and contract["promotion_policy"]
+        else policy
+    )
+    raw_seeds = [int(s) for s in (contract.get("planned_seeds") or [])]
+    unique_seeds = sorted(set(raw_seeds))
 
-    hosts = sorted(set(contract.get("target_hosts") or [k[0] for k in cand_by_hs]))
-    per_host: dict[str, dict[str, Any]] = {}
     missing_or_failed: list[str] = []
+    if len(raw_seeds) != len(unique_seeds):
+        missing_or_failed.append(f"invalid_contract:duplicate_planned_seeds:{raw_seeds}")
+    if len(unique_seeds) < int(eff_policy.min_complete_seeds):
+        missing_or_failed.append(f"invalid_contract:insufficient_unique_seeds:{len(unique_seeds)}<{eff_policy.min_complete_seeds}")
+
+    cand_groups: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
+    ctrl_groups: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
+    for r in candidate_rows:
+        cand_groups[(str(r.get("host_id", "host0")), int(r["seed"]))].append(r)
+    for r in control_rows:
+        ctrl_groups[(str(r.get("host_id", "host0")), int(r["seed"]))].append(r)
+
+    hosts = sorted(set(contract.get("target_hosts") or [k[0] for k in cand_groups]))
+    requires_external = bool(contract.get("requires_external_retrieval", True))
+    expected_cand_hash = (contract.get("candidate_graph") or {}).get("canonical_hash")
+    expected_ctrl_hash = (contract.get("control_graph") or {}).get("canonical_hash")
+
+    per_host: dict[str, dict[str, Any]] = {}
     qualifying_hosts: list[str] = []
+    qualifying_families: set[str] = set()
 
     for h in hosts:
         dq_list: list[float] = []
         dleg_list: list[float] = []
         dboth_list: list[float] = []
+        cboth_list: list[float] = []
         flip_list: list[float] = []
-        for sd in planned_seeds:
-            cr = cand_by_hs.get((h, sd))
-            br = ctrl_by_hs.get((h, sd))
-            if cr is None or not cr.get("stable"):
-                missing_or_failed.append(f"cand:{h}:s{sd}")
+        dp_list: list[float] = []
+        ds_list: list[float] = []
+        dtps_list: list[float] = []
+
+        for sd in unique_seeds:
+            c_list = cand_groups.get((h, sd), [])
+            b_list = ctrl_groups.get((h, sd), [])
+
+            if not c_list:
+                missing_or_failed.append(f"missing:cand:{h}:s{sd}")
                 continue
-            if br is None or not br.get("stable"):
-                missing_or_failed.append(f"ctrl:{h}:s{sd}")
+            if not b_list:
+                missing_or_failed.append(f"missing:ctrl:{h}:s{sd}")
                 continue
-            cm, bm = cr["metrics"], br["metrics"]
-            dq_list.append(float(cm.get("quality_q", 0.0)) - float(bm.get("quality_q", 0.0)))
-            dleg_list.append(float(cm.get("evo8_legacy_overall", 0.0)) - float(bm.get("evo8_legacy_overall", 0.0)))
+            if not _rows_agree(c_list):
+                missing_or_failed.append(f"conflicting_duplicate:cand:{h}:s{sd}")
+                continue
+            if not _rows_agree(b_list):
+                missing_or_failed.append(f"conflicting_duplicate:ctrl:{h}:s{sd}")
+                continue
+
+            cr = c_list[0]
+            br = b_list[0]
+            if not cr.get("stable"):
+                missing_or_failed.append(f"unstable:cand:{h}:s{sd}")
+                continue
+            if not br.get("stable"):
+                missing_or_failed.append(f"unstable:ctrl:{h}:s{sd}")
+                continue
+
+            # Protocol quarantine & stream/role/hash consistency checks
+            cp = cr.get("protocol") or {}
+            bp = br.get("protocol") or {}
+            if cp.get("eval_protocol_version") == LEGACY_QUARANTINED_PROTOCOL_VERSION or bp.get("eval_protocol_version") == LEGACY_QUARANTINED_PROTOCOL_VERSION:
+                missing_or_failed.append(f"quarantined_compact_protocol:{h}:s{sd}")
+                continue
+            if cp.get("stream_hash") and bp.get("stream_hash") and cp["stream_hash"] != bp["stream_hash"]:
+                missing_or_failed.append(f"stream_hash_mismatch:{h}:s{sd}")
+                continue
+            if expected_cand_hash and cr.get("canonical_hash") and cr["canonical_hash"] != expected_cand_hash:
+                missing_or_failed.append(f"candidate_hash_mismatch:{h}:s{sd}")
+                continue
+            if expected_ctrl_hash and br.get("canonical_hash") and br["canonical_hash"] != expected_ctrl_hash:
+                missing_or_failed.append(f"control_hash_mismatch:{h}:s{sd}")
+                continue
+            if cr.get("role") and cr["role"] != "candidate":
+                missing_or_failed.append(f"wrong_role:cand:{h}:s{sd}:{cr['role']}")
+                continue
+            if br.get("role") and br["role"] not in ("matched_control", "control"):
+                missing_or_failed.append(f"wrong_role:ctrl:{h}:s{sd}:{br['role']}")
+                continue
+
+            cm = cr.get("metrics") or {}
+            bm = br.get("metrics") or {}
+            cq = _finite_float(cm.get("quality_q"))
+            bq = _finite_float(bm.get("quality_q"))
+            cl = _finite_float(cm.get("evo8_legacy_overall", 0.0))
+            bl = _finite_float(bm.get("evo8_legacy_overall", 0.0))
             c_ws = cm.get("world_swap_probe") or {}
             b_ws = bm.get("world_swap_probe") or {}
-            dboth_list.append(float(c_ws.get("both_correct_frac", 0.0)) - float(b_ws.get("both_correct_frac", 0.0)))
-            flip_list.append(float(c_ws.get("unchanged_incorrect_flip_rate", 0.0)))
+            cboth = _finite_float(c_ws.get("both_correct_frac", 0.0))
+            bboth = _finite_float(b_ws.get("both_correct_frac", 0.0))
+            cflip = _finite_float(c_ws.get("unchanged_incorrect_flip_rate", 0.0))
 
-        complete = len(dq_list) >= max(policy.min_complete_seeds, len(planned_seeds))
+            if None in (cq, bq, cl, bl, cboth, bboth, cflip):
+                missing_or_failed.append(f"nonfinite_metric:{h}:s{sd}")
+                continue
+
+            assert cq is not None and bq is not None and cl is not None and bl is not None
+            assert cboth is not None and bboth is not None and cflip is not None
+            dq_list.append(cq - bq)
+            dleg_list.append(cl - bl)
+            dboth_list.append(cboth - bboth)
+            cboth_list.append(cboth)
+            flip_list.append(cflip)
+
+            ccost = cr.get("cost") or {}
+            bcost = br.get("cost") or {}
+            if ccost.get("parameters") is not None and bcost.get("parameters") is not None:
+                dp_list.append(float(ccost["parameters"]) - float(bcost["parameters"]))
+            if ccost.get("total_state_floats") is not None and bcost.get("total_state_floats") is not None:
+                ds_list.append(float(ccost["total_state_floats"]) - float(bcost["total_state_floats"]))
+            if ccost.get("tokens_per_second") is not None and bcost.get("tokens_per_second") is not None:
+                dtps_list.append(float(ccost["tokens_per_second"]) - float(bcost["tokens_per_second"]))
+
+        complete = (
+            len(unique_seeds) >= int(eff_policy.min_complete_seeds)
+            and len(dq_list) == len(unique_seeds)
+            and not any(h in m for m in missing_or_failed)
+        )
         mean_dq = float(statistics.mean(dq_list)) if dq_list else 0.0
         se_dq = (float(statistics.stdev(dq_list)) / math.sqrt(len(dq_list))) if len(dq_list) >= 2 else 0.0
         mean_dleg = float(statistics.mean(dleg_list)) if dleg_list else 0.0
         mean_dboth = float(statistics.mean(dboth_list)) if dboth_list else 0.0
+        mean_cboth = float(statistics.mean(cboth_list)) if cboth_list else 0.0
         mean_flip = float(statistics.mean(flip_list)) if flip_list else 0.0
 
+        ext_ok = (not requires_external) or (mean_cboth >= float(eff_policy.min_swap_both_if_external))
         passed_host = (
             complete
-            and (mean_dq >= policy.min_primary_delta)
-            and (mean_dleg >= -policy.max_legacy_regression)
-            and (mean_flip <= policy.max_unchanged_flip_rate)
+            and ext_ok
+            and (mean_dq >= float(eff_policy.min_primary_delta))
+            and (mean_dleg >= -float(eff_policy.max_legacy_regression))
+            and (mean_flip <= float(eff_policy.max_unchanged_flip_rate))
         )
+        host_family = HOST_FAMILIES_V1.get(h, h)
         if passed_host:
             qualifying_hosts.append(h)
+            qualifying_families.add(host_family)
 
         per_host[h] = {
+            "host_family": host_family,
             "complete": complete,
             "n_paired_seeds": len(dq_list),
             "paired_delta_q_mean": round(mean_dq, 5),
             "paired_delta_q_stderr": round(se_dq, 5),
             "paired_delta_legacy_mean": round(mean_dleg, 5),
             "paired_delta_swap_both_mean": round(mean_dboth, 5),
+            "cand_swap_both_mean": round(mean_cboth, 5),
+            "external_retrieval_passed": ext_ok,
             "cand_unchanged_flip_mean": round(mean_flip, 5),
+            "capacity_diff": {
+                "delta_params_mean": round(float(statistics.mean(dp_list)), 1) if dp_list else 0.0,
+                "delta_state_floats_mean": round(float(statistics.mean(ds_list)), 1) if ds_list else 0.0,
+                "delta_tps_mean": round(float(statistics.mean(dtps_list)), 1) if dtps_list else 0.0,
+            },
             "passed_host_threshold": passed_host,
         }
 
     if missing_or_failed:
         verdict = "inconclusive_missing_runs"
         target_status = "dormant"
-    elif len(qualifying_hosts) >= policy.min_independent_hosts_general:
+    elif (
+        len(qualifying_hosts) >= int(eff_policy.min_independent_hosts_general)
+        and len(qualifying_families) >= int(eff_policy.min_independent_families_general)
+    ):
         verdict = "validated_general"
         target_status = "validated"
-    elif len(qualifying_hosts) == 1 and per_host[qualifying_hosts[0]]["paired_delta_q_mean"] >= policy.specialist_min_primary_delta:
+    elif (
+        len(qualifying_hosts) >= 1
+        and max(per_host[h]["paired_delta_q_mean"] for h in qualifying_hosts) >= float(eff_policy.specialist_min_primary_delta)
+    ):
         verdict = "validated_specialist"
         target_status = "validated"
     else:
@@ -484,40 +778,69 @@ def evaluate_validation_batch(
         "verdict": verdict,
         "recommended_blueprint_status": target_status,
         "qualifying_hosts": qualifying_hosts,
-        "missing_or_failed_runs": missing_or_failed,
+        "qualifying_families": sorted(qualifying_families),
+        "missing_or_failed_runs": sorted(missing_or_failed),
         "per_host": per_host,
+        "policy_used": eff_policy.to_dict(),
         "contract_sha256": canonical_sha256(contract),
         "decided_utc": utc_now(),
     }
 
 
 # ---------------------------------------------------------------------------
-# Persistent Asynchronous Queue Worker (Crash-Safe, Drainable, Budgeted!)
+# Persistent Asynchronous Fenced Queue Worker (Atomic Commit + Heartbeat!)
 # ---------------------------------------------------------------------------
 class EverEvoQueueRunner:
-    """Pulls compatible jobs from `EverEvoStore`'s persistent queue, executes them, and commits atomically."""
+    """Pulls compatible jobs from `EverEvoStore`, renews fenced leases, and commits results atomically."""
 
-    def __init__(self, store: EverEvoStore, cfg: EverEvoConfig, worker_id: str = "worker_0"):
+    def __init__(
+        self,
+        store: EverEvoStore,
+        cfg: EverEvoConfig,
+        worker_id: str = "worker_0",
+        *,
+        device_str: str = "cpu",
+        physical_gpu_slot: int = -1,
+    ):
         self.store = store
         self.cfg = cfg
         self.worker_id = str(worker_id)
-        self.stream_cache = Path(cfg.workspace_dir) / "stream_cache"
+        self.device_str = str(device_str)
+        self.physical_gpu_slot = int(physical_gpu_slot)
+        self.stream_cache = cfg.stream_cache_dir()
         self.stream_cache.mkdir(parents=True, exist_ok=True)
 
-    def process_one_job(self, *, device_str: str = "cpu", now_epoch: float | None = None) -> dict[str, Any] | None:
+    def process_one_job(
+        self,
+        *,
+        device_str: str | None = None,
+        now_epoch: float | None = None,
+        kinds: tuple[str, ...] | None = ("train_eval", "retime_solo"),
+    ) -> dict[str, Any] | None:
+        eff_dev = str(device_str if device_str is not None else self.device_str)
         job = self.store.lease_next_job(
             self.worker_id,
             lease_ttl_seconds=self.cfg.lease_ttl_seconds,
+            kinds=kinds,
             now_epoch=now_epoch,
+            device_assigned=eff_dev,
+            physical_gpu_slot=self.physical_gpu_slot,
         )
         if job is None:
             return None
 
         jid = job["job_id"]
+        attempt_id = job["attempt_id"]
         pl = job["payload"]
         charge_key = f"job:{jid}"
+        t_job0 = time.monotonic()
+        trial_sec_reported = 0.0
+
+        def _heartbeat() -> None:
+            self.store.renew_lease(jid, self.worker_id, lease_ttl_seconds=self.cfg.lease_ttl_seconds, attempt_id=attempt_id)
+
         try:
-            if job["kind"] == "train_eval":
+            if job["kind"] in ("train_eval", "retime_solo"):
                 g = EverEvoGraph.from_dict(pl["graph"])
                 res = run_ever_evo_trial(
                     g,
@@ -529,66 +852,91 @@ class EverEvoQueueRunner:
                     split=str(pl.get("split", "smoke")),
                     arena_mix=str(pl.get("arena_mix", self.cfg.arena_mix)),
                     lr_peak=float(pl.get("lr_peak", 1.5e-3)),
-                    device_str=device_str,
+                    device_str=eff_dev,
                     include_4mb=bool(pl.get("include_4mb", False)),
-                    seed_offset=int(pl.get("seed_offset", 0)),
+                    seed_offset=pl.get("seed_offset"),
                     exp_id=str(pl.get("exp_id", f"ee:{jid}")),
                     role=str(pl.get("role", "candidate")),
+                    heartbeat_fn=_heartbeat,
                 )
                 res["host_id"] = str(pl.get("host_id", ""))
-                actual_s = float(res.get("seconds", 0.0))
-                committed = self.store.complete_job(jid, self.worker_id, res, actual_gpu_s=actual_s)
-                self.store.settle_budget(charge_key, actual_s)
+                res["device_assigned"] = eff_dev
+                res["physical_gpu_slot"] = self.physical_gpu_slot
+                res["worker_id"] = self.worker_id
+                res["attempt_id"] = attempt_id
+                actual_s = float(res.get("seconds", max(0.0, time.monotonic() - t_job0)))
+                trial_sec_reported = actual_s
+
+                exp_rec = {
+                    "row_key": f"ever_evo:{res['exp_id']}:s{res['seed']}:{pl.get('split', 'smoke')}",
+                    "exp_id": res["exp_id"],
+                    "source_version": "ever_evo",
+                    "arch_id": res["arch_id"],
+                    "canonical_hash": res["canonical_hash"],
+                    "split": str(pl.get("split", "smoke")),
+                    "is_sealed_holdout": False,
+                    "is_fixture": bool(pl.get("is_fixture", False)),
+                    "rung": 2,
+                    "seed": int(res["seed"]),
+                    "stable": bool(res["stable"]),
+                    "quarantined": False,
+                    "abort_reason": str(res.get("abort_reason", "")),
+                    "origin": str(pl.get("origin", "ever_evo_trial")),
+                    "stage": str(pl.get("stage", "trial")),
+                    "gen": int(pl.get("gen", 0)),
+                    "anatomy_class": str(pl.get("host_id", "ever_evo")),
+                    "host_id": str(pl.get("host_id", "")),
+                    "mode": str(pl.get("role", "candidate")),
+                    "parent_ids": list(g.parent_ids),
+                    "root_founders": list(g.root_founders),
+                    "genome": g.to_dict(),
+                    "protocol": res.get("protocol", {}),
+                    "metrics": res.get("metrics", {}),
+                    "cost": res.get("cost", {}),
+                    "cycle_id": str(job.get("cycle_id", "")),
+                    "job_id": jid,
+                }
+
+                # SINGLE ATOMIC TRANSACTION: job completion + experiment insertion + budget settlement!
+                # If ANY step raises (e.g. disk error or injected record_experiment exception), ALL roll back!
+                with self.store.tx() as conn:
+                    committed = self.store.complete_job(
+                        jid, self.worker_id, res, actual_gpu_s=actual_s, attempt_id=attempt_id, _conn=conn
+                    )
+                    if committed:
+                        self.store.record_experiment(exp_rec, _conn=conn)
+                        self.store.settle_budget(charge_key, actual_s, _conn=conn)
+
                 if committed:
-                    self.store.record_experiment({
-                        "row_key": f"ever_evo:{res['exp_id']}:s{res['seed']}:{pl.get('split', 'smoke')}",
-                        "exp_id": res["exp_id"],
-                        "source_version": "ever_evo",
-                        "arch_id": res["arch_id"],
-                        "canonical_hash": res["canonical_hash"],
-                        "split": str(pl.get("split", "smoke")),
-                        "is_sealed_holdout": False,
-                        "is_fixture": bool(pl.get("is_fixture", False)),
-                        "rung": 2,
-                        "seed": int(res["seed"]),
-                        "stable": bool(res["stable"]),
-                        "quarantined": False,
-                        "abort_reason": str(res.get("abort_reason", "")),
-                        "origin": str(pl.get("origin", "ever_evo_trial")),
-                        "stage": str(pl.get("stage", "trial")),
-                        "gen": int(pl.get("gen", 0)),
-                        "anatomy_class": str(pl.get("host_id", "ever_evo")),
-                        "host_id": str(pl.get("host_id", "")),
-                        "mode": str(pl.get("role", "candidate")),
-                        "parent_ids": list(g.parent_ids),
-                        "root_founders": list(g.root_founders),
-                        "genome": g.to_dict(),
-                        "protocol": res.get("protocol", {}),
-                        "metrics": res.get("metrics", {}),
-                        "cost": res.get("cost", {}),
-                        "cycle_id": str(job.get("cycle_id", "")),
-                        "job_id": jid,
-                    })
-                return {"job_id": jid, "status": "completed", "committed": committed, "result": res}
+                    prof_key = f"{eff_dev.split(':')[0]}_d{g.nodes[0].dim}_b{int(pl['batch_size'])}"
+                    self.store.record_hardware_timing(prof_key, actual_s, int(pl["steps"]))
+                return {"job_id": jid, "status": "completed", "committed": committed, "result": res, "device": eff_dev}
             else:
                 raise ValueError(f"Unsupported job kind '{job['kind']}'")
         except Exception as exc:
-            self.store.fail_job(jid, self.worker_id, str(exc), actual_gpu_s=0.0)
-            return {"job_id": jid, "status": "failed", "error": str(exc)}
+            elapsed_s = max(trial_sec_reported, time.monotonic() - t_job0)
+            self.store.fail_job(
+                jid, self.worker_id, str(exc), actual_gpu_s=round(elapsed_s, 4), attempt_id=attempt_id
+            )
+            return {"job_id": jid, "status": "failed", "error": str(exc), "device": eff_dev}
 
-    def drain_all_pending(self, *, device_str: str = "cpu", max_jobs: int = 1000) -> list[dict[str, Any]]:
+    def drain_all_pending(
+        self,
+        *,
+        device_str: str | None = None,
+        max_jobs: int = 1000,
+        kinds: tuple[str, ...] | None = ("train_eval", "retime_solo"),
+    ) -> list[dict[str, Any]]:
         done: list[dict[str, Any]] = []
         for _ in range(max_jobs):
-            r = self.process_one_job(device_str=device_str)
+            r = self.process_one_job(device_str=device_str, kinds=kinds)
             if r is None:
                 break
             done.append(r)
         return done
 
 
-# ---------------------------------------------------------------------------
-# Diverse Population Proposal Mix (Primitive + Component + Mutation + Controls)
-# ---------------------------------------------------------------------------
+# Backwards-compatible entry point delegating directly to the genuine evolutionary generator!
 def build_diverse_exploration_proposals(
     store: EverEvoStore,
     rng: random.Random,
@@ -596,65 +944,13 @@ def build_diverse_exploration_proposals(
     dim: int = 64,
     n_proposals: int = 4,
     policy: CampaignPolicy | None = None,
+    avoid_hashes: set[str] | None = None,
+    host_offset: int = 0,
 ) -> list[dict[str, Any]]:
-    """Generate a diverse mix of primitive-route, component-composition, mutation, and random-control graphs.
-
-    Does NOT require descent from historical winners: always keeps a fresh primitive route possible!
-    """
-    pol = policy or CampaignPolicy()
-    proposals: list[dict[str, Any]] = []
-
-    # 1. Pure primitive route from scratch (live delayed feedback cycle + internal reg_read — NO historical winner needed!)
-    ops_pool = ("gated_add", "convex_lerp", "tanh", "silu", "bilinear", "einstein")
-    op_a = rng.choice(ops_pool)
-    op_b = rng.choice(("tanh", "silu", "rmsnorm", "cos"))
-    prim_g = EverEvoGraph(
-        nodes=(
-            GraphNodeV1(dim=dim, op="input", bound="none", init_mode="zeros"),
-            GraphNodeV1(dim=dim, op="reg_read", bound="rmsnorm", init_mode="zeros", use_pub_bus=True),
-            GraphNodeV1(dim=dim, op=op_a, bound="rmsnorm", init_mode=rng.choice(("zeros", "rand_small"))),
-            GraphNodeV1(dim=dim, op=op_b, bound="rmsnorm", init_mode="zeros"),
-            GraphNodeV1(dim=dim, op="output", bound="rmsnorm", init_mode="zeros"),
-        ),
-        edges=(
-            GraphEdgeV1(0, 1, 0, "linear", 0),
-            GraphEdgeV1(2, 1, 1, "linear", 0),   # recurrent state steers internal reg_read!
-            GraphEdgeV1(0, 2, 0, "linear", 0),
-            GraphEdgeV1(1, 2, 0, "direct", 1),   # retrieved vector enters recurrent state!
-            GraphEdgeV1(2, 2, 1, "direct", 2 if op_a in ("gated_add", "convex_lerp") else 0),
-            GraphEdgeV1(2, 3, 0, "linear", 0),
-            GraphEdgeV1(3, 4, 0, "direct", 0),
-        ),
-        name=f"prim_scratch_{op_a}_{op_b}",
-        root_founders=(f"prim_scratch_{op_a}_{op_b}",),
-        metadata={"strategy": "primitive_scratch"},
+    return build_evolution_proposals(
+        store, rng, dim=dim, n_proposals=n_proposals, policy=policy,
+        avoid_hashes=avoid_hashes, host_offset=host_offset,
     )
-    if verify_graph_v1(prim_g, pol)["valid"]:
-        proposals.append({"strategy": "primitive_scratch", "host_id": "primitive_scratch", "graph": prim_g})
-
-    # 2. Component-based construction using validated/established blueprints from the library!
-    bps = [
-        BlueprintSpec.from_dict(b["spec"])
-        for b in store.list_blueprints(statuses=("established", "validated", "experimental"), include_fixtures=False)
-        if b["kind"] in ("subgraph", "cell")
-    ]
-    if not bps:
-        bps = [b for b in build_seed_blueprint_library(dim=dim) if b.kind in ("subgraph", "cell")]
-    hosts = ("gru_internal_reg", "hilbert_internal_reg", "evo8_d17194ce_internal_reg")
-    for i in range(max(0, n_proposals - len(proposals))):
-        h_id = hosts[i % len(hosts)]
-        base_g = make_internal_register_recurrent_host(h_id, dim=dim)
-        if i % 2 == 0 and bps:
-            bp = rng.choice(bps)
-            cand = insert_component(base_g, bp, attach_src=1, attach_dst=4, as_composite=True)
-            strat = "component_composition"
-        else:
-            cand = duplicate_component(base_g, 1)
-            strat = "structural_mutation"
-        if verify_graph_v1(cand, pol)["valid"]:
-            proposals.append({"strategy": strat, "host_id": h_id, "graph": cand})
-
-    return proposals[:n_proposals]
 
 
 # ---------------------------------------------------------------------------
@@ -671,23 +967,20 @@ def benchmark_gpu_concurrency(
     device_str: str = "cuda",
     out_json: Path | None = None,
 ) -> dict[str, Any]:
-    """Benchmark 1 vs N concurrent training jobs on one GPU (or CPU fallback) on disposable workloads.
-
-    Measures: completed comparable jobs per wall-clock hour, aggregate useful tokens/s, per-job
-    useful tokens/s, peak CUDA memory, failure count, plus a solo re-timing check!
-    """
-    use_cuda = (device_str == "cuda") and torch.cuda.is_available()
-    eff_dev = "cuda" if use_cuda else "cpu"
-    dev_name = torch.cuda.get_device_name(0) if use_cuda else "cpu"
+    """Benchmark 1 vs N concurrent training jobs on one GPU (strict CUDA check, zero silent fallback)."""
+    dev = _resolve_strict_device(device_str)
+    use_cuda = dev.type == "cuda"
+    eff_dev = str(dev)
+    dev_name = torch.cuda.get_device_name(dev) if use_cuda else "cpu"
     g = make_internal_register_recurrent_host("gru_internal_reg", dim=dim)
 
     td = Path(tempfile.mkdtemp(prefix="ever_evo_bench_"))
     stream_dir = td / "stream_cache"
     stream_dir.mkdir(parents=True, exist_ok=True)
-    # Pre-build streams once so stream creation never biases concurrency timing!
     for j_idx in range(jobs_per_level):
         build_or_load_stream_v10(stream_dir, seed=9100 + j_idx, steps=steps, batch_size=batch_size, arena_mix="v5_reasoning")
 
+    bench_seed_off = allocate_ever_evo_seed_offset("smoke", purpose="disposable", slot_index=0)
     results: list[dict[str, Any]] = []
     worker_code = "\n".join([
         "import json, sys, torch",
@@ -697,14 +990,14 @@ def benchmark_gpu_concurrency(
         "from ever_evo.executor import run_ever_evo_trial",
         "cfg = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))",
         "g = EverEvoGraph.from_dict(cfg['graph'])",
-        "if torch.cuda.is_available() and cfg['device'] == 'cuda':",
+        "if torch.cuda.is_available() and cfg['device'].startswith('cuda'):",
         "    torch.cuda.reset_peak_memory_stats()",
         "res = run_ever_evo_trial(",
         "    g, seed=cfg['seed'], steps=cfg['steps'], batch_size=cfg['batch_size'],",
         "    eval_n=cfg['eval_n'], stream_cache_dir=Path(cfg['stream_dir']),",
-        "    split='smoke', device_str=cfg['device'],",
+        "    split='smoke', seed_offset=cfg['seed_offset'], device_str=cfg['device'],",
         ")",
-        "res['peak_cuda_mb'] = round(torch.cuda.max_memory_allocated() / (1024*1024), 2) if (torch.cuda.is_available() and cfg['device'] == 'cuda') else 0.0",
+        "res['peak_cuda_mb'] = round(torch.cuda.max_memory_allocated() / (1024*1024), 2) if (torch.cuda.is_available() and cfg['device'].startswith('cuda')) else 0.0",
         "Path(cfg['out_path']).write_text(json.dumps(res), encoding='utf-8')",
     ])
 
@@ -732,6 +1025,7 @@ def benchmark_gpu_concurrency(
                             "batch_size": int(batch_size),
                             "eval_n": int(eval_n),
                             "stream_dir": str(stream_dir),
+                            "seed_offset": int(bench_seed_off),
                             "device": eff_dev,
                             "out_path": str(out_p),
                         }),
@@ -778,13 +1072,12 @@ def benchmark_gpu_concurrency(
                 "est_slot_idle_frac": round(est_idle_frac, 4),
             })
 
-        # Solo finalist re-timing (exact solo throughput & batch-1 latency!)
         solo_res = run_ever_evo_trial(
             g, seed=9100, steps=steps, batch_size=batch_size, eval_n=eval_n,
-            stream_cache_dir=stream_dir, split="smoke", device_str=eff_dev,
+            stream_cache_dir=stream_dir, split="smoke", seed_offset=bench_seed_off, device_str=eff_dev,
         )
         report = {
-            "benchmark_kind": "disposable_gpu_concurrency_v1",
+            "benchmark_kind": "disposable_gpu_concurrency_v2",
             "device": dev_name,
             "steps": int(steps),
             "batch_size": int(batch_size),

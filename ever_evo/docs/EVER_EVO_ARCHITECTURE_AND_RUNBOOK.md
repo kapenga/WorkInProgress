@@ -1,14 +1,29 @@
 # NM Labs Ever_Evo -- Architecture, Migration Notes, Evidence Trail & Operations Runbook
 
-**Status:** First working permanent evolutionary research infrastructure (`ever_evo_v1`), built in isolated `ever_evo/` paths inside `igma` and packaged standalone in `WorkInProgress/ever_evo/`. **Continuous production launch on 4x H200 and all reserved holdout evaluations remain strictly on hold pending Astra's independent review.** Existing Evo3-Evo10 scripts, live H200 Evo10 discovery, DeepSeek service configuration, and reserved holdouts (`evo8/final_test`, `evo10/transfer_test`, `host_evo6_middle`) were left completely untouched.
+**Status:** Second-pass hardened permanent evolutionary research infrastructure (`ever_evo_v2`, resolving all 9 findings + historical attribution issues from Astra's independent v1 launch review `ever_evo_review.md`), built in isolated `ever_evo/` paths inside `igma` and packaged standalone in `WorkInProgress/ever_evo/`. **Continuous production launch on 4x H200 and all reserved holdout evaluations remain strictly on hold pending Astra's independent v2 re-review.** Existing Evo3-Evo10 scripts, live H200 Evo10 discovery, DeepSeek service configuration, and reserved holdouts (`evo8/final_test`, `evo10/transfer_test`, `host_evo6_middle`) were left completely untouched.
 
 ---
 
-## 1. Source Revisions Verified
+## 1. Source Revisions & Review Fixes Verified
 
-- `igma`: `721f33e` (`neon/hilbert-v28`) base revision prior to Ever_Evo commit
-- `igma-mechanisms`: `ecdf324` (`codex/hilbert-mechanisms`) -- read-only historical docs referenced
-- `WorkInProgress`: `66b4b00` (`main`) base revision prior to Ever_Evo standalone package
+- `igma`: `neon/hilbert-v28` (v1 base `d9c165c` -> v2 hardening commit)
+- `igma-mechanisms`: `ecdf324` (`codex/hilbert-mechanisms`) -- read-only review & unchanged `scripts/check_ever_evo_review.py`
+- `WorkInProgress`: `main` (v1 base `011ccc0` -> v2 standalone package)
+
+### Summary of All 9 Astra Launch-Review Fixes + Historical Attributions
+
+| # | Astra Finding | Ever_Evo v2 Fix & Verification |
+|---|---|---|
+| 1 | Campaign did not evolve its own population | Added `ever_evo/evolution.py`: measured-parent tournament selection (changing winners changes parents under identical RNG seed), persistent quality-diversity niches (`overall`, `fast`, `compact_state`, `retrieval`, per-host specialists), multi-seed confirmation promotion, ancestry founder-share caps (`max_founder_share=0.50`), 10 arity-safe structural mutations (`unique_struct_mutations: 1 -> 99`, `unique: 46 -> 230/300`), unrelated-parent subgraph crossover, eligible library filtering (`observed`/`validated`/`established`, excluding unvalidated `experimental`), executable-graph+contract deduplication, and `source_version="auto"` mining new `ever_evo` results (`motifs: 0 -> 5`) |
+| 2 | 4 GPUs still ran 1 serial worker | Added `ever_evo/scheduler.py` (`MultiDeviceWorkerPool`): explicit local CUDA ordinal binding (`cuda:0..cuda:3` mapped to allowed slots `4,5,6,7`), calibrated `concurrent_jobs_per_gpu`, isolated OS subprocess pool on real CUDA + thread pool on simulated/CPU runs, race-safe stream-cache file locking, dynamic work stealing, separate concurrent review thread honoring `review_trigger_new_evals`/`review_trigger_hours`, solo `retime_solo` (`c=1`), persistent (`--rounds 0`) & bounded modes on the same workers, and strict refusal of silent CUDA->CPU fallback |
+| 3 | Compact evaluator changed `Q` (`12/19` tasks) | Delegated `_eval_legacy_suite_compact` directly to `evo_v4_worker.evaluate_arena_v4`: **`0/19` changed tasks**, exact 17-digit `Q` parity (`0.15798518744139634`), records all individual task scores, propagates sticky legacy + knowledge `nonfinite` flags, and quarantines legacy `ever_evo_eval_v1_compact` rows under `ever_evo_eval_v2_ref_scorer` |
+| 4 | Dev seed schedule reached sealed Evo10 `1,440,000` | Added immutable `EVER_EVO_SEED_NAMESPACES` (`3.1M-10.6M`) + `validate_derived_seeds_disjoint` checked before every instantiation against all protected Evo8/Evo10 ranges (`80k-120k`, `1.2M-2.0M`); rejected `--journal-mode live` + `--researcher-mode scripted`; isolated live vs offline_demo configs, DBs, journals, and stream caches |
+| 5 | Resume, pause & lease handling corrupted records | Persisted exact Python `rng.getstate()` (`mismatched_proposals: 7 -> 0` on `[5]` vs `[1, 4]`), config & manifest hashes, nonterminal-first cycle resume, unique `attempt_id` lease fencing + step heartbeat renewal (`after_stale_fail: leased`, `stale_completion: false`), single-transaction atomic `complete_job + record_experiment + settle_budget` (`row: ["pending"]`, `retried: 1`, `recorded: 1` on injected crash), and strict guard refusing cycle finalization while any expected job is pending/leased (e.g. paused) |
+| 6 | Incomplete budget & promotion guarantees | Per-attempt settled billing (`attempt:{job_id}:a{n}`) charging every failed/retried second, atomic batch reservation priced from rolling measured hardware sec/step, rolling window cap + AI 10% cap + protected >=15% independent exploration floor; frozen contract policy enforcement, unique seed checks, order-invariant duplicate conflict rejection, `min_swap_both_if_external`, `min_independent_families_general`, real multi-host generalization accumulation, and explicit param/state/tps diff reporting |
+| 7 | Nonfunctional `vreg_read` & dropped `bilinear` edge | Rejected unwired `vreg_read` in `verify_graph_v1` & `CompiledEverEvoModel`; enforced `EXECUTABLE_MAX_ARITY_V1` (`bilinear`/`safe_div`/`dot_proj` <= 2, `gated_add`/`convex_lerp` <= 3) after expansion; added `verify_external_register_functional` forced-open 2-world + disabled-control check passing on all 4 hosts & primitive `bilinear` templates |
+| 8 | Live proposer, critic & blueprint identity validation | Supplied explicit `PROPOSAL_SCHEMA_V2`, `CRITIC_SCHEMA_V2`, and `allowed_ops` to live calls; required explicit `verdict == "approve"` with bounded `max_ai_revisions` loop counting all pass tokens; validated inner `blueprint.evidence_ids`, expanded ops/dims (`<= 2048`), and compiled `max_params`; rejected `register_blueprint` hash conflicts (`ValueError`); parsed local-only URLs via `urlparse` (`localhost.invalid` rejected) with redirect handler & HTTP 4xx JSON-mode fallback |
+| 9 | BSP trace was a global cosine replay | Instrumented `_OracleAwareSparseReadV10.forward_read_rich` directly during the actual full-batch eval pass (`records_reported: 21 -> 0` when skip gate is forced closed), aligned donor indices on the full batch, added full output-logit sham check (`sham_max_abs_logit_diff == 0.0`), and separated `intended_two_hop_retrieval` slot counts from aggregate interventions |
+| Attr | Historical attribution mismatches | Recovered exact `86ed1ec5` 3-node min/max/rmsnorm branch (all 5 edges including RMSNorm self-loop & exact etypes/inits) in `bp_subgraph_evo8_minmax_branch_v1`; extracted faithful `bp_cell_evo8_d17194ce_v1` (`gated_add -> cos + linear -> convex_lerp`) for `evo8_d17194ce_internal_reg` and added distinct `evo8_7c608ee3_internal_reg` |
 
 ---
 
@@ -64,9 +79,9 @@ Evidence: [OFFLINE_DEMO_RESEARCH_JOURNAL.md](OFFLINE_DEMO_RESEARCH_JOURNAL.md) a
 
 ---
 
-## 5. Disposable GPU Concurrency Benchmark (RTX 5000 Ada)
+## 5. Disposable GPU Concurrency Benchmark & Production Campaign Timeline (RTX 5000 Ada)
 
-Evidence: [bench_gpu_rtx5000.json](evidence/bench_gpu_rtx5000.json) (`6` comparable jobs/level, `steps=100`, `batch_size=64`, `dim=64`, `gru_internal_reg`).
+Evidence: [bench_gpu_rtx5000.json](evidence/bench_gpu_rtx5000.json) (`6` comparable jobs/level, `steps=100`, `batch_size=64`, `dim=64`, `gru_internal_reg`) and [campaign_timeline_rtx5000_v2.json](evidence/campaign_timeline_rtx5000_v2.json) (bounded 2-round `c=2` production campaign through `scripts/run_ever_evo.py run`).
 
 | Concurrency | Completed / Planned | Failures | Wall Sec | Completed Jobs / Hr | Speedup vs c=1 | Per-Job Useful tok/s | Aggregate Useful tok/s | Peak VRAM / Worker | Est. Slot Idle |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -75,13 +90,19 @@ Evidence: [bench_gpu_rtx5000.json](evidence/bench_gpu_rtx5000.json) (`6` compara
 | `3` | `6 / 6` | `0` | **70.4s** | **306.9** | **`1.98x`** | 10,812 | **32,436** | **115.1 MiB** | **3.8%** |
 
 - **Solo Finalist Re-Timing (`c=1`):** `21,560 tok/s` (`16,254 useful tok/s`), `1.360 ms/tok` batch-1 decode latency.
-- **Operational Takeaway:** Running `2-3` concurrent jobs per GPU nearly doubles completed jobs/hour (`1.70x-1.98x`) at only `115 MiB` VRAM/worker with `0` failures, while solo re-timing preserves clean throughput and batch-1 latency comparisons. Repeat `bench-gpu` on the H200 node with disposable workloads before locking H200 production concurrency.
+- **v2 Production Campaign Timeline (`campaign_timeline_rtx5000_v2.json`, `c=2` isolated subprocess pool on RTX 5000 Ada):**
+  - `9/9` jobs completed cleanly across `worker_gpu0_c0` and `worker_gpu0_c1` (`pool_mode="subprocess_pool"`, `0` stream-cache races, `0` failures).
+  - Executed proposal mix: `primitive_scratch=2`, `structural_mutation=4`, `component_composition=1`, `unrelated_crossover=1`, `multiseed_confirmation=1` (automatically promoting Round-1 leader `dd06363e` to missing seed `6102` in Round 2, with Round 2 hardware-measured pricing updating dynamically from `1.0s` to `9.228s` vs `6.4-11.2s` actual!).
+- **Operational Takeaway:** Running `2-3` concurrent jobs per GPU nearly doubles completed jobs/hour (`1.70x-1.98x`) at only `115 MiB` VRAM/worker with `0` failures, while solo re-timing preserves clean throughput and batch-1 latency comparisons. Repeat `bench-gpu` and a disposable 4-GPU campaign timeline on the H200 node before locking H200 production concurrency.
 
 ---
 
 ## 6. Concrete First Scientific Question: `d17194ce` Query-Only `a_state` Causal Feedback Probe
 
-Evidence: [feedback_probe_d17194ce_1800_rtx5000.json](evidence/feedback_probe_d17194ce_1800_rtx5000.json) (`1,800` steps, `batch_size=128`, Evo10 production `build_worker_optimizer_v9` + `lr_peak`, `2` fresh disposable seeds `6301`/`6302`, `eval_n=64`) and earlier optimizer-sensitivity run [feedback_probe_rtx5000.json](evidence/feedback_probe_rtx5000.json) (`1,200` steps, plain AdamW `lr=1.5e-3`, plus `host_evo8_7c608ee3` transplant check).
+Evidence:
+- **Aggregate causal intervention evidence (`1,800` steps, RTX 5000 Ada):** [feedback_probe_d17194ce_1800_rtx5000.json](evidence/feedback_probe_d17194ce_1800_rtx5000.json) (`batch_size=128`, Evo10 production `build_worker_optimizer_v9` + `lr_peak`, `2` fresh disposable seeds `6301`/`6302`, `eval_n=64`; note: per-token slot trace in that v1 file used the v1 global-cosine diagnostic; only aggregate causal intervention drops are interpreted from the v1 file).
+- **v2 true in-evaluation BSP trace & full logit-sham verification (RTX 5000 Ada):** [feedback_probe_v2_ineval_rtx5000.json](evidence/feedback_probe_v2_ineval_rtx5000.json) (`steps=20`, `eval_n=16`, `sham_max_abs_logit_diff = 0.0`, full-batch aligned donor indices, actual gathered pages & leaf softmax weights, `0` records reported when reads are skipped, separated `slot_level_trace_interpretation` with `intended_two_hop_retrieval` counts). Full 1,800-step v2 in-eval intended-slot counting on fresh disposable prompts should be run on H200 (or from saved H200 Evo10 checkpoints) after review.
+- **Earlier optimizer-sensitivity run (`1,200` steps, plain AdamW + `7c608ee3` transplant):** [feedback_probe_rtx5000.json](evidence/feedback_probe_rtx5000.json).
 
 Surgical intervention (`patch_query_a_state_only`): intervenes **ONLY** on the `a_state` slice (`[vocab_size:]`) entering `model.q_state_proj[0]` while keeping `softmax(host_logits)`, recurrent `a_state` updates, and `read_out_head` unaltered. On both seeds, **`sham == intact` to exact `0.00%`** across every metric (`sham_sanity_exact_zero=True`).
 
