@@ -68,7 +68,7 @@ esac
 echo "[EVO-V10] PY=$PY_BIN | mode=$RUN_MODE | GPUs=$CUDA_VISIBLE_DEVICES | out=$OUT_DIR | steps=$STEPS | long=$LONG_STEPS | evo_rounds=$EVO_ROUNDS"
 
 # Fast preflight checks (4-host parity, recurrence cycles, 2-hop CF, 65k 4MiB oracle, vector-register & watchdog)
-"$PY_BIN" -m unittest tests/test_hilbert_evolution_v10.py tests/test_evo10_vector_register.py -v
+"$PY_BIN" -u -m unittest tests/test_hilbert_evolution_v10.py tests/test_evo10_vector_register.py -v
 
 "$PY_BIN" -u scripts/run_evo10_nmlabs.py \
   --run-dir "$OUT_DIR" \
