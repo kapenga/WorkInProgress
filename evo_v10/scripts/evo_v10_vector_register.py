@@ -198,12 +198,13 @@ class VectorTableStorePack:
         occ = (tp.abs().sum(dim=-1, keepdim=True) > 1e-3).float()
         page_tbl = (tp.sum(dim=2) / occ.sum(dim=2).clamp_min(1.0)).contiguous()
         page_tbl.requires_grad_(False)
+        page_summary_b = int(page_tbl[0].numel() * page_tbl.element_size())
         return DeviceVectorTableStore(
             table=t,
             codec=self.codec,
             logical_facts_per_world=list(self.logical_facts_per_world),
             payload_bytes=int(self.payload_bytes),
-            index_overhead_bytes=int(self.index_overhead_bytes),
+            index_overhead_bytes=page_summary_b,
             page_table=page_tbl,
         )
 
@@ -227,6 +228,13 @@ class DeviceVectorTableStore:
             W_cols = VREG_D // n_groups
             self._pg_cache[n_groups] = self.table.view(W_s, 64, 64, n_groups, W_cols).permute(0, 3, 1, 2, 4).contiguous()
         return self._pg_cache[n_groups]
+
+    def reordered_layout_bytes_per_world(self, n_groups: int) -> int:
+        if self._pg_cache and n_groups in self._pg_cache:
+            t_pg = self._pg_cache[n_groups]
+            if t_pg.data_ptr() != self.table.data_ptr():
+                return int(t_pg[0].numel() * t_pg.element_size())
+        return 0
 
     @property
     def logical_bytes(self) -> int:
@@ -381,11 +389,15 @@ class VectorTableReadV10(nn.Module):
         return tot
 
     def compute_u_fp32(self, x: torch.Tensor) -> torch.Tensor:
-        """Compute continuous FP32 row coordinates `u in [0, 4095]` of shape `[..., G]` (scalar_interp mode)."""
+        """Compute continuous FP32 row coordinates `u in [0, 4095]` of shape `[..., G]` (scalar_interp mode).
+
+        Scales pooled group pre-activations by `sqrt(group_width)` so initial address variance is matched
+        across all grouping granularities `G in {1, 2, ..., 256}`!
+        """
         assert self.addr_head is not None, "compute_u_fp32 is only for scalar_interp mode"
         with torch.amp.autocast("cuda", enabled=False):
             q_raw = self.addr_head(x.float())  # [..., 256]
-            q_g = q_raw.view(*q_raw.shape[:-1], self.n_groups, self.group_width).mean(dim=-1)
+            q_g = q_raw.view(*q_raw.shape[:-1], self.n_groups, self.group_width).mean(dim=-1) * math.sqrt(float(self.group_width))
             return 4095.0 * torch.sigmoid(q_g)
 
     def compute_hier_logits_fp32(self, x_flat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -579,7 +591,8 @@ def _compute_direct_vreg_oracle_targets(
     world_ids: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """EVAL-ONLY helper: on direct store-required prompts (`prev[t]==EQ` and `prev[t-3] in (Q, CONFLICT_Q)`),
-    returns the exact literal row `R[w, row_idx(e, r, slot=0), :]` (and checks slot 1 on conflicts!).
+    resolves ALL 8 slots `(ent, rel, slot=0..7)` by the exact public authority rule (`oracle_resolve_vreg_query_v10`),
+    returning the winning slot's literal stored row (or an encoded TOK_UNK row on ties/missing keys).
     NEVER used during training or evolutionary selection!"""
     B, T_tot = prev_hist.shape
     T = T_tot - 3
@@ -596,6 +609,7 @@ def _compute_direct_vreg_oracle_targets(
         return ora_vec, ora_mask
     W_store = int(vec_store.table.shape[0])
     codec = vec_store.codec
+    tbl_cpu = vec_store.table.detach().cpu().numpy()
     for idx_i in range(nz.shape[0]):
         b = int(nz[idx_i, 0].item())
         t = int(nz[idx_i, 1].item())
@@ -604,8 +618,28 @@ def _compute_direct_vreg_oracle_targets(
             continue
         ent_t = int(p2[b, t].item())
         rel_t = int(p1[b, t].item())
-        r0 = vreg_row_index_v10(ent_t, rel_t, slot=0, codec=codec)
-        ora_vec[b, t] = vec_store.table[wi, r0]
+        recs: list[tuple[int, int, int]] = []  # (val_tok, authority, ridx)
+        for sl in range(8):
+            ridx = vreg_row_index_v10(ent_t, rel_t, slot=sl, codec=codec)
+            ok, vt, au = decode_vreg_row_oracle_v10(tbl_cpu[wi, ridx])
+            if ok:
+                recs.append((vt, au, ridx))
+        if recs:
+            max_au = max(au for _, au, _ in recs)
+            top = [(vt, ridx) for vt, au, ridx in recs if au == max_au]
+            top_vals = sorted({vt for vt, _ in top})
+            if len(top_vals) == 1:
+                ora_vec[b, t] = vec_store.table[wi, top[0][1]]
+            else:
+                ora_vec[b, t] = torch.as_tensor(
+                    encode_vreg_row_v10(ent_t, rel_t, TOK_UNK, authority=max_au, slot_idx=0, valid=1.0),
+                    device=device, dtype=torch.float32,
+                )
+        else:
+            ora_vec[b, t] = torch.as_tensor(
+                encode_vreg_row_v10(ent_t, rel_t, TOK_UNK, authority=1, slot_idx=0, valid=1.0),
+                device=device, dtype=torch.float32,
+            )
         ora_mask[b, t] = True
     return ora_vec, ora_mask
 
@@ -708,15 +742,17 @@ class Evo10VectorHostedModel(nn.Module):
         self.native_state_floats = int(hspec["native_state_floats"])
         self.total_state_floats = self.native_state_floats
         self.adapter_state_floats = int(vgene.adapter_state_floats)
+        self.default_force_fp32 = bool(hspec.get("force_fp32", False))
         self.scratch_state_floats = 0
         self.scratch_state_bytes = 0
-        self.combined_live_state_bytes = (self.native_state_floats + self.adapter_state_floats) * 4
 
         D_a = int(vgene.adapter_dim)
         W_win = int(vgene.query_window)
         self.D_a = D_a
         self.W = W_win
         self.hist_len = max(4, W_win + int(vgene.query_delay_tap))
+        self.tok_hist_state_bytes = int(self.hist_len * 8)
+        self.combined_live_state_bytes = (self.native_state_floats + self.adapter_state_floats) * 4 + self.tok_hist_state_bytes
 
         # Identical world-independent public token bus exposed to BOTH enabled & access_disabled controls!
         bus_tab = torch.zeros((vocab_size + 1, REG_KEY_DIM * 2), dtype=torch.float32)
@@ -811,7 +847,10 @@ class Evo10VectorHostedModel(nn.Module):
     ):
         B, T = tokens.shape
         device = tokens.device
-        eff_disable = self.access_disabled_default if disable_reads is None else bool(disable_reads)
+        # UNCONDITIONAL disabled enforcement + host-boundary precision policy!
+        eff_disable = True if self.access_disabled_default else bool(disable_reads or False)
+        eff_oracle = False if eff_disable else bool(oracle_direct_mode)
+        eff_fp32 = bool(force_fp32 or self.default_force_fp32)
         eff_lookup = self.vgene.lookup_mode if lookup_mode is None else str(lookup_mode)
 
         host_init = None
@@ -824,7 +863,7 @@ class Evo10VectorHostedModel(nn.Module):
                 prev_tok_hist = aux.get("tok_hist")
                 prev_a_state = aux.get("a_state")
 
-        host_kw: dict = {"init_state": host_init, "return_final_state": return_final_state, "return_diag": return_diag, "force_fp32": force_fp32}
+        host_kw: dict = {"init_state": host_init, "return_final_state": return_final_state, "return_diag": return_diag, "force_fp32": eff_fp32}
         if self.host_kind == "genome_v6":
             host_out = self.host.forward_logits(tokens, **host_kw)
         else:
@@ -872,7 +911,7 @@ class Evo10VectorHostedModel(nn.Module):
             bus_delta = self.bus_gate * self.bus_aux_head(h_tok)
 
             ora_vec = ora_mask = None
-            if oracle_direct_mode and (not self.training) and (world_store is not None) and (world_ids is not None):
+            if eff_oracle and (not self.training) and (world_store is not None) and (world_ids is not None):
                 ora_vec, ora_mask = _compute_direct_vreg_oracle_targets(full_prev[:, self.hist_len - 3 :], world_store, world_ids)
 
             host_sig = F.softmax(host_logits.float(), dim=-1)

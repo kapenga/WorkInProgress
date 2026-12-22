@@ -309,6 +309,17 @@ class RegisterInterfaceGeneV10:
         return f"{qs_s}/{rp_s}/R{self.n_reads}/W{self.query_window}/D{self.adapter_dim}"
 
 
+def disabled_control_key_v10(g: RegisterInterfaceGeneV10) -> str:
+    """Canonical key for the EXACT active forward/backward path when `access_disabled=True`.
+
+    When reads are unconditionally disabled (`r_tot == 0`), `read_delta == 0` identically; the ONLY
+    active adapter path affecting logits/gradients is `(query_window, adapter_dim, query_delay_tap)`
+    via `if_tok_emb -> q_tok_proj -> bus_aux_head * bus_gate`. Deduplicate disabled controls ONLY
+    across interfaces sharing this exact key!
+    """
+    return f"DIS10_W{g.query_window}_D{g.adapter_dim}_T{g.query_delay_tap}"
+
+
 def build_initial_panel_v10() -> list[RegisterInterfaceGeneV10]:
     """Exact 8-variant initial panel per host: 2 query sources x 2 return paths x 2 sequential read counts."""
     panel: list[RegisterInterfaceGeneV10] = []
@@ -624,15 +635,17 @@ class Evo10HostedModel(nn.Module):
         self.native_state_floats = int(hspec["native_state_floats"])
         self.total_state_floats = self.native_state_floats  # Native host delay-history budget preserved!
         self.adapter_state_floats = int(interface.adapter_state_floats)
+        self.default_force_fp32 = bool(hspec.get("force_fp32", False))
         self.scratch_state_floats = 0
         self.scratch_state_bytes = 0
-        self.combined_live_state_bytes = (self.native_state_floats + self.adapter_state_floats) * 4
 
         D_a = int(interface.adapter_dim)
         W = int(interface.query_window)
         self.D_a = D_a
         self.W = W
         self.hist_len = max(4, W + int(interface.query_delay_tap))
+        self.tok_hist_state_bytes = int(self.hist_len * 8)  # int64 causal token window buffer
+        self.combined_live_state_bytes = (self.native_state_floats + self.adapter_state_floats) * 4 + self.tok_hist_state_bytes
 
         # World-independent public token bus table (identical across ALL 4 hosts!)
         bus_tab = torch.zeros((vocab_size + 1, REG_KEY_DIM * 2), dtype=torch.float32)
@@ -731,7 +744,11 @@ class Evo10HostedModel(nn.Module):
     ):
         B, T = tokens.shape
         device = tokens.device
-        eff_disable = self.access_disabled_default if disable_reads is None else bool(disable_reads)
+        # UNCONDITIONAL disabled enforcement: an `access_disabled=True` model can NEVER read or inject oracle values!
+        eff_disable = True if self.access_disabled_default else bool(disable_reads or False)
+        eff_oracle = False if eff_disable else bool(oracle_direct_mode)
+        # Host-boundary precision policy: applied uniformly to train, eval, and latency forwards!
+        eff_fp32 = bool(force_fp32 or self.default_force_fp32)
 
         # Unpack native host state + causal adapter auxiliary state (`tok_hist` + optional `a_state`)
         host_init = None
@@ -745,7 +762,7 @@ class Evo10HostedModel(nn.Module):
                 prev_a_state = aux.get("a_state")
 
         # 1) Run native host unmodified! (Exact same causal shift as both GenomeV6 & GenesisGraphV9!)
-        host_kw: dict = {"init_state": host_init, "return_final_state": return_final_state, "return_diag": return_diag, "force_fp32": force_fp32}
+        host_kw: dict = {"init_state": host_init, "return_final_state": return_final_state, "return_diag": return_diag, "force_fp32": eff_fp32}
         if self.host_kind == "genome_v6":
             host_out = self.host.forward_logits(tokens, **host_kw)
         else:
@@ -796,9 +813,9 @@ class Evo10HostedModel(nn.Module):
             # Public-bus auxiliary residual (zero at init because bus_gate == 0.0!)
             bus_delta = self.bus_gate * self.bus_aux_head(h_tok)
 
-            # Optional eval-only Gate 0 direct-prompt oracle targets
+            # Optional eval-only Gate 0 direct-prompt oracle targets (blocked unconditionally when eff_disable!)
             ora_val = ora_mask = None
-            if oracle_direct_mode and (not self.training) and (world_store is not None) and (world_ids is not None):
+            if eff_oracle and (not self.training) and (world_store is not None) and (world_ids is not None):
                 ora_val, ora_mask = _compute_direct_oracle_targets(full_prev[:, self.hist_len - 3 :], world_store, world_ids)
 
             # Compute host causal state summary if `recent_tokens_plus_state`
@@ -906,8 +923,18 @@ def build_evo10_model(
     if mode == "native_unmodified" or mode == "pos_ctrl" or host_id == "pos_ctrl_prod_mixed_reader":
         torch.manual_seed(seed)
         if hspec["host_kind"] == "genome_v6":
-            return build_model_v6(hspec["genome_obj"], seed=seed, device=device)
-        return build_model_v9(hspec["genome_obj"], seed=seed, device=device)
+            net = build_model_v6(hspec["genome_obj"], seed=seed, device=device)
+        else:
+            net = build_model_v9(hspec["genome_obj"], seed=seed, device=device)
+        net.default_force_fp32 = bool(hspec.get("force_fp32", False))
+        if net.default_force_fp32:
+            # Enforce host-boundary FP32 precision uniformly across ALL native forwards (train, eval & latency)!
+            orig_fwd = net.forward_logits
+            def _fp32_fwd(*args, **kwargs):
+                kwargs["force_fp32"] = True
+                return orig_fwd(*args, **kwargs)
+            net.forward_logits = _fp32_fwd  # type: ignore[method-assign]
+        return net
 
     if interface is None:
         interface = RegisterInterfaceGeneV10()

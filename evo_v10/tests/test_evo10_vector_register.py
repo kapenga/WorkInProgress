@@ -94,11 +94,12 @@ class Evo10VectorRegisterTests(unittest.TestCase):
                 mod.skip_head.bias.fill_(20.0)  # r_prob ~ 1.0
 
                 # Test explicit interior fractional coordinates & exact endpoints (0 and 4095!)
+                # Divide by sqrt(W) to match variance-normalized group pooling!
                 q_vals = torch.linspace(-2.5, 2.5, g)
                 if g >= 2:
                     q_vals[0] = -40.0   # hits row 0 exactly
                     q_vals[-1] = 40.0   # hits row 4095 exactly
-                mod.addr_head.bias.copy_(q_vals.repeat_interleave(W))
+                mod.addr_head.bias.copy_((q_vals / math.sqrt(float(W))).repeat_interleave(W))
 
                 x = torch.zeros((2, 3, 32), dtype=torch.float32)
                 st_interp: dict = {}
@@ -146,7 +147,7 @@ class Evo10VectorRegisterTests(unittest.TestCase):
                 mod_fd.addr_head.weight.zero_()
                 # Place u at exact half-integer knot (row 100.5 -> p = 100.5/4095.0), strictly smooth!
                 p_mid = 100.5 / 4095.0
-                q0 = math.log(p_mid / (1.0 - p_mid))
+                q0 = math.log(p_mid / (1.0 - p_mid)) / math.sqrt(float(W))
                 mod_fd.addr_head.bias.fill_(q0)
             x_fd = torch.randn((1, 2, 16), dtype=torch.float32)
             w_fd = torch.tensor([0], dtype=torch.long)
@@ -158,7 +159,7 @@ class Evo10VectorRegisterTests(unittest.TestCase):
             loss0.backward()
             an_grad = mod_fd.addr_head.bias.grad.detach().clone()
 
-            eps = 5e-4 * (VREG_D // g)
+            eps = 5e-4 * math.sqrt(float(W))
             for idx_check in (0, VREG_D // 2, VREG_D - 1):
                 with torch.no_grad():
                     orig = float(mod_fd.addr_head.bias[idx_check].item())
@@ -321,6 +322,46 @@ class Evo10VectorRegisterTests(unittest.TestCase):
             self.assertGreater(float(m.read1.off_basis.weight.grad.abs().max().item()), 0.0)
         self.assertEqual(p_tot[256], p_tot[16])
         self.assertEqual(p_tot[16], p_tot[1])
+
+    def test_vector_oracle_multi_slot_resolution_variance_matched_init_and_honest_index_accounting(self) -> None:
+        from evo_v10_worlds import build_knowledge_suite_v10
+        from evo_v10_vector_register import _compute_direct_vreg_oracle_targets, decode_vreg_row_oracle_v10
+
+        eb = build_knowledge_suite_v10(split="smoke", n_per_task=64, seed_offset=0)
+        direct = eb["suite"]["know_direct"]
+        tokens = torch.as_tensor(direct["tokens"], dtype=torch.long)
+        wids = torch.as_tensor(direct["world_ids"], dtype=torch.long)
+        prev = torch.cat([torch.full((len(tokens), 4), 64, dtype=torch.long), tokens[:, :-1]], dim=1)
+
+        # 1) Multi-slot oracle MUST achieve 0 wrong injected targets across ALL store-required prompts on BOTH codecs!
+        for codec in ("vreg_v1_struct", "vreg_v1_perm"):
+            vec = build_vector_table_from_worlds_v10(eb["worlds"], codec=codec).to_device(torch.device("cpu"))
+            self.assertEqual(vec.index_bytes, 65536)
+            _ = vec.get_table_pg(16)
+            self.assertEqual(vec.reordered_layout_bytes_per_world(16), VREG_STORE_BYTES)
+            vals, _ = _compute_direct_vreg_oracle_targets(prev, vec, wids)
+            wrong = 0
+            for i in np.flatnonzero(direct["needs_store"]):
+                t = int(np.argmax(direct["mask"][i]))
+                ok, ans, _ = decode_vreg_row_oracle_v10(vals[i, t].numpy())
+                wrong += int((not ok) or ans != int(tokens[i, t].item()))
+            self.assertEqual(wrong, 0, msg=f"Vector oracle injected wrong targets on {codec}: {wrong}")
+
+        # 2) Variance-matched address pooling keeps initial std matched across G=1, 16, 256!
+        vec_s = build_vector_table_from_worlds_v10(eb["worlds"], codec="vreg_v1_struct").to_device(torch.device("cpu"))
+        stds = {}
+        for g in (1, 16, 256):
+            m = Evo10VectorHostedModel("host_evo8_d17194ce", VectorRegisterGeneV10(n_groups=g), seed=4201).eval()
+            with torch.no_grad():
+                u = m.read1.compute_u_fp32(torch.randn(128, 128))
+            stds[g] = float(u.std().item())
+        self.assertLess(max(stds.values()) / max(1e-6, min(stds.values())), 1.35, msg=f"Unmatched init stds: {stds}")
+
+        # 3) Unconditional disabled enforcement on Evo10VectorHostedModel
+        m_dis = Evo10VectorHostedModel("host_evo8_d17194ce", VectorRegisterGeneV10(n_groups=16), seed=4201, access_disabled=True).eval()
+        with torch.no_grad():
+            _, diag = m_dis.forward_logits(tokens[:4], world_store=vec_s, world_ids=wids[:4], disable_reads=False, oracle_direct_mode=True, return_diag=True)
+        self.assertEqual(diag["reg_stats"].get("physical_reads", 0), 0)
 
 
 if __name__ == "__main__":

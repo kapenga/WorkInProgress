@@ -193,16 +193,20 @@ class Evo10NMLabsTests(unittest.TestCase):
         self.assertGreater(ds_init["n_store_required"], 0)
         self.assertGreater(ds_init["n_inline"], 0)
 
-        # 2) Matched memory interventions: when adapter gates are zeroed (adapter has 0 effect), adapter_swap_drop == 0.0
-        #    AND joint_swap_drop == delay_swap_drop EXACTLY (identical task list, masks, permutations & averaging!)
+        # 2) Matched memory interventions: when adapter gates are zeroed (adapter has 0 effect), adapter_swap_drop == 0.0,
+        #    tok_hist_swap_drop == 0.0, AND joint_swap_drop == delay_swap_drop EXACTLY across >= 6 real legacy tasks!
         m.zero_adapter_gates_()
         leg_sm = build_eval_suite_v5(final=False, n_per_task=8, arena_mix="v5_reasoning", seed_offset=compute_legacy_eval_offset_v10("smoke", False, 0))
-        mp = eval_memory_interventions_v10(m, leg_sm, torch.device("cpu"), max_rows=8)
-        self.assertEqual(mp["intervention_scope"], "matched_equal_task_delay_adapter_joint")
+        mp = eval_memory_interventions_v10(m, leg_sm, torch.device("cpu"), max_rows=8, know_suite=eb["suite"], know_store_dev=store)
+        self.assertEqual(mp["intervention_scope"], "matched_equal_task_delay_adapter_tokhist_joint")
+        self.assertGreaterEqual(mp["n_matched_tasks"], 6)
         self.assertEqual(mp["adapter_swap_drop"], 0.0)
         self.assertEqual(mp["adapter_zero_drop"], 0.0)
+        self.assertEqual(mp["tok_hist_swap_drop"], 0.0)
+        self.assertEqual(mp["tok_hist_zero_drop"], 0.0)
         self.assertEqual(mp["joint_swap_drop"], mp["delay_swap_drop"])
         self.assertEqual(mp["joint_zero_drop"], mp["delay_zero_drop"])
+        self.assertIsNotNone(mp["store_prefix_adapter_probe"])
 
     def test_progress_watchdog_long_progressing_stuck_peer_and_stale_reset(self) -> None:
         """Verifies all 4 Astra watchdog cases (`evo9_v3_review.md`):
@@ -329,6 +333,130 @@ for j in jobs:
             self.assertTrue(all(ord(c) < 128 for c in txt), "Non-ASCII character found in watch_evo_v10 output!")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_astra_audit_regressions_balanced_stream_paired_keys_disabled_reads_and_planner_recovery(self) -> None:
+        """Regression suite for every finding in Astra's independent Evo10 review (`evo10_review.md`):
+          0) Balanced training worlds across ALL 32 worlds & all domains (first-8 share ~0.25, 0 missing worlds).
+          1) Exact shared distractors & identical keys/indices across paired A/B stores + 100% 2-hop oracle across 32 worlds.
+          2) Unconditional `access_disabled` enforcement (0 physical reads even if `disable_reads=False` or `oracle=True`).
+          3) Deterministic round-2 restart invariance (0/24 changed), strict failed-control gate (blocks TEST & done=False),
+             `--stop-after-discovery`, and matched disabled controls for BOTH transfer winner & runner-up!
+        """
+        from unittest.mock import patch
+        import numpy as np
+        import evo_v10_worlds as worlds_mod
+        import evo_v10_worker as worker_mod
+        import run_evo10_nmlabs as planner_mod
+
+        # 0) Balanced 32-world training stream (stubbing only unrelated legacy filler)
+        def _blank_leg(*a, steps, batch_size, **kw):
+            return np.zeros((steps, batch_size, 64), dtype=np.int16), "leg_stub", None
+
+        with tempfile.TemporaryDirectory(prefix="evo10_bal_") as td, patch.object(worlds_mod, "build_or_load_stream_v5", _blank_leg):
+            batch, wids, _, _, _ = worlds_mod.build_or_load_stream_v10(Path(td), 4201, 400, 128)
+            used = wids[wids >= 0]
+            counts = np.bincount(used, minlength=32)
+            self.assertGreater(int(counts.min()), 0, msg=f"Missing worlds in balanced stream: {counts.tolist()}")
+            first8 = float((used < 8).mean())
+            self.assertGreater(first8, 0.20)
+            self.assertLess(first8, 0.30)
+            for marker in (worlds_mod.TOK_HOP2, worlds_mod.TOK_CONFLICT_Q):
+                sub_w = wids[(batch[:, :, 1] == marker) & (wids >= 0)]
+                self.assertGreater(int(np.bincount(sub_w, minlength=32).min()), 0, msg=f"Domain {marker} missed worlds!")
+
+        # 1) Identical paired keys across direct swap + hop1 + hop2 AND 100% 2-hop oracle across dev + 32 worlds!
+        eb_sm = build_knowledge_suite_v10(split="smoke", n_per_task=64, seed_offset=0)
+        self.assertEqual(len(eb_sm["swap_bench_pairs"]), 3)
+        for sp in eb_sm["swap_bench_pairs"]:
+            self.assertTrue(bool(np.array_equal(sp["pack_a"].keys, sp["pack_b"].keys)))
+            self.assertTrue(bool(np.array_equal(sp["pack_a"].l0_keys, sp["pack_b"].l0_keys)))
+        for sd in (worlds_mod.EVO10_SPLIT_BASES["dev"],) + tuple(range(2500000, 2500032)):
+            cf = build_second_hop_counterfactual_v10(sd, n_pairs=64, n_distractors=32)
+            self.assertEqual(cf["hop1_only_cf"]["oracle_a_acc"], 1.0)
+            self.assertEqual(cf["hop1_only_cf"]["oracle_b_acc"], 1.0)
+            self.assertEqual(cf["hop2_only_cf"]["oracle_a_acc"], 1.0)
+            self.assertEqual(cf["hop2_only_cf"]["oracle_b_acc"], 1.0)
+            self.assertTrue(bool(np.array_equal(cf["pack_a"].keys, cf["pack_b_hop1"].keys)))
+            self.assertTrue(bool(np.array_equal(cf["pack_a"].keys, cf["pack_b_hop2"].keys)))
+
+        # 2) Unconditional `access_disabled` enforcement (0 physical reads + identical A/B logits!)
+        g0 = build_initial_panel_v10()[0]
+        net_dis = build_evo10_model("host_evo8_d17194ce", g0, seed=4201, device=torch.device("cpu"), mode="access_disabled").eval()
+        phys_reads: list[int] = []
+        orig_r = net_dis.read1.forward_read_rich
+        def _spy(*a, **kw):
+            tel = {}
+            kw["stats_acc"] = tel
+            res = orig_r(*a, **kw)
+            phys_reads.append(int(tel.get("physical_reads", 0)))
+            return res
+        with patch.object(net_dis.read1, "forward_read_rich", _spy):
+            h2_res = worker_mod.eval_second_hop_counterfactual_v10(net_dis, eb_sm["hop2_cf"], torch.device("cpu"))
+        self.assertEqual(sum(phys_reads), 0, msg=f"Disabled model performed physical reads: {phys_reads}")
+        self.assertEqual(h2_res["hop1_only_cf"]["follow_swap_frac"], 0.0)
+        self.assertEqual(h2_res["hop2_only_cf"]["follow_swap_frac"], 0.0)
+        # Even direct oracle_direct_mode=True + disable_reads=False MUST NOT leak into disabled model!
+        st_a = eb_sm["swap_bench"]["pack_a"].to_device(torch.device("cpu"))
+        st_b = eb_sm["swap_bench"]["pack_b"].to_device(torch.device("cpu"))
+        t_sw = torch.as_tensor(eb_sm["swap_bench"]["changed_tokens_a"][:8], dtype=torch.long)
+        w0 = torch.zeros((8,), dtype=torch.long)
+        with torch.no_grad():
+            la = net_dis.forward_logits(t_sw, world_store=st_a, world_ids=w0, disable_reads=False, oracle_direct_mode=True)
+            lb = net_dis.forward_logits(t_sw, world_store=st_b, world_ids=w0, disable_reads=False, oracle_direct_mode=True)
+        self.assertEqual(float((la - lb).abs().max().item()), 0.0)
+
+        # 3) Planner restart invariance + strict failed-control gate + BOTH finalists' disabled controls + --stop-after-discovery
+        def _sim_planner(folder: Path, interrupt: bool = False, fail: bool = False, stop_disc: bool = False):
+            stopped = False
+            def _fake_disp(root, tag, jobs, *a, **kw):
+                nonlocal stopped
+                for j in jobs:
+                    if Path(j["path"]).exists():
+                        continue
+                    row = dict(
+                        j, stable=(not fail), knowledge_mean=0.25, evo8_legacy_overall=0.5,
+                        world_swap_probe={"both_correct_frac": 0.5, "unchanged_acc_mean": 0.6},
+                        hop2_cf_probe={"hop1_only_cf": {"both_correct_frac": 0.1}, "hop2_only_cf": {"both_correct_frac": 0.2}},
+                    )
+                    planner_mod.write_json(Path(j["path"]), row)
+                if interrupt and not stopped and tag == "phase2_evo_r01":
+                    stopped = True
+                    raise InterruptedError("simulated crash")
+            argv = ["planner", "--cpu", "--smoke-split", "--run-dir", str(folder), "--long-steps", "0", "--confirm-seeds", "55501", "55502", "--test-seed-offset", "2315790"]
+            if stop_disc:
+                argv.append("--stop-after-discovery")
+            with patch.object(sys, "argv", argv), patch.object(planner_mod, "dispatch_workers_v10", _fake_disp), patch.object(planner_mod, "build_or_load_stream_v10", return_value=None):
+                try:
+                    planner_mod.main()
+                except InterruptedError:
+                    planner_mod.main()
+
+        with tempfile.TemporaryDirectory(prefix="evo10_plan_") as td:
+            d = Path(td)
+            _sim_planner(d / "clean")
+            _sim_planner(d / "resume", interrupt=True)
+            r2_clean = [(j["host_id"], j["mode"], j["interface_id"], j["seed"]) for j in planner_mod.read_json(d / "clean/manifests/phase2_evo_r02.json")]
+            r2_res = [(j["host_id"], j["mode"], j["interface_id"], j["seed"]) for j in planner_mod.read_json(d / "resume/manifests/phase2_evo_r02.json")]
+            self.assertEqual(r2_clean, r2_res, "Restart after round 1 altered round 2 manifest!")
+
+            # Phase 3 schedules matched disabled twins for BOTH winner & runner-up (2 disabled + 2 learned)!
+            p3 = planner_mod.read_json(d / "clean/manifests/phase3_transfer_test.json")
+            p3_dis = {(j["host_id"], j["interface_id"]) for j in p3 if j["mode"] == "access_disabled"}
+            p3_lrn = {(j["host_id"], j["interface_id"]) for j in p3 if j["mode"] == "learned_access"}
+            self.assertEqual(len(p3_lrn), 2)
+            self.assertEqual(p3_dis, p3_lrn)
+
+            # All-failed controls MUST raise RuntimeError, refuse TEST, and keep done=False!
+            with self.assertRaises(RuntimeError):
+                _sim_planner(d / "failed", fail=True)
+            self.assertFalse((d / "failed/manifests/phase3_transfer_test.json").exists())
+            self.assertFalse(planner_mod.read_json(d / "failed/run_state.json")["done"])
+
+            # --stop-after-discovery freezes transfer_manifest.json and stops before TEST!
+            _sim_planner(d / "audit_stop", stop_disc=True)
+            self.assertTrue((d / "audit_stop/transfer_manifest.json").exists())
+            self.assertFalse((d / "audit_stop/manifests/phase3_transfer_test.json").exists())
+            self.assertFalse(planner_mod.read_json(d / "audit_stop/run_state.json")["done"])
 
 
 if __name__ == "__main__":

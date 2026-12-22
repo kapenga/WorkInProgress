@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -44,10 +45,17 @@ from evo_v10_hosts import (
     EVO10_SEARCH_HOSTS,
     RegisterInterfaceGeneV10,
     build_initial_panel_v10,
+    disabled_control_key_v10,
     mutate_interface_v10,
     verify_host_has_feedback_cycle_v10,
 )
 from evo_v10_worlds import ARENA_V10_VERSION, build_or_load_stream_v10
+
+
+def _derive_round_rng_v10(base_seed: int, stage_tag: str, round_idx: int) -> random.Random:
+    """Restart-invariant deterministic per-round RNG (independent of any prior crash/resume!)."""
+    digest = hashlib.sha256(f"{int(base_seed)}:{stage_tag}:{int(round_idx)}".encode("utf-8")).digest()
+    return random.Random(int.from_bytes(digest[:8], "little"))
 
 HERE = Path(__file__).resolve().parent
 WORKER = HERE / "evo_v10_worker.py"
@@ -137,6 +145,7 @@ def _quarantine_row_v10(job: dict, failure_kind: str, reason: str) -> None:
         "interface": job.get("interface"),
         "interface_id": str(job.get("interface_id", job.get("mode", ""))),
         "interface_label": str(job.get("interface_label", job.get("mode", ""))),
+        "disabled_ctrl_key": str(job.get("disabled_ctrl_key", "")),
         "seed": int(job["seed"]),
         "steps": int(job["steps"]),
         "steps_done": 0,
@@ -234,7 +243,8 @@ def dispatch_workers_v10(
             units_by_w = [-1] * len(buckets)
             now0 = time.monotonic()
             last_prog_by_w = [now0] * len(buckets)
-            start_by_w = [now0] * len(buckets)
+            # Per-job hard wall timer (resets whenever a job in the worker bucket completes!)
+            job_start_by_w = [now0] * len(buckets)
 
             for wi, b in enumerate(buckets):
                 if not b:
@@ -277,6 +287,7 @@ def dispatch_workers_v10(
                     if d_w > done_by_w[wi]:
                         done_by_w[wi] = d_w
                         last_prog_by_w[wi] = now_m
+                        job_start_by_w[wi] = now_m
                     if wu > units_by_w[wi]:
                         units_by_w[wi] = wu
                         last_prog_by_w[wi] = now_m
@@ -284,7 +295,7 @@ def dispatch_workers_v10(
                     rc = p.poll()
                     if rc is None:
                         inact = now_m - last_prog_by_w[wi]
-                        wall = now_m - start_by_w[wi]
+                        wall = now_m - job_start_by_w[wi]
                         if inact > inactivity_stall_sec:
                             try:
                                 p.kill()
@@ -408,6 +419,7 @@ def aggregate_complete_v10(rows: list[dict], req_seeds: list[int]) -> tuple[list
             "interface_id": iid,
             "interface_label": rep.get("interface_label", iid),
             "interface": rep.get("interface"),
+            "disabled_ctrl_key": str(rep.get("disabled_ctrl_key") or (disabled_control_key_v10(RegisterInterfaceGeneV10.from_dict(rep["interface"])) if rep.get("interface") else "")),
             "stage": rep.get("stage", "panel"),
             "gen": int(rep.get("gen", 0)),
             "origin": rep.get("origin", "panel"),
@@ -440,31 +452,57 @@ def aggregate_complete_v10(rows: list[dict], req_seeds: list[int]) -> tuple[list
     return confirmed, provisional
 
 
+def _lookup_disabled_legacy_v10(
+    cand: dict,
+    matched_disabled_legacy: float | dict[tuple[str, str], float] | dict[str, float],
+) -> float | None:
+    """Look up the exact matched `access_disabled` legacy baseline. NEVER silently default missing controls to 0.0!"""
+    if isinstance(matched_disabled_legacy, (int, float)):
+        return float(matched_disabled_legacy)
+    h_id = str(cand.get("host_id", ""))
+    dkey = str(cand.get("disabled_ctrl_key", ""))
+    if not dkey and cand.get("interface"):
+        dkey = disabled_control_key_v10(RegisterInterfaceGeneV10.from_dict(cand["interface"]))
+    if (h_id, dkey) in matched_disabled_legacy:
+        return float(matched_disabled_legacy[(h_id, dkey)])  # type: ignore[index]
+    if dkey in matched_disabled_legacy:
+        return float(matched_disabled_legacy[dkey])  # type: ignore[index]
+    if h_id in matched_disabled_legacy:
+        return float(matched_disabled_legacy[h_id])  # type: ignore[index]
+    return None
+
+
 def select_within_host_frontier_v10(
     host_candidates: list[dict],
-    matched_disabled_legacy: float,
+    matched_disabled_legacy: float | dict[tuple[str, str], float] | dict[str, float],
 ) -> list[dict]:
     """Non-dominated behavioral Pareto frontier strictly WITHIN one host!
+    Requires an existing matched `access_disabled` control (missing controls are ineligible, never 0.0!).
     Axes maximized:
       1. Paired `both_correct_frac`
       2. Unchanged-fact accuracy `unchanged_acc_mean`
       3. External task performance `knowledge_mean`
       4. Legacy skill retention `evo8_legacy_overall - matched_disabled_legacy`
     """
-    cands = [c for c in host_candidates if c.get("mode") == "learned_access"]
-    if not cands:
-        return []
-
-    def _vec(c: dict) -> tuple[float, float, float, float]:
+    cands = []
+    vecs: dict[str, tuple[float, float, float, float]] = {}
+    for c in host_candidates:
+        if c.get("mode") != "learned_access":
+            continue
+        dis_leg = _lookup_disabled_legacy_v10(c, matched_disabled_legacy)
+        if dis_leg is None:
+            continue
         ws = c.get("world_swap_probe", {})
-        return (
+        vecs[c["interface_id"]] = (
             float(ws.get("both_correct_frac", 0.0)),
             float(ws.get("unchanged_acc_mean", 0.0)),
             float(c.get("knowledge_mean", 0.0)),
-            float(c.get("evo8_legacy_overall", 0.0)) - float(matched_disabled_legacy),
+            float(c.get("evo8_legacy_overall", 0.0)) - dis_leg,
         )
+        cands.append(c)
+    if not cands:
+        return []
 
-    vecs = {c["interface_id"]: _vec(c) for c in cands}
     frontier = []
     for c in cands:
         vc = vecs[c["interface_id"]]
@@ -495,16 +533,18 @@ def select_within_host_frontier_v10(
 
 def select_transfer_interfaces_v10(
     confirmed_all: list[dict],
-    disabled_legacy_by_host: dict[str, float],
+    disabled_legacy_map: dict,
 ) -> list[dict]:
     """Select frozen winner + runner-up interface for reserved `host_evo6_middle` portability transfer.
 
-    Prefers interfaces with repeatable paired retrieval + unchanged accuracy + legacy retention across
-    multiple search hosts (never ranking hosts together — aggregates per-interface cross-host rank/lift!).
+    Explicitly incorporates paired BOTH, 2-hop counterfactual (`mean_hop2_both`), unchanged accuracy,
+    knowledge mean, and matched legacy retention (NEVER defaulting missing controls to 0.0!).
     """
     by_iface: dict[str, list[dict]] = defaultdict(list)
     for r in confirmed_all:
         if r.get("mode") == "learned_access" and r.get("host_id") in EVO10_SEARCH_HOSTS and r.get("interface"):
+            if _lookup_disabled_legacy_v10(r, disabled_legacy_map) is None:
+                continue
             by_iface[r["interface_id"]].append(r)
 
     scored = []
@@ -513,20 +553,24 @@ def select_transfer_interfaces_v10(
         mean_both = float(statistics.mean(float(x["world_swap_probe"].get("both_correct_frac", 0.0)) for x in grp))
         mean_unch = float(statistics.mean(float(x["world_swap_probe"].get("unchanged_acc_mean", 0.0)) for x in grp))
         mean_know = float(statistics.mean(float(x.get("knowledge_mean", 0.0)) for x in grp))
-        mean_h2 = float(statistics.mean(float(x["hop2_cf_summary"].get("hop2_both", 0.0)) for x in grp))
-        mean_leg_d = float(statistics.mean(float(x.get("evo8_legacy_overall", 0.0)) - disabled_legacy_by_host.get(x["host_id"], 0.0) for x in grp))
-        # Repeatability bonus when verified on >= 2 hosts with non-trivial BOTH
+        mean_h2 = float(statistics.mean(0.5 * (float(x["hop2_cf_summary"].get("hop1_both", 0.0)) + float(x["hop2_cf_summary"].get("hop2_both", 0.0))) for x in grp))
+        leg_deltas = [
+            float(x.get("evo8_legacy_overall", 0.0)) - float(_lookup_disabled_legacy_v10(x, disabled_legacy_map))
+            for x in grp
+        ]
+        mean_leg_d = float(statistics.mean(leg_deltas))
         hosts_with_both = sum(1 for x in grp if float(x["world_swap_probe"].get("both_correct_frac", 0.0)) >= 0.15)
         scored.append({
             "interface_id": iid,
             "interface_label": grp[0]["interface_label"],
             "interface": grp[0]["interface"],
+            "disabled_ctrl_key": grp[0].get("disabled_ctrl_key", ""),
             "n_hosts_tested": n_hosts,
             "n_hosts_with_retrieval": hosts_with_both,
             "mean_both": round(mean_both, 4),
+            "mean_hop2_both": round(mean_h2, 4),
             "mean_unchanged_acc": round(mean_unch, 4),
             "mean_knowledge": round(mean_know, 4),
-            "mean_hop2_both": round(mean_h2, 4),
             "mean_legacy_delta_vs_disabled": round(mean_leg_d, 4),
         })
 
@@ -534,6 +578,7 @@ def select_transfer_interfaces_v10(
         key=lambda x: (
             -x["n_hosts_with_retrieval"],
             -x["mean_both"],
+            -x["mean_hop2_both"],
             -x["mean_unchanged_acc"],
             -x["mean_knowledge"],
             -x["mean_legacy_delta_vs_disabled"],
@@ -564,10 +609,14 @@ def _make_job_v10(
     run_eval_oracle: bool = False,
     telemetry_steps: list[int] | None = None,
     parent_id: str = "",
+    save_ckpt: str = "",
 ) -> dict:
     iid = iface.canonical_key if iface is not None else mode
     ilbl = iface.short_label() if iface is not None else mode
+    dkey = disabled_control_key_v10(iface) if iface is not None else ""
     jid = f"{stage}_{host_id}_{iid}_s{seed}"
+    if mode == "access_disabled":
+        jid = f"{stage}_{host_id}_dis_{dkey}_s{seed}"
     return {
         "job_id": jid,
         "path": str(out_path),
@@ -577,6 +626,7 @@ def _make_job_v10(
         "interface": iface.to_dict() if iface is not None else None,
         "interface_id": iid,
         "interface_label": ilbl,
+        "disabled_ctrl_key": dkey,
         "seed": int(seed),
         "steps": int(steps),
         "batch_size": int(batch_size),
@@ -592,6 +642,7 @@ def _make_job_v10(
         "include_4mb": bool(include_4mb),
         "run_eval_oracle": bool(run_eval_oracle),
         "telemetry_steps": list(telemetry_steps or []),
+        "save_ckpt": str(save_ckpt) if save_ckpt else "",
     }
 
 
@@ -615,6 +666,7 @@ def main() -> None:
     ap.add_argument("--progress-every", type=int, default=25)
     ap.add_argument("--smoke-split", action="store_true")
     ap.add_argument("--skip-4mb-transfer", action="store_true")
+    ap.add_argument("--stop-after-discovery", action="store_true", help="Freeze transfer_manifest.json and stop before reserved TEST")
     ap.add_argument("--seed", type=int, default=10001)
     args = ap.parse_args()
 
@@ -625,13 +677,14 @@ def main() -> None:
             raise RuntimeError(f"Evo10 requires feedback-cycle recurrence on every host; rejected '{h_id}': {cyc}")
 
     root: Path = args.run_dir
-    for sub in ("controls", "panel", "evolve", "long_cont", "transfer_test", "manifests", "stream_cache", "worker_progress"):
+    for sub in ("controls", "panel", "evolve", "long_retrain", "transfer_test", "checkpoints", "manifests", "stream_cache", "worker_progress"):
         (root / sub).mkdir(parents=True, exist_ok=True)
 
     dev_split = "smoke" if args.smoke_split else "dev"
     test_split = "smoke" if args.smoke_split else "test"
     stream_cache = root / "stream_cache"
     manifest_dir = root / "manifests"
+    ckpt_dir = root / "checkpoints"
 
     cfg_now = {
         "arena_version": ARENA_V10_VERSION,
@@ -646,6 +699,8 @@ def main() -> None:
         "muts_per_host": int(args.muts_per_host),
         "eval_n": args.eval_n,
         "smoke_split": bool(args.smoke_split),
+        "skip_4mb_transfer": bool(args.skip_4mb_transfer),
+        "stop_after_discovery": bool(args.stop_after_discovery),
         "seed": int(args.seed),
     }
     cfg_p = root / "config.json"
@@ -667,9 +722,19 @@ def main() -> None:
         run_state["cumulative_timeouts"] = int(counters["timeouts"])
         write_json(state_p, run_state)
 
-    rng = random.Random(args.seed)
     panel_genes = build_initial_panel_v10()
-    default_if = panel_genes[0]
+
+    def _collect_disabled_legacy_map() -> dict[tuple[str, str], float]:
+        """Exact matched `access_disabled` legacy baseline indexed by `(host_id, disabled_ctrl_key)`."""
+        all_ctrl = load_rows_v10(root / "controls") + [r for r in load_rows_v10(root / "evolve") if r.get("mode") == "access_disabled"]
+        c_conf, _ = aggregate_complete_v10(all_ctrl, args.seeds)
+        out_m: dict[tuple[str, str], float] = {}
+        for r in c_conf:
+            if r.get("mode") == "access_disabled":
+                dkey = r.get("disabled_ctrl_key") or (disabled_control_key_v10(RegisterInterfaceGeneV10.from_dict(r["interface"])) if r.get("interface") else "")
+                if dkey:
+                    out_m[(r["host_id"], dkey)] = float(r["evo8_legacy_overall"])
+        return out_m
 
     try:
         # Pre-generate training streams once so workers never race!
@@ -680,22 +745,28 @@ def main() -> None:
         for sd, stp in sorted(specs):
             build_or_load_stream_v10(stream_cache, seed=sd, steps=stp, batch_size=args.batch_size, arena_mix=args.arena_mix)
 
-        # Phase 0: Native unmodified baselines + matched `access_disabled` controls + positive control!
+        # Phase 0: Native unmodified baselines + matched `access_disabled` per unique disabled active path + positive control!
         m0_p = manifest_dir / "phase0_controls.json"
         if m0_p.exists():
             ctrl_jobs = read_json(m0_p)
         else:
             ctrl_jobs = []
+            # Deduplicate disabled controls ONLY across interfaces with proven identical disabled active paths!
+            panel_dis_reps: dict[str, RegisterInterfaceGeneV10] = {}
+            for g in panel_genes:
+                dk = disabled_control_key_v10(g)
+                panel_dis_reps.setdefault(dk, g)
             for h_id in EVO10_SEARCH_HOSTS:
                 for sd in args.seeds:
                     ctrl_jobs.append(_make_job_v10(
                         root / "controls" / f"{h_id}_native_s{sd}.json", stream_cache, h_id, "native_unmodified", None,
                         sd, args.steps, args.batch_size, args.arena_mix, "controls", 0, "native_baseline", dev_split, eval_n=args.eval_n,
                     ))
-                    ctrl_jobs.append(_make_job_v10(
-                        root / "controls" / f"{h_id}_disabled_s{sd}.json", stream_cache, h_id, "access_disabled", default_if,
-                        sd, args.steps, args.batch_size, args.arena_mix, "controls", 0, "matched_disabled", dev_split, eval_n=args.eval_n,
-                    ))
+                    for dk, rep_g in sorted(panel_dis_reps.items()):
+                        ctrl_jobs.append(_make_job_v10(
+                            root / "controls" / f"{h_id}_disabled_{dk}_s{sd}.json", stream_cache, h_id, "access_disabled", rep_g,
+                            sd, args.steps, args.batch_size, args.arena_mix, "controls", 0, "matched_disabled", dev_split, eval_n=args.eval_n,
+                        ))
             for sd in args.seeds:
                 ctrl_jobs.append(_make_job_v10(
                     root / "controls" / f"pos_ctrl_s{sd}.json", stream_cache, "pos_ctrl_prod_mixed_reader", "pos_ctrl", None,
@@ -703,6 +774,28 @@ def main() -> None:
                 ))
             write_json(m0_p, ctrl_jobs)
         dispatch_workers_v10(root, "phase0_controls", ctrl_jobs, args.n_gpus, cpu=args.cpu, inactivity_stall_sec=args.inactivity_stall_sec, max_wall_sec=args.max_wall_sec, progress_every=args.progress_every, counters=counters)
+
+        # STRICT PHASE 0 GATE: require complete stable controls on EVERY search host + positive control!
+        ctrl_conf, _ = aggregate_complete_v10(load_rows_v10(root / "controls"), args.seeds)
+        dis_leg_map = _collect_disabled_legacy_map()
+        nat_ok = {r["host_id"] for r in ctrl_conf if r["mode"] == "native_unmodified"}
+        pos_ok = [r for r in ctrl_conf if r["host_id"] == "pos_ctrl_prod_mixed_reader"]
+        panel_req_dkeys = sorted({disabled_control_key_v10(g) for g in panel_genes})
+        missing_ctrl = []
+        for h_id in EVO10_SEARCH_HOSTS:
+            if h_id not in nat_ok:
+                missing_ctrl.append(f"{h_id}:native")
+            for dk in panel_req_dkeys:
+                if (h_id, dk) not in dis_leg_map:
+                    missing_ctrl.append(f"{h_id}:disabled:{dk}")
+        if not pos_ok:
+            missing_ctrl.append("pos_ctrl_prod_mixed_reader")
+        elif (not args.smoke_split) and float(pos_ok[0]["world_swap_probe"].get("both_correct_frac", 0.0)) < 0.05:
+            missing_ctrl.append(f"pos_ctrl_low_both={pos_ok[0]['world_swap_probe'].get('both_correct_frac', 0.0):.3f}")
+        if missing_ctrl:
+            save_state(phase0_done=False, done=False, failed_gate="phase0_controls", missing_controls=missing_ctrl)
+            write_status_v10(root, "FAILED_GATE", "phase0_controls", 0, len(ctrl_jobs), 0, 0, counters["restarts"], counters["timeouts"], note=f"Control gate failed: {missing_ctrl}")
+            raise RuntimeError(f"Phase 0 control gate failed (refusing to advance): {missing_ctrl}")
         save_state(phase0_done=True)
 
         # Phase 1: Structured 24-variant panel (8 variants x 3 search hosts, full horizon!)
@@ -724,42 +817,58 @@ def main() -> None:
         dispatch_workers_v10(root, "phase1_panel", panel_jobs, args.n_gpus, cpu=args.cpu, inactivity_stall_sec=args.inactivity_stall_sec, max_wall_sec=args.max_wall_sec, progress_every=args.progress_every, counters=counters)
         save_state(phase1_done=True)
 
-        # Compute matched disabled legacy baseline per host
-        ctrl_conf, _ = aggregate_complete_v10(load_rows_v10(root / "controls"), args.seeds)
-        dis_leg = {r["host_id"]: r["evo8_legacy_overall"] for r in ctrl_conf if r["mode"] == "access_disabled"}
-
-        # Phase 2: Bounded within-host interface mutation rounds (STRICTLY equal budget per host!)
+        # Track seen interfaces & scheduled disabled keys per host
         seen_by_host: dict[str, set[str]] = defaultdict(set)
+        sched_dis_by_host: dict[str, set[str]] = defaultdict(set)
+        for j in ctrl_jobs:
+            if j.get("mode") == "access_disabled" and j.get("disabled_ctrl_key"):
+                sched_dis_by_host[j["host_id"]].add(j["disabled_ctrl_key"])
         for j in panel_jobs:
             seen_by_host[j["host_id"]].add(j["interface_id"])
 
+        # Phase 2: Bounded within-host interface mutation rounds (independent per-round deterministic RNG!)
         for rd in range(1, args.evo_rounds + 1):
             m_rd_p = manifest_dir / f"phase2_evo_r{rd:02d}.json"
             if m_rd_p.exists():
                 rd_jobs = read_json(m_rd_p)
                 for j in rd_jobs:
-                    seen_by_host[j["host_id"]].add(j["interface_id"])
+                    if j.get("mode") == "access_disabled":
+                        sched_dis_by_host[j["host_id"]].add(j.get("disabled_ctrl_key", ""))
+                    else:
+                        seen_by_host[j["host_id"]].add(j["interface_id"])
             else:
-                all_dev_rows = load_rows_v10(root / "panel") + load_rows_v10(root / "evolve")
+                dis_leg_map = _collect_disabled_legacy_map()
+                all_dev_rows = load_rows_v10(root / "panel") + [r for r in load_rows_v10(root / "evolve") if r.get("mode") == "learned_access"]
                 conf_dev, _ = aggregate_complete_v10(all_dev_rows, args.seeds)
+                rd_rng = _derive_round_rng_v10(args.seed, "phase2_evo", rd)
                 rd_jobs = []
                 for h_id in EVO10_SEARCH_HOSTS:
                     h_cands = [r for r in conf_dev if r["host_id"] == h_id]
-                    frontier = select_within_host_frontier_v10(h_cands, dis_leg.get(h_id, 0.0))
-                    parents = frontier if frontier else h_cands
+                    frontier = select_within_host_frontier_v10(h_cands, dis_leg_map)
+                    parents = frontier if frontier else [c for c in h_cands if _lookup_disabled_legacy_v10(c, dis_leg_map) is not None]
                     if not parents:
                         continue
                     added = 0
                     for _attempt in range(args.muts_per_host * 12):
                         if added >= args.muts_per_host:
                             break
-                        par = rng.choice(parents)
+                        par = rd_rng.choice(parents)
                         p_gene = RegisterInterfaceGeneV10.from_dict(par["interface"])
-                        child, _ = mutate_interface_v10(p_gene, rng, n_muts=rng.choice((1, 2)))
+                        child, _ = mutate_interface_v10(p_gene, rd_rng, n_muts=rd_rng.choice((1, 2)))
                         if child.canonical_key in seen_by_host[h_id]:
                             continue
                         seen_by_host[h_id].add(child.canonical_key)
                         added += 1
+                        # Automatically schedule matched `access_disabled` control if mutation alters disabled path!
+                        c_dkey = disabled_control_key_v10(child)
+                        if c_dkey not in sched_dis_by_host[h_id]:
+                            sched_dis_by_host[h_id].add(c_dkey)
+                            for sd in args.seeds:
+                                rd_jobs.append(_make_job_v10(
+                                    root / "evolve" / f"{h_id}_disabled_{c_dkey}_s{sd}.json", stream_cache, h_id, "access_disabled", child,
+                                    sd, args.steps, args.batch_size, args.arena_mix, "evolve", rd, f"matched_disabled_r{rd}", dev_split,
+                                    eval_n=args.eval_n,
+                                ))
                         for sd in args.seeds:
                             rd_jobs.append(_make_job_v10(
                                 root / "evolve" / f"{h_id}_{child.canonical_key}_s{sd}.json", stream_cache, h_id, "learned_access", child,
@@ -770,57 +879,132 @@ def main() -> None:
             dispatch_workers_v10(root, f"phase2_evo_r{rd:02d}", rd_jobs, args.n_gpus, cpu=args.cpu, inactivity_stall_sec=args.inactivity_stall_sec, max_wall_sec=args.max_wall_sec, progress_every=args.progress_every, counters=counters)
             save_state(**{f"phase2_r{rd}_done": True})
 
-        # Optional longer continuation per search host + positive control (`--long-steps`)
+        # Phase 2c: Fair cross-host shortlist re-evaluation of top <=2 novel single-host frontier mutations!
+        # Ensures evolved mutations can compete fairly against the 8 panel interfaces across ALL 3 search hosts!
+        m2c_p = manifest_dir / "phase2c_crosshost_shortlist.json"
+        if m2c_p.exists():
+            ch_jobs = read_json(m2c_p)
+        else:
+            dis_leg_map = _collect_disabled_legacy_map()
+            all_dev_rows = load_rows_v10(root / "panel") + [r for r in load_rows_v10(root / "evolve") if r.get("mode") == "learned_access"]
+            conf_dev, _ = aggregate_complete_v10(all_dev_rows, args.seeds)
+            panel_iids = {g.canonical_key for g in panel_genes}
+            novel_front: dict[str, dict] = {}
+            for h_id in EVO10_SEARCH_HOSTS:
+                fr = select_within_host_frontier_v10([r for r in conf_dev if r["host_id"] == h_id], dis_leg_map)
+                for r in fr:
+                    iid = r["interface_id"]
+                    if iid not in panel_iids:
+                        prev = novel_front.get(iid)
+                        if prev is None or float(r["world_swap_probe"].get("both_correct_frac", 0.0)) > float(prev["world_swap_probe"].get("both_correct_frac", 0.0)):
+                            novel_front[iid] = r
+            top_novel = sorted(
+                novel_front.values(),
+                key=lambda r: (-float(r["world_swap_probe"].get("both_correct_frac", 0.0)), -float(r.get("knowledge_mean", 0.0)), r["interface_id"]),
+            )[:2]
+            ch_jobs = []
+            for r in top_novel:
+                g_nov = RegisterInterfaceGeneV10.from_dict(r["interface"])
+                c_dkey = disabled_control_key_v10(g_nov)
+                for h_id in EVO10_SEARCH_HOSTS:
+                    if g_nov.canonical_key in seen_by_host[h_id]:
+                        continue
+                    seen_by_host[h_id].add(g_nov.canonical_key)
+                    if c_dkey not in sched_dis_by_host[h_id]:
+                        sched_dis_by_host[h_id].add(c_dkey)
+                        for sd in args.seeds:
+                            ch_jobs.append(_make_job_v10(
+                                root / "evolve" / f"{h_id}_disabled_{c_dkey}_s{sd}.json", stream_cache, h_id, "access_disabled", g_nov,
+                                sd, args.steps, args.batch_size, args.arena_mix, "evolve", args.evo_rounds + 1, "crosshost_disabled", dev_split,
+                                eval_n=args.eval_n,
+                            ))
+                    for sd in args.seeds:
+                        ch_jobs.append(_make_job_v10(
+                            root / "evolve" / f"{h_id}_{g_nov.canonical_key}_s{sd}.json", stream_cache, h_id, "learned_access", g_nov,
+                            sd, args.steps, args.batch_size, args.arena_mix, "evolve", args.evo_rounds + 1, "crosshost_shortlist", dev_split,
+                            eval_n=args.eval_n,
+                        ))
+            write_json(m2c_p, ch_jobs)
+        if ch_jobs:
+            dispatch_workers_v10(root, "phase2c_crosshost", ch_jobs, args.n_gpus, cpu=args.cpu, inactivity_stall_sec=args.inactivity_stall_sec, max_wall_sec=args.max_wall_sec, progress_every=args.progress_every, counters=counters)
+        save_state(phase2c_done=True)
+
+        # Phase 2b: Optional longer fresh-weight retrain per search host + positive control (`--long-steps`)
         if args.long_steps > 0:
-            ml_p = manifest_dir / "phase2b_long_cont.json"
+            ml_p = manifest_dir / "phase2b_long_retrain.json"
             if ml_p.exists():
                 long_jobs = read_json(ml_p)
             else:
-                all_dev_rows = load_rows_v10(root / "panel") + load_rows_v10(root / "evolve")
+                dis_leg_map = _collect_disabled_legacy_map()
+                all_dev_rows = load_rows_v10(root / "panel") + [r for r in load_rows_v10(root / "evolve") if r.get("mode") == "learned_access"]
                 conf_dev, _ = aggregate_complete_v10(all_dev_rows, args.seeds)
                 long_jobs = []
                 sd0 = args.seeds[0]
                 for h_id in EVO10_SEARCH_HOSTS:
-                    front = select_within_host_frontier_v10([r for r in conf_dev if r["host_id"] == h_id], dis_leg.get(h_id, 0.0))
+                    front = select_within_host_frontier_v10([r for r in conf_dev if r["host_id"] == h_id], dis_leg_map)
                     if front:
                         top_g = RegisterInterfaceGeneV10.from_dict(front[0]["interface"])
                         long_jobs.append(_make_job_v10(
-                            root / "long_cont" / f"{h_id}_{top_g.canonical_key}_L{args.long_steps}_s{sd0}.json",
+                            root / "long_retrain" / f"{h_id}_{top_g.canonical_key}_L{args.long_steps}_s{sd0}.json",
                             stream_cache, h_id, "learned_access", top_g, sd0, args.long_steps, args.batch_size,
-                            args.arena_mix, "long_cont", 0, "long_continuation", dev_split, eval_n=args.eval_n,
+                            args.arena_mix, "long_retrain", 0, "longer_retrain", dev_split, eval_n=args.eval_n,
                             telemetry_steps=[args.steps],
+                            save_ckpt=str(ckpt_dir / f"long_{h_id}_{top_g.canonical_key}_s{sd0}.pt"),
                         ))
                 long_jobs.append(_make_job_v10(
-                    root / "long_cont" / f"pos_ctrl_L{args.long_steps}_s{sd0}.json",
+                    root / "long_retrain" / f"pos_ctrl_L{args.long_steps}_s{sd0}.json",
                     stream_cache, "pos_ctrl_prod_mixed_reader", "pos_ctrl", None, sd0, args.long_steps, args.batch_size,
-                    args.arena_mix, "long_cont", 0, "long_pos_ctrl", dev_split, eval_n=args.eval_n,
+                    args.arena_mix, "long_retrain", 0, "longer_retrain_pos_ctrl", dev_split, eval_n=args.eval_n,
+                    save_ckpt=str(ckpt_dir / f"long_pos_ctrl_s{sd0}.pt"),
                 ))
                 write_json(ml_p, long_jobs)
-            dispatch_workers_v10(root, "phase2b_long_cont", long_jobs, args.n_gpus, cpu=args.cpu, inactivity_stall_sec=args.inactivity_stall_sec, max_wall_sec=args.max_wall_sec, progress_every=args.progress_every, counters=counters)
-            save_state(long_cont_done=True)
+            dispatch_workers_v10(root, "phase2b_long_retrain", long_jobs, args.n_gpus, cpu=args.cpu, inactivity_stall_sec=args.inactivity_stall_sec, max_wall_sec=args.max_wall_sec, progress_every=args.progress_every, counters=counters)
+            save_state(long_retrain_done=True)
 
-        # Phase 3: Freeze Transfer Manifest BEFORE Touching Reserved `host_evo6_middle` & Fresh TEST!
-        if not args.smoke_split:
-            if int(args.test_seed_offset) < 10000:
-                raise RuntimeError(f"Production transfer TEST requires disjoint --test-seed-offset >= 10000 (got {args.test_seed_offset})")
-            if not set(int(s) for s in args.confirm_seeds).isdisjoint(set(int(s) for s in args.seeds)):
-                raise RuntimeError("Production --confirm-seeds must be disjoint from dev --seeds")
+        # STRICT DISCOVERY GATE before freezing `transfer_manifest.json` or touching reserved TEST!
+        dis_leg_map = _collect_disabled_legacy_map()
+        all_dev_rows = load_rows_v10(root / "panel") + [r for r in load_rows_v10(root / "evolve") if r.get("mode") == "learned_access"]
+        conf_dev, _ = aggregate_complete_v10(all_dev_rows, args.seeds)
+        hosts_missing_cands = [
+            h_id for h_id in EVO10_SEARCH_HOSTS
+            if not select_within_host_frontier_v10([r for r in conf_dev if r["host_id"] == h_id], dis_leg_map)
+        ]
+        if hosts_missing_cands:
+            save_state(done=False, failed_gate="discovery_candidates", hosts_missing_cands=hosts_missing_cands)
+            write_status_v10(root, "FAILED_GATE", "discovery_gate", 0, 1, 0, 0, counters["restarts"], counters["timeouts"], note=f"No valid candidates on {hosts_missing_cands}")
+            raise RuntimeError(f"Discovery gate failed (refusing TEST): missing valid candidates on {hosts_missing_cands}")
 
         tm_p = root / "transfer_manifest.json"
         if tm_p.exists():
             t_manifest = read_json(tm_p)
         else:
-            all_dev_rows = load_rows_v10(root / "panel") + load_rows_v10(root / "evolve")
-            conf_dev, _ = aggregate_complete_v10(all_dev_rows, args.seeds)
-            winners = select_transfer_interfaces_v10(conf_dev, dis_leg)
+            winners = select_transfer_interfaces_v10(conf_dev, dis_leg_map)
+            if len(winners) < 2:
+                save_state(done=False, failed_gate="discovery_two_winners", n_winners=len(winners))
+                write_status_v10(root, "FAILED_GATE", "discovery_gate", 0, 1, 0, 0, counters["restarts"], counters["timeouts"], note=f"Need 2 eligible transfer designs, got {len(winners)}")
+                raise RuntimeError(f"Discovery gate failed (refusing TEST): need 2 distinct eligible designs, got {len(winners)}")
             t_manifest = {
                 "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ"),
+                "arena_version": ARENA_V10_VERSION,
                 "reserved_transfer_host": EVO10_RESERVED_HOST,
                 "confirm_seeds": [int(s) for s in args.confirm_seeds],
                 "test_seed_offset": int(args.test_seed_offset),
+                "selection_criterion": "lexicographic(n_hosts_with_retrieval>=0.15, mean_both, mean_hop2_both, mean_unchanged_acc, mean_knowledge, mean_legacy_delta_vs_disabled)",
                 "selected_interfaces": winners,
             }
             write_json(tm_p, t_manifest)
+
+        if args.stop_after_discovery:
+            save_state(discovery_frozen=True, done=False)
+            write_status_v10(root, "READY_FOR_TRANSFER_AUDIT", "discovery_frozen", 1, 1, 0, 0, counters["restarts"], counters["timeouts"], note="transfer_manifest.json frozen; stopped before TEST per --stop-after-discovery")
+            return
+
+        # Phase 3: Reserved `host_evo6_middle` & Fresh TEST (with matched disabled controls for BOTH finalists + checkpoints!)
+        if not args.smoke_split:
+            if int(args.test_seed_offset) < 10000:
+                raise RuntimeError(f"Production transfer TEST requires disjoint --test-seed-offset >= 10000 (got {args.test_seed_offset})")
+            if not set(int(s) for s in args.confirm_seeds).isdisjoint(set(int(s) for s in args.seeds)):
+                raise RuntimeError("Production --confirm-seeds must be disjoint from dev --seeds")
 
         m3_p = manifest_dir / "phase3_transfer_test.json"
         if m3_p.exists():
@@ -828,34 +1012,56 @@ def main() -> None:
         else:
             t_jobs = []
             inc_4mb = not bool(args.skip_4mb_transfer)
-            # Reserved host native + matched disabled control + frozen winner & runner-up!
             for sd in args.confirm_seeds:
                 t_jobs.append(_make_job_v10(
                     root / "transfer_test" / f"{EVO10_RESERVED_HOST}_native_s{sd}.json", stream_cache,
                     EVO10_RESERVED_HOST, "native_unmodified", None, sd, args.steps, args.batch_size,
                     args.arena_mix, "transfer_test", 0, "transfer_native", test_split, final=True,
                     test_seed_offset=args.test_seed_offset, eval_n=args.eval_n, include_4mb=inc_4mb,
+                    save_ckpt=str(ckpt_dir / f"transfer_native_s{sd}.pt"),
                 ))
             for idx_w, w_item in enumerate(t_manifest.get("selected_interfaces", [])):
                 w_gene = RegisterInterfaceGeneV10.from_dict(w_item["interface"])
                 role = "transfer_winner" if idx_w == 0 else "transfer_runner_up"
+                dis_role = "transfer_winner_disabled" if idx_w == 0 else "transfer_runner_up_disabled"
                 for sd in args.confirm_seeds:
-                    if idx_w == 0:
-                        t_jobs.append(_make_job_v10(
-                            root / "transfer_test" / f"{EVO10_RESERVED_HOST}_disabled_{w_gene.canonical_key}_s{sd}.json",
-                            stream_cache, EVO10_RESERVED_HOST, "access_disabled", w_gene, sd, args.steps, args.batch_size,
-                            args.arena_mix, "transfer_test", 0, "transfer_matched_disabled", test_split, final=True,
-                            test_seed_offset=args.test_seed_offset, eval_n=args.eval_n, include_4mb=inc_4mb,
-                        ))
+                    # Matched disabled twin for BOTH winner AND runner-up!
+                    t_jobs.append(_make_job_v10(
+                        root / "transfer_test" / f"{EVO10_RESERVED_HOST}_{dis_role}_{w_gene.canonical_key}_s{sd}.json",
+                        stream_cache, EVO10_RESERVED_HOST, "access_disabled", w_gene, sd, args.steps, args.batch_size,
+                        args.arena_mix, "transfer_test", 0, dis_role, test_split, final=True,
+                        test_seed_offset=args.test_seed_offset, eval_n=args.eval_n, include_4mb=inc_4mb,
+                        save_ckpt=str(ckpt_dir / f"transfer_{dis_role}_{w_gene.canonical_key}_s{sd}.pt"),
+                    ))
                     t_jobs.append(_make_job_v10(
                         root / "transfer_test" / f"{EVO10_RESERVED_HOST}_{role}_{w_gene.canonical_key}_s{sd}.json",
                         stream_cache, EVO10_RESERVED_HOST, "learned_access", w_gene, sd, args.steps, args.batch_size,
                         args.arena_mix, "transfer_test", 0, role, test_split, final=True,
                         test_seed_offset=args.test_seed_offset, eval_n=args.eval_n, include_4mb=inc_4mb,
+                        save_ckpt=str(ckpt_dir / f"transfer_{role}_{w_gene.canonical_key}_s{sd}.pt"),
                     ))
             write_json(m3_p, t_jobs)
 
         dispatch_workers_v10(root, "phase3_transfer_test", t_jobs, args.n_gpus, cpu=args.cpu, inactivity_stall_sec=args.inactivity_stall_sec, max_wall_sec=args.max_wall_sec, progress_every=args.progress_every, counters=counters)
+
+        # Verify ALL expected transfer rows exist and are stable before setting done=True!
+        missing_or_failed = []
+        for j in t_jobs:
+            jp = Path(j["path"])
+            if not jp.exists():
+                missing_or_failed.append(f"missing:{j['job_id']}")
+            else:
+                try:
+                    rj = read_json(jp)
+                    if not rj.get("stable"):
+                        missing_or_failed.append(f"unstable:{j['job_id']}:{rj.get('abort_reason')}")
+                except Exception:
+                    missing_or_failed.append(f"corrupt:{j['job_id']}")
+        if missing_or_failed:
+            save_state(done=False, failed_gate="transfer_incomplete", transfer_issues=missing_or_failed)
+            write_status_v10(root, "FAILED_GATE", "phase3_transfer_test", len(t_jobs) - len(missing_or_failed), len(t_jobs), 0, 0, counters["restarts"], counters["timeouts"], note=f"Incomplete transfer: {missing_or_failed[:3]}")
+            raise RuntimeError(f"Phase 3 transfer incomplete (refusing done=True): {missing_or_failed}")
+
         save_state(done=True)
         write_status_v10(root, "COMPLETED", "all_done", len(t_jobs), len(t_jobs), 0, 0, counters["restarts"], counters["timeouts"], note="Evo10 completed cleanly")
 

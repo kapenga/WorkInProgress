@@ -19,7 +19,7 @@ from pathlib import Path
 import time
 
 from evo_v10_hosts import EVO10_RESERVED_HOST, EVO10_SEARCH_HOSTS
-from run_evo10_nmlabs import aggregate_complete_v10, load_rows_v10, select_within_host_frontier_v10
+from run_evo10_nmlabs import _lookup_disabled_legacy_v10, aggregate_complete_v10, load_rows_v10, select_within_host_frontier_v10
 
 
 def _rjson(p: Path):
@@ -86,9 +86,10 @@ def render_report_v10(run_dir: Path) -> str:
     ctrl_rows = load_rows_v10(run_dir / "controls")
     panel_rows = load_rows_v10(run_dir / "panel")
     evo_rows = load_rows_v10(run_dir / "evolve")
+    long_rows = load_rows_v10(run_dir / "long_retrain") + load_rows_v10(run_dir / "long_cont")
     trans_rows = load_rows_v10(run_dir / "transfer_test")
 
-    all_rows = ctrl_rows + panel_rows + evo_rows + trans_rows
+    all_rows = ctrl_rows + panel_rows + evo_rows + long_rows + trans_rows
     fail_cnt = Counter(f"{r.get('failure_kind')}:{r.get('abort_reason')}" for r in all_rows if not r.get("stable"))
 
     lines.append(f"# NM Labs Evo10 -- Fixed-Host Register Interface Discovery ({'smoke' if cfg.get('smoke_split') else 'dev/test'})")
@@ -97,9 +98,15 @@ def render_report_v10(run_dir: Path) -> str:
         lines.append("- Failure breakdown: `" + ", ".join(f"{k}={v}" for k, v in fail_cnt.most_common(8)) + "`")
     lines.append("")
 
-    ctrl_conf, _ = aggregate_complete_v10(ctrl_rows, seeds)
-    dev_conf, dev_prov = aggregate_complete_v10(panel_rows + evo_rows, seeds)
-    dis_by_host = {r["host_id"]: r for r in ctrl_conf if r["mode"] == "access_disabled"}
+    ctrl_conf, _ = aggregate_complete_v10(ctrl_rows + [r for r in evo_rows if r.get("mode") == "access_disabled"], seeds)
+    dev_conf, dev_prov = aggregate_complete_v10(panel_rows + [r for r in evo_rows if r.get("mode") == "learned_access"], seeds)
+    dis_by_host: dict[str, list[dict]] = {}
+    dis_leg_map: dict[tuple[str, str], float] = {}
+    for r in ctrl_conf:
+        if r["mode"] == "access_disabled":
+            dis_by_host.setdefault(r["host_id"], []).append(r)
+            if r.get("disabled_ctrl_key"):
+                dis_leg_map[(r["host_id"], r["disabled_ctrl_key"])] = float(r["evo8_legacy_overall"])
     nat_by_host = {r["host_id"]: r for r in ctrl_conf if r["mode"] == "native_unmodified"}
 
     # Positive control summary
@@ -119,15 +126,14 @@ def render_report_v10(run_dir: Path) -> str:
     for h_id in EVO10_SEARCH_HOSTS:
         lines.append(f"## Search Host: `{h_id}` (Within-Host Pareto Frontier)")
         nat = nat_by_host.get(h_id)
-        dis = dis_by_host.get(h_id)
+        dis_list = dis_by_host.get(h_id, [])
         if nat:
             lines.append(f"- Native unmodified: Q={100*nat['quality_q']:.2f}%, Evo8Leg={100*nat['evo8_legacy_overall']:.2f}%, Know={100*nat['knowledge_mean']:.1f}%, tok/s={nat['tokens_per_second']/1e3:.0f}k")
-        if dis:
-            lines.append(f"- Matched access_disabled: Q={100*dis['quality_q']:.2f}%, Evo8Leg={100*dis['evo8_legacy_overall']:.2f}%, Know={100*dis['knowledge_mean']:.1f}%, tok/s={dis['tokens_per_second']/1e3:.0f}k")
-        dis_leg = dis["evo8_legacy_overall"] if dis else 0.0
+        for dis in dis_list:
+            lines.append(f"- Matched access_disabled ({dis.get('disabled_ctrl_key','base')}): Q={100*dis['quality_q']:.2f}%, Evo8Leg={100*dis['evo8_legacy_overall']:.2f}%, Know={100*dis['knowledge_mean']:.1f}%, tok/s={dis['tokens_per_second']/1e3:.0f}k")
 
         h_cands = [r for r in dev_conf if r["host_id"] == h_id]
-        front = select_within_host_frontier_v10(h_cands, dis_leg)
+        front = select_within_host_frontier_v10(h_cands, dis_leg_map)
         front_ids = {r["interface_id"] for r in front}
         h_cands.sort(key=lambda r: (-float(r["world_swap_probe"].get("both_correct_frac", 0.0)), -float(r["quality_q"]), r["interface_id"]))
 
@@ -139,9 +145,10 @@ def render_report_v10(run_dir: Path) -> str:
             ds = r["direct_split"]
             h2 = r["hop2_cf_summary"]
             rt = r["reg_telemetry"]
-            dleg = r["evo8_legacy_overall"] - dis_leg
+            dis_l = _lookup_disabled_legacy_v10(r, dis_leg_map)
+            dleg_s = f"{100*(r['evo8_legacy_overall'] - dis_l):+.2f}" if dis_l is not None else "N/A"
             lines.append(
-                f"| {fr} | `{r['interface_label']}` | {100*r['quality_q']:.2f}% | {100*dleg:+.2f} | "
+                f"| {fr} | `{r['interface_label']}` | {100*r['quality_q']:.2f}% | {dleg_s} | "
                 f"{100*r['knowledge_mean']:.1f}% | {100*ds.get('store_required_acc',0):.0f}/{100*ds.get('inline_acc',0):.0f} | "
                 f"**{100*ws.get('both_correct_frac',0):.1f}%** | {100*ws.get('world_a_acc',0):.0f}({100*ws.get('enabled_a_minus_disabled_a',0):+.0f}) | "
                 f"{100*ws.get('unchanged_acc_mean',0):.0f}/{100*ws.get('unchanged_stability',0):.0f}/{100*ws.get('unchanged_incorrect_flip_rate',0):.0f} | "
@@ -151,6 +158,22 @@ def render_report_v10(run_dir: Path) -> str:
             )
         if not h_cands:
             lines.append("| - | (pending) | - | - | - | - | - | - | - | - | - | - | - |")
+        lines.append("")
+
+    # Longer Fresh-Weight Retrains (`--long-steps`)
+    if long_rows:
+        lines.append(f"## Longer Fresh-Weight Retrains (`steps={cfg.get('long_steps', 3600)}`, fresh weights & schedule)")
+        lines.append("| Host | Interface | Status | Q | Evo8Leg | Know | BOTH | UnchAcc | tok/s |")
+        lines.append("|---|---|---|---:|---:|---:|---:|---:|---:|")
+        for r in sorted(long_rows, key=lambda x: (x.get("host_id", ""), x.get("job_id", ""))):
+            ws = r.get("world_swap_probe") or {}
+            st_s = "OK" if r.get("stable") else f"FAIL({r.get('abort_reason')})"
+            lines.append(
+                f"| `{r.get('host_id')}` | `{r.get('interface_label', r.get('mode'))}` | {st_s} | "
+                f"{100*float(r.get('quality_q',0)):.2f}% | {100*float(r.get('evo8_legacy_overall',0)):.2f}% | "
+                f"{100*float(r.get('knowledge_mean',0)):.1f}% | **{100*float(ws.get('both_correct_frac',0)):.1f}%** | "
+                f"{100*float(ws.get('unchanged_acc_mean',0)):.1f}% | {float(r.get('tokens_per_second',0))/1e3:.0f}k |"
+            )
         lines.append("")
 
     # Reserved Portability Transfer Table (`host_evo6_middle` + 65,536-slot 4 MiB!)

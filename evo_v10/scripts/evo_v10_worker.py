@@ -59,6 +59,7 @@ from evo_v10_hosts import (
     RegisterInterfaceGeneV10,
     build_evo10_host_catalog,
     build_evo10_model,
+    disabled_control_key_v10,
 )
 from evo_v10_worlds import (
     ARENA_V10_VERSION,
@@ -126,32 +127,40 @@ def eval_memory_interventions_v10(
     eval_suite: dict[str, dict],
     device: torch.device,
     max_rows: int = 64,
+    know_suite: dict[str, dict] | None = None,
+    know_store_dev: DeviceWorldStore | None = None,
 ) -> dict:
-    """Matched delay-only, adapter-only, and joint-all-state causal memory interventions.
+    """Matched delay-only, adapter-only, tok_hist-only, and joint-all-state causal memory interventions.
 
-    GUARANTEE: Every intervention (`delay_only`, `adapter_only`, `joint_all_state`) evaluates the
-    EXACT same task list, exact same prefix states, exact same suffix masks, exact same row
-    permutations, and exact same equal per-task averaging!
+    GUARANTEE: Every intervention evaluates the EXACT same real task list (all available memory-bearing
+    legacy tasks), exact same per-task prefix cut, exact same suffix masks, exact same row permutations,
+    and exact same equal per-task averaging!
+    Optionally runs a store-bearing prefix adapter-state probe (`store_prefix_adapter_probe`) where the
+    prefix has live external store reads and subsequent reads are disabled on the suffix!
     """
     net.eval()
-    candidate_tasks = ("entity_reassign", "bracket_depth", "counterfactual", "bool_xor_unseen", "logic_chain", "spatial_nav")
+    candidate_tasks = (
+        "entity_reassign", "brackets_v4", "contradiction", "repeat_stab",
+        "bool_xor", "deduction_chain", "spatial_nav", "counterfactual",
+    )
     per_task: dict[str, dict] = {}
     has_adapter_state = int(getattr(net, "adapter_state_floats", 0)) > 0
+    bos_id = int(getattr(net, "bos_id", 64))
 
-    def _zero_aux_mem(aux):
+    def _mod_aux(aux, zero_a: bool = False, roll_a: int = 0, zero_h: bool = False, roll_h: int = 0):
         if not isinstance(aux, dict):
             return aux
         out = dict(aux)
         if "a_state" in out and torch.is_tensor(out["a_state"]):
-            out["a_state"] = torch.zeros_like(out["a_state"])
-        return out
-
-    def _roll_aux_mem(aux, shift: int):
-        if not isinstance(aux, dict):
-            return aux
-        out = dict(aux)
-        if "a_state" in out and torch.is_tensor(out["a_state"]):
-            out["a_state"] = torch.roll(out["a_state"], shifts=shift, dims=0)
+            if zero_a:
+                out["a_state"] = torch.zeros_like(out["a_state"])
+            elif roll_a:
+                out["a_state"] = torch.roll(out["a_state"], shifts=roll_a, dims=0)
+        if "tok_hist" in out and torch.is_tensor(out["tok_hist"]):
+            if zero_h:
+                out["tok_hist"] = torch.full_like(out["tok_hist"], bos_id)
+            elif roll_h:
+                out["tok_hist"] = torch.roll(out["tok_hist"], shifts=roll_h, dims=0)
         return out
 
     for name in candidate_tasks:
@@ -164,12 +173,18 @@ def eval_memory_interventions_v10(
             continue
         toks = torch.as_tensor(item["tokens"][:n], device=device, dtype=torch.long)
         mask = torch.as_tensor(item["mask"][:n], device=device, dtype=torch.bool)
-        suf_in, suf_tgt, suf_mask = toks[:, 31:63], toks[:, 32:64], mask[:, 32:64]
+        # Adaptive per-task prefix cut before first scored position (capped at 32, min 4)!
+        nz_cols = mask.any(dim=0).nonzero(as_tuple=False)
+        if nz_cols.numel() == 0:
+            continue
+        first_pos = int(nz_cols[0].item())
+        cut = max(4, min(32, first_pos))
+        suf_in, suf_tgt, suf_mask = toks[:, cut - 1 : 63], toks[:, cut:64], mask[:, cut:64]
         mc = float(suf_mask.sum().item())
         if mc <= 0.0:
             continue
 
-        _, (st_real, aux_real) = net.forward_logits(toks[:, :32], return_final_state=True)
+        _, (st_real, aux_real) = net.forward_logits(toks[:, :cut], return_final_state=True)
         sh2 = max(1, n // 2) if n > 2 else 1
 
         def _acc(st_t, aux_t) -> float:
@@ -184,52 +199,98 @@ def eval_memory_interventions_v10(
             dz_acc = _acc(torch.zeros_like(st_real), aux_real)
             ds_acc = 0.5 * (_acc(torch.roll(st_real, 1, 0), aux_real) + _acc(torch.roll(st_real, sh2, 0), aux_real))
         else:
-            dz_acc = r_acc
-            ds_acc = r_acc
+            dz_acc = ds_acc = r_acc
 
-        # 2) Adapter-only intervention (keeps native delay st_real intact, swaps/zeros ONLY adapter a_state)
+        # 2) Adapter-only intervention (`a_state` only; keeps delay & tok_hist intact)
         if has_adapter_state and isinstance(aux_real, dict) and "a_state" in aux_real:
-            az_acc = _acc(st_real, _zero_aux_mem(aux_real))
-            as_acc = 0.5 * (_acc(st_real, _roll_aux_mem(aux_real, 1)) + _acc(st_real, _roll_aux_mem(aux_real, sh2)))
+            az_acc = _acc(st_real, _mod_aux(aux_real, zero_a=True))
+            as_acc = 0.5 * (_acc(st_real, _mod_aux(aux_real, roll_a=1)) + _acc(st_real, _mod_aux(aux_real, roll_a=sh2)))
         else:
-            az_acc = r_acc
-            as_acc = r_acc
+            az_acc = as_acc = r_acc
 
-        # 3) Joint-all-state intervention (swaps/zeros BOTH native delay state AND adapter a_state together)
-        if st_real.numel() > 0 or (has_adapter_state and isinstance(aux_real, dict) and "a_state" in aux_real):
+        # 3) Token-history-only intervention (`tok_hist` only; keeps delay & a_state intact)
+        if isinstance(aux_real, dict) and "tok_hist" in aux_real:
+            hz_acc = _acc(st_real, _mod_aux(aux_real, zero_h=True))
+            hs_acc = 0.5 * (_acc(st_real, _mod_aux(aux_real, roll_h=1)) + _acc(st_real, _mod_aux(aux_real, roll_h=sh2)))
+        else:
+            hz_acc = hs_acc = r_acc
+
+        # 4) Joint-all-state intervention (delay + a_state + tok_hist perturbed simultaneously!)
+        if st_real.numel() > 0 or isinstance(aux_real, dict):
             st_z = torch.zeros_like(st_real) if st_real.numel() > 0 else st_real
             st_s1 = torch.roll(st_real, 1, 0) if st_real.numel() > 0 else st_real
             st_s2 = torch.roll(st_real, sh2, 0) if st_real.numel() > 0 else st_real
-            jz_acc = _acc(st_z, _zero_aux_mem(aux_real))
-            js_acc = 0.5 * (_acc(st_s1, _roll_aux_mem(aux_real, 1)) + _acc(st_s2, _roll_aux_mem(aux_real, sh2)))
+            jz_acc = _acc(st_z, _mod_aux(aux_real, zero_a=True, zero_h=True))
+            js_acc = 0.5 * (
+                _acc(st_s1, _mod_aux(aux_real, roll_a=1, roll_h=1))
+                + _acc(st_s2, _mod_aux(aux_real, roll_a=sh2, roll_h=sh2))
+            )
         else:
-            jz_acc = r_acc
-            js_acc = r_acc
+            jz_acc = js_acc = r_acc
 
         per_task[name] = {
             "n": int(mc),
+            "cut": int(cut),
             "real_acc": round(r_acc, 4),
             "delay_zero_drop": round(r_acc - dz_acc, 4),
             "delay_swap_drop": round(r_acc - ds_acc, 4),
             "adapter_zero_drop": round(r_acc - az_acc, 4),
             "adapter_swap_drop": round(r_acc - as_acc, 4),
+            "tok_hist_zero_drop": round(r_acc - hz_acc, 4),
+            "tok_hist_swap_drop": round(r_acc - hs_acc, 4),
             "joint_zero_drop": round(r_acc - jz_acc, 4),
             "joint_swap_drop": round(r_acc - js_acc, 4),
         }
+
+    # Optional store-bearing prefix probe: run prefix WITH live world_store, disable reads on suffix, swap `a_state`!
+    store_probe: dict | None = None
+    if know_suite is not None and know_store_dev is not None and hasattr(net, "zero_adapter_gates_") and ("know_direct" in know_suite):
+        kd = know_suite["know_direct"]
+        st_rows = np.flatnonzero(kd["needs_store"])[:max_rows]
+        if len(st_rows) >= 2:
+            kt = torch.as_tensor(kd["tokens"][st_rows], device=device, dtype=torch.long)
+            km = torch.as_tensor(kd["mask"][st_rows], device=device, dtype=torch.bool)
+            kw = torch.as_tensor(kd["world_ids"][st_rows], device=device, dtype=torch.long)
+            ans_p = int(km[0].int().argmax().item())
+            if ans_p >= 2:
+                # Feed prefix up through EQ (where store read executes if recurrent), then disable reads on suffix!
+                _, (ks_r, ka_r) = net.forward_logits(kt[:, :ans_p], world_store=know_store_dev, world_ids=kw, return_final_state=True)
+                s_in = kt[:, ans_p - 1 : ans_p + 1]
+                s_tgt = kt[:, ans_p]
+                sh2_k = max(1, len(st_rows) // 2)
+
+                def _kacc(st_t, aux_t) -> float:
+                    lg = net.forward_logits(s_in, init_state=(st_t, aux_t), world_store=know_store_dev, world_ids=kw, disable_reads=True)
+                    return float((lg[:, 0, :16].argmax(dim=-1) == s_tgt).float().mean().item())
+
+                kr = _kacc(ks_r, ka_r)
+                ka_z = _kacc(ks_r, _mod_aux(ka_r, zero_a=True))
+                ka_s = 0.5 * (_kacc(ks_r, _mod_aux(ka_r, roll_a=1)) + _kacc(ks_r, _mod_aux(ka_r, roll_a=sh2_k)))
+                store_probe = {
+                    "n": int(len(st_rows)),
+                    "prefix_len": int(ans_p),
+                    "real_acc_reads_disabled_on_suffix": round(kr, 4),
+                    "adapter_zero_drop": round(kr - ka_z, 4),
+                    "adapter_swap_drop": round(kr - ka_s, 4),
+                }
 
     def _mean(k: str) -> float:
         return round(float(np.mean([v[k] for v in per_task.values()])), 4) if per_task else 0.0
 
     return {
-        "intervention_scope": "matched_equal_task_delay_adapter_joint",
+        "intervention_scope": "matched_equal_task_delay_adapter_tokhist_joint",
         "matched_tasks": sorted(per_task.keys()),
+        "n_matched_tasks": len(per_task),
         "delay_zero_drop": _mean("delay_zero_drop"),
         "delay_swap_drop": _mean("delay_swap_drop"),
         "adapter_zero_drop": _mean("adapter_zero_drop"),
         "adapter_swap_drop": _mean("adapter_swap_drop"),
+        "tok_hist_zero_drop": _mean("tok_hist_zero_drop"),
+        "tok_hist_swap_drop": _mean("tok_hist_swap_drop"),
         "joint_zero_drop": _mean("joint_zero_drop"),
         "joint_swap_drop": _mean("joint_swap_drop"),
         "per_task": per_task,
+        "store_prefix_adapter_probe": store_probe,
     }
 
 
@@ -306,7 +367,8 @@ def eval_second_hop_counterfactual_v10(
 
         def _pred(st_dev, dis: bool = False) -> torch.Tensor:
             if hasattr(net, "zero_adapter_gates_") or getattr(net, "uses_register", False):
-                lg = net.forward_logits(ta, world_store=st_dev, world_ids=w0, disable_reads=dis)
+                # Never pass disable_reads=False to override an access_disabled=True model!
+                lg = net.forward_logits(ta, world_store=st_dev, world_ids=w0, disable_reads=(True if dis else None))
             else:
                 lg = net.forward_logits(ta)
             return lg[b_ar, ans_pos, :16].argmax(dim=-1)
@@ -395,19 +457,30 @@ def run_evo10_job(
     host_force_fp32 = bool(job.get("force_fp32", hspec.get("force_fp32", False)))
     iface_dict = job.get("interface")
     iface = RegisterInterfaceGeneV10.from_dict(iface_dict) if iface_dict else None
+    iface_id = str(job.get("interface_id", iface.canonical_key if iface else mode))
+    iface_lbl = str(job.get("interface_label", iface.short_label() if iface else mode))
+    dis_ctrl_key = str(job.get("disabled_ctrl_key", disabled_control_key_v10(iface) if iface else ""))
     dev_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"
     gpu_slot = os.getenv("CUDA_VISIBLE_DEVICES", "cpu") if device.type == "cuda" else "cpu"
+
+    def _fail_row(failure_kind: str, abort_reason: str, **extra) -> dict:
+        row = {
+            "job_id": job_id, "host_id": host_id, "mode": mode, "seed": seed, "steps": steps,
+            "stage": str(job.get("stage", "panel")), "gen": int(job.get("gen", 0)),
+            "origin": str(job.get("origin", "panel")),
+            "interface": iface_dict, "interface_id": iface_id, "interface_label": iface_lbl,
+            "disabled_ctrl_key": dis_ctrl_key,
+            "stable": False, "failure_kind": failure_kind, "abort_reason": abort_reason,
+        }
+        row.update(extra)
+        return row
 
     reporter.advance(1, "build", current_job=job_id)
     try:
         net = build_evo10_model(host_id, iface, seed=seed, device=device, mode=mode)
     except Exception as exc:
         tb = traceback.format_exc().strip().splitlines()[-3:]
-        return {
-            "job_id": job_id, "host_id": host_id, "mode": mode, "seed": seed, "steps": steps,
-            "interface": iface_dict, "stable": False, "failure_kind": "build_error",
-            "abort_reason": f"build_error:{type(exc).__name__}", "fail_diag": {"tb": tb},
-        }
+        return _fail_row("build_error", f"build_error:{type(exc).__name__}", fail_diag={"tb": tb})
 
     tot_p = sum(p.numel() for p in net.parameters())
     host_p, adap_p = net.host_vs_adapter_params() if isinstance(net, Evo10HostedModel) else (tot_p, 0)
@@ -430,17 +503,9 @@ def run_evo10_job(
                 la = net.forward_logits(t_chk, force_fp32=True)[:, :8]
                 lb = net.forward_logits(t_chk2, force_fp32=True)[:, :8]
             if float((la - lb).abs().max().item()) > 1e-4:
-                return {
-                    "job_id": job_id, "host_id": host_id, "mode": mode, "seed": seed, "steps": steps,
-                    "interface": iface_dict, "stable": False, "failure_kind": "causality_violation",
-                    "abort_reason": "causality_violation", "fail_diag": {"max_diff": float((la - lb).abs().max().item())},
-                }
+                return _fail_row("causality_violation", "causality_violation", fail_diag={"max_diff": float((la - lb).abs().max().item())})
     except Exception as exc:
-        return {
-            "job_id": job_id, "host_id": host_id, "mode": mode, "seed": seed, "steps": steps,
-            "interface": iface_dict, "stable": False, "failure_kind": "build_error",
-            "abort_reason": f"causality_err:{type(exc).__name__}",
-        }
+        return _fail_row("build_error", f"causality_err:{type(exc).__name__}")
 
     net.train()
     params, opt = build_worker_optimizer_v9(net, lr=lr_peak, use_graph=False, device=device)
@@ -523,12 +588,10 @@ def run_evo10_job(
     useful_tps = tps * useful_frac
 
     if abort_reason is not None:
-        return {
-            "job_id": job_id, "host_id": host_id, "mode": mode, "seed": seed, "steps": steps,
-            "steps_done": steps_done, "interface": iface_dict, "stable": False,
-            "failure_kind": "model_unstable", "abort_reason": abort_reason,
-            "init_loss": init_loss, "final_loss": final_loss, "seconds": round(train_sec, 3),
-        }
+        return _fail_row(
+            "model_unstable", abort_reason, steps_done=steps_done,
+            init_loss=init_loss, final_loss=final_loss, seconds=round(train_sec, 3),
+        )
 
     # --- Evaluation Phases (each advances monotonic work_units!) ---
     eval_bs = min(128, max(32, B))
@@ -561,15 +624,34 @@ def run_evo10_job(
     )
     max_psi = float("nan") if nonfin else max(probe_psi, float(leg_telem["max_abs_psi"]), float(k_tel["max_abs_psi"]))
     if nonfin or not (max_psi < MAX_SAFE_STATE_V9):
-        return {
-            "job_id": job_id, "host_id": host_id, "mode": mode, "seed": seed, "steps": steps,
-            "steps_done": steps_done, "interface": iface_dict, "stable": False,
-            "failure_kind": "model_unstable", "abort_reason": "eval_state_blowup",
-            "max_abs_psi": max_psi if math.isfinite(max_psi) else 999.0, "seconds": round(time.monotonic() - t0, 3),
-        }
+        return _fail_row(
+            "model_unstable", "eval_state_blowup", steps_done=steps_done,
+            max_abs_psi=(max_psi if math.isfinite(max_psi) else 999.0), seconds=round(time.monotonic() - t0, 3),
+        )
 
     reporter.advance(1, "eval_swap", current_job=job_id)
-    swap_probe = eval_world_swap_extended_v10(net, eval_bundle["swap_bench"], device)
+    swap_pairs_in = eval_bundle.get("swap_bench_pairs") or [eval_bundle["swap_bench"]]
+    swap_per_pair = [eval_world_swap_extended_v10(net, sp, device) for sp in swap_pairs_in]
+    swap_probe = dict(swap_per_pair[0])
+    if len(swap_per_pair) > 1:
+        boths = [float(x["both_correct_frac"]) for x in swap_per_pair]
+        unchs = [float(x["unchanged_acc_mean"]) for x in swap_per_pair]
+        swap_probe["multi_pair_n"] = len(swap_per_pair)
+        swap_probe["multi_pair_both_mean"] = round(float(np.mean(boths)), 4)
+        swap_probe["multi_pair_both_std"] = round(float(np.std(boths)), 4)
+        swap_probe["multi_pair_unchanged_acc_mean"] = round(float(np.mean(unchs)), 4)
+        swap_probe["per_pair"] = [
+            {
+                "pair_id": idx_p,
+                "world_a_acc": x["world_a_acc"],
+                "world_b_acc": x["world_b_acc"],
+                "both_correct_frac": x["both_correct_frac"],
+                "unchanged_acc_mean": x["unchanged_acc_mean"],
+                "unchanged_stability": x["unchanged_stability"],
+                "unchanged_incorrect_flip_rate": x["unchanged_incorrect_flip_rate"],
+            }
+            for idx_p, x in enumerate(swap_per_pair)
+        ]
 
     reporter.advance(1, "eval_hop2_cf", current_job=job_id)
     hop2_probe = eval_second_hop_counterfactual_v10(net, eval_bundle["hop2_cf"], device)
@@ -586,7 +668,10 @@ def run_evo10_job(
         swap_4mb_probe["n_distractors"] = s4["n_distractors"]
 
     reporter.advance(1, "eval_mem", current_job=job_id)
-    mem_probe = eval_memory_interventions_v10(net, legacy_suite, device=device, max_rows=min(64, int(job.get("eval_n") or 64)))
+    mem_probe = eval_memory_interventions_v10(
+        net, legacy_suite, device=device, max_rows=min(64, int(job.get("eval_n") or 64)),
+        know_suite=eval_bundle["suite"], know_store_dev=know_store_dev,
+    )
     lat_d = _measure_batch1_latency_ms(net, know_store_dev, device)
     k_tel["batch1_decode_ms_per_tok"] = lat_d["batch1_decode_ms_per_tok"]
     k_tel["prefill_16tok_ms_per_tok"] = lat_d["prefill_16tok_ms_per_tok"]
@@ -611,13 +696,18 @@ def run_evo10_job(
         "parent_id": str(job.get("parent_id", "")),
         "origin": str(job.get("origin", "panel")),
         "interface": iface_dict,
-        "interface_id": iface.canonical_key if iface else mode,
-        "interface_label": iface.short_label() if iface else mode,
+        "interface_id": iface_id,
+        "interface_label": iface_lbl,
+        "disabled_ctrl_key": dis_ctrl_key,
         "seed": seed,
         "steps": steps,
         "steps_done": steps_done,
         "nonfin_grad_skips": nonfin_grad_skips,
         "lr_peak": lr_peak,
+        "train_precision": "fp32" if (host_force_fp32 or device.type != "cuda") else "bf16_amp",
+        "eval_precision": "fp32" if (host_force_fp32 or device.type != "cuda") else "bf16_amp",
+        "allow_tf32": bool(torch.backends.cuda.matmul.allow_tf32) if device.type == "cuda" else False,
+        "tok_hist_state_bytes": int(getattr(net, "tok_hist_state_bytes", 0)),
         "split": str(job.get("split", "dev")),
         "final": bool(job.get("final", False)),
         "test_seed_offset": int(job.get("test_seed_offset", 0)),

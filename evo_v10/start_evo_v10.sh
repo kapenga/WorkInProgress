@@ -8,6 +8,19 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-4,5,6,7}"
+if command -v nvidia-smi >/dev/null 2>&1; then
+  N_PHYS_GPUS="$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | wc -l || echo 0)"
+  if [ "${N_PHYS_GPUS:-0}" -ge 8 ]; then
+    IFS=',' read -ra _SLOTS <<< "$CUDA_VISIBLE_DEVICES"
+    for _g in "${_SLOTS[@]}"; do
+      _g_trim="${_g//[[:space:]]/}"
+      if [[ "$_g_trim" =~ ^[0-3]$ ]]; then
+        echo "[ERROR] Refusing to launch on reserved GPUs 0-3 on 8-GPU node (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES)." >&2
+        exit 1
+      fi
+    done
+  fi
+fi
 
 OUT_DIR="${1:-runs/h200_evo10_interface}"
 STEPS="${2:-1800}"

@@ -64,7 +64,7 @@ from evo_v9_worlds import (
     world_to_records,
 )
 
-ARENA_V10_VERSION = "evo10_nmlabs_register_interface_v1"
+ARENA_V10_VERSION = "evo10_nmlabs_register_interface_v2"
 
 # Strictly disjoint Evo10 eval world base seeds (completely isolated from Evo9's 900k..999k!)
 EVO10_SPLIT_BASES: dict[str, int] = {
@@ -80,13 +80,62 @@ def evo10_train_world_base(seed: int) -> int:
     return 400_000 + (int(seed) % 10_000) * 64
 
 
-def _pack_single_world_compact(w: SyntheticWorld, seed: int, n_distractors: int = 32) -> WorldStorePack:
-    recs = world_to_records(w, n_distractors=n_distractors, seed=seed)
+def _make_shared_distractors_v10(seed: int, n_distractors: int) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Generate explicit world-ID-independent distractor `(key_16, val_16)` records shared identically across A/B pairs."""
+    if n_distractors <= 0:
+        return []
+    rng = np.random.RandomState(int(seed) & 0x7FFFFFFF)
+    out: list[tuple[np.ndarray, np.ndarray]] = []
+    for _ in range(n_distractors):
+        dk = rng.randn(REG_KEY_DIM).astype(np.float32)
+        dk /= max(1e-6, float(np.linalg.norm(dk)))
+        dv = encode_public_value(int(rng.randint(0, 16)), authority=0, valid=0.5)
+        out.append((dk, dv))
+    return out
+
+
+def _pack_single_world_compact(
+    w: SyntheticWorld,
+    seed: int,
+    n_distractors: int = 32,
+    shared_distractors: list[tuple[np.ndarray, np.ndarray]] | None = None,
+) -> WorldStorePack:
+    base_recs = world_to_records(w, n_distractors=0, seed=seed)
+    dist_recs = shared_distractors if shared_distractors is not None else _make_shared_distractors_v10(seed, n_distractors)
+    recs = base_recs + list(dist_recs)
     k, v, l0, l1 = build_indexed_world_tensor(recs, n_l0=4, n_l1=4, n_leaf=32)
     return WorldStorePack(
         keys=k[None], vals=v[None], l0_keys=l0[None], l1_keys=l1[None],
         n_l0=4, n_l1=4, n_leaf=32, active_facts_per_world=len(w.raw_records),
     )
+
+
+def _verify_paired_bsp_stores_v10(
+    pk_a: WorldStorePack,
+    pk_b: WorldStorePack,
+    changed_keys: set[tuple[int, int]],
+    facts_a: dict[tuple[int, int], int],
+    facts_b: dict[tuple[int, int], int],
+    label: str = "pair",
+) -> None:
+    """Strictly verify identical keys/indices, exact intended payload diff, and 100% oracle recall on BOTH sides!"""
+    assert np.array_equal(pk_a.keys, pk_b.keys), f"{label}: paired stores have differing keys!"
+    assert np.array_equal(pk_a.l0_keys, pk_b.l0_keys), f"{label}: paired stores have differing l0_keys!"
+    assert np.array_equal(pk_a.l1_keys, pk_b.l1_keys), f"{label}: paired stores have differing l1_keys!"
+    diff_slots = int(np.any(pk_a.vals != pk_b.vals, axis=-1).sum())
+    assert diff_slots == len(changed_keys), f"{label}: expected {len(changed_keys)} changed payload slots, got {diff_slots}"
+    for (e, r), va in facts_a.items():
+        if not (0 <= va < 16):
+            continue
+        vb = facts_b[(e, r)]
+        oa = oracle_lookup_world(pk_a, 0, e, r)
+        ob = oracle_lookup_world(pk_b, 0, e, r)
+        assert oa == va, f"{label}: World A oracle mismatch on {(e, r)}: expected {va}, got {oa}"
+        assert ob == vb, f"{label}: World B oracle mismatch on {(e, r)}: expected {vb}, got {ob}"
+        if (e, r) in changed_keys:
+            assert va != vb, f"{label}: changed key {(e, r)} did not change value!"
+        else:
+            assert va == vb, f"{label}: untouched key {(e, r)} changed value!"
 
 
 def build_second_hop_counterfactual_v10(
@@ -132,12 +181,13 @@ def build_second_hop_counterfactual_v10(
         for r2 in rels:
             if (v1_a, r2) not in numeric_keys:
                 continue
-            ans_a = numeric_keys[(v1_a, r2)]
-            if (v1_a, r2) in mutated_hop1_keys:
+            if (v1_a, r2) == (e, r1) or (v1_a, r2) in mutated_hop1_keys:
                 continue
+            ans_a = numeric_keys[(v1_a, r2)]
             cands_b = [
                 v1_b for v1_b in range(16)
                 if v1_b != v1_a
+                and (v1_b, r2) != (e, r1)
                 and (v1_b, r2) in numeric_keys
                 and (v1_b, r2) not in mutated_hop1_keys
                 and numeric_keys[(v1_b, r2)] != ans_a
@@ -154,6 +204,14 @@ def build_second_hop_counterfactual_v10(
             protected_hop2_keys.add((v1_b, r2))
             hop1_mut_facts[(e, r1)] = v1_b
             hop1_pairs.append((e, r1, r2, ans_a, ans_b))
+
+    # Recompute & verify BOTH chains after ALL hop-1 edits are finalized!
+    for e, r1, r2, aa, ab in hop1_pairs:
+        h1a = base_facts[(e, r1)]
+        h2a = base_facts[(h1a, r2)]
+        h1b = hop1_mut_facts[(e, r1)]
+        h2b = hop1_mut_facts[(h1b, r2)]
+        assert h2a == aa and h2b == ab and aa != ab, f"hop1_only_cf chain collision on {(e, r1, r2)}: A={h2a}/{aa} B={h2b}/{ab}"
 
     # Build clean SyntheticWorlds from resolved single-authority facts so oracle recall is exact 100%!
     def _world_from_resolved(wid: int, fmap: dict[tuple[int, int], int]) -> SyntheticWorld:
@@ -196,13 +254,24 @@ def build_second_hop_counterfactual_v10(
                 hop2_pairs.append((e, r1, r2, ans_a, ans_b))
                 break
 
+    for e, r1, r2, aa, ab in hop2_pairs:
+        h1a = base_facts[(e, r1)]
+        h2a = base_facts[(h1a, r2)]
+        h1b = hop2_mut_facts[(e, r1)]
+        h2b = hop2_mut_facts[(h1b, r2)]
+        assert h1a == h1b and h2a == aa and h2b == ab and aa != ab, f"hop2_only_cf chain collision on {(e, r1, r2)}"
+
     wb_hop2 = _world_from_resolved(2, hop2_mut_facts)
 
-    pack_a = _pack_single_world_compact(wa_clean, base_seed + 601, n_distractors=n_distractors)
-    pack_b1 = _pack_single_world_compact(wb_hop1, base_seed + 601, n_distractors=n_distractors)
-    pack_b2 = _pack_single_world_compact(wb_hop2, base_seed + 601, n_distractors=n_distractors)
+    # Share IDENTICAL distractor records across A, B_hop1, and B_hop2 -> exact identical keys & indices!
+    shared_dist = _make_shared_distractors_v10(base_seed + 601, n_distractors)
+    pack_a = _pack_single_world_compact(wa_clean, base_seed + 601, shared_distractors=shared_dist)
+    pack_b1 = _pack_single_world_compact(wb_hop1, base_seed + 601, shared_distractors=shared_dist)
+    pack_b2 = _pack_single_world_compact(wb_hop2, base_seed + 601, shared_distractors=shared_dist)
+    _verify_paired_bsp_stores_v10(pack_a, pack_b1, mutated_hop1_keys, base_facts, hop1_mut_facts, label="hop1_only_cf")
+    _verify_paired_bsp_stores_v10(pack_a, pack_b2, mutated_hop2_keys, base_facts, hop2_mut_facts, label="hop2_only_cf")
 
-    def _pack_pairs(plist: list[tuple[int, int, int, int, int]], pk_a: WorldStorePack, pk_b: WorldStorePack):
+    def _pack_pairs(plist: list[tuple[int, int, int, int, int]], pk_a: WorldStorePack, pk_b: WorldStorePack, tag: str):
         n = len(plist)
         ta = np.full((n, SEQ_LEN_V9), TOK_PAD, dtype=np.int64)
         tb = np.full((n, SEQ_LEN_V9), TOK_PAD, dtype=np.int64)
@@ -218,24 +287,28 @@ def build_second_hop_counterfactual_v10(
             h2_b = oracle_lookup_world(pk_b, 0, h1_b, r2) if 0 <= h1_b < 16 else TOK_UNK
             ora_a += int(h2_a == aa)
             ora_b += int(h2_b == ab)
+        acc_a = float(ora_a / max(1, n))
+        acc_b = float(ora_b / max(1, n))
+        assert acc_a == 1.0 and acc_b == 1.0, f"{tag}: packed 2-hop oracle < 1.0 (A={acc_a}, B={acc_b})!"
         return {
             "tokens_a": ta,
             "tokens_b": tb,
             "mask": mk,
             "n_pairs": n,
-            "oracle_a_acc": float(ora_a / max(1, n)),
-            "oracle_b_acc": float(ora_b / max(1, n)),
+            "oracle_a_acc": acc_a,
+            "oracle_b_acc": acc_b,
         }
 
     return {
+        "intervention_kind": "batch_disjoint_interventions",
         "pack_a": pack_a,
         "pack_b_hop1": pack_b1,
         "pack_b_hop2": pack_b2,
         "world_a": wa_clean,
         "world_b_hop1": wb_hop1,
         "world_b_hop2": wb_hop2,
-        "hop1_only_cf": _pack_pairs(hop1_pairs, pack_a, pack_b1),
-        "hop2_only_cf": _pack_pairs(hop2_pairs, pack_a, pack_b2),
+        "hop1_only_cf": _pack_pairs(hop1_pairs, pack_a, pack_b1, "hop1_only_cf"),
+        "hop2_only_cf": _pack_pairs(hop2_pairs, pack_a, pack_b2, "hop2_only_cf"),
     }
 
 
@@ -376,79 +449,92 @@ def build_knowledge_suite_v10(
     for dom in KNOWLEDGE_TASKS_V9:
         suite[dom] = _gen_knowledge_domain_batch(dom, worlds, n_per_task, rng, heldout_rules=heldout)
 
-    # Direct World-Swap benchmark (compact 512-slot, identical prompts, changed vs unchanged facts!)
+    # Multi-pair Direct World-Swap benchmarks (3 independent world pairs for cross-world variability!)
+    # Every pair shares IDENTICAL distractor records & exact identical keys/indices with 100% oracle recall!
     n_sw = min(n_per_task, 64)
-    w_a = generate_synthetic_world(base_seed + 701, n_distractors=n_distractors)
-    keys_all = sorted(k for k, v in w_a.conflicts.items() if 0 <= v < 16)
-    rng.shuffle(keys_all)
-    half = len(keys_all) // 2
-    ch_keys = keys_all[:half]
-    un_keys = keys_all[half:]
-    fa = {k: w_a.conflicts[k] for k in keys_all}
-    fb = dict(fa)
-    for k in ch_keys:
-        fb[k] = (fa[k] + rng.randint(1, 15)) % 16
+    swap_bench_pairs: list[dict] = []
+    for pair_idx in range(3):
+        p_rng = random.Random(base_seed + 700 + pair_idx * 97)
+        w_a = generate_synthetic_world(base_seed + 701 + pair_idx * 17, n_distractors=0)
+        keys_all = sorted(k for k, v in w_a.conflicts.items() if 0 <= v < 16)
+        p_rng.shuffle(keys_all)
+        half = len(keys_all) // 2
+        ch_keys = keys_all[:half]
+        un_keys = keys_all[half:]
+        fa = {k: w_a.conflicts[k] for k in keys_all}
+        fb = dict(fa)
+        for k in ch_keys:
+            fb[k] = (fa[k] + p_rng.randint(1, 15)) % 16
 
-    def _mk_sw_world(wid: int, fmap: dict[tuple[int, int], int]) -> SyntheticWorld:
-        raw = [(e, r, v, 2) for (e, r), v in sorted(fmap.items())]
-        return SyntheticWorld(wid, dict(fmap), raw, dict(w_a.aliases), dict(fmap), dict(fmap), list(w_a.missing_keys))
+        def _mk_sw_world(wid: int, fmap: dict[tuple[int, int], int], ref_w: SyntheticWorld = w_a) -> SyntheticWorld:
+            raw = [(e, r, v, 2) for (e, r), v in sorted(fmap.items())]
+            return SyntheticWorld(wid, dict(fmap), raw, dict(ref_w.aliases), dict(fmap), dict(fmap), list(ref_w.missing_keys))
 
-    sw_wa = _mk_sw_world(0, fa)
-    sw_wb = _mk_sw_world(1, fb)
-    pk_a = _pack_single_world_compact(sw_wa, base_seed + 711, n_distractors=n_distractors)
-    pk_b = _pack_single_world_compact(sw_wb, base_seed + 711, n_distractors=n_distractors)
+        sw_wa = _mk_sw_world(0, fa)
+        sw_wb = _mk_sw_world(1, fb)
+        shared_dist_sw = _make_shared_distractors_v10(base_seed + 711 + pair_idx * 31, n_distractors)
+        pk_a = _pack_single_world_compact(sw_wa, base_seed + 711 + pair_idx * 31, shared_distractors=shared_dist_sw)
+        pk_b = _pack_single_world_compact(sw_wb, base_seed + 711 + pair_idx * 31, shared_distractors=shared_dist_sw)
+        _verify_paired_bsp_stores_v10(pk_a, pk_b, set(ch_keys), fa, fb, label=f"direct_swap_p{pair_idx}")
 
-    ch_ta = np.full((n_sw, SEQ_LEN_V9), TOK_PAD, dtype=np.int64)
-    ch_tb = np.full((n_sw, SEQ_LEN_V9), TOK_PAD, dtype=np.int64)
-    ch_m = np.zeros((n_sw, SEQ_LEN_V9), dtype=bool)
-    un_ta = np.full((n_sw, SEQ_LEN_V9), TOK_PAD, dtype=np.int64)
-    un_tb = np.full((n_sw, SEQ_LEN_V9), TOK_PAD, dtype=np.int64)
-    un_m = np.zeros((n_sw, SEQ_LEN_V9), dtype=bool)
-    ora_a = ora_b = 0
-    for i in range(n_sw):
-        ec, rc = ch_keys[i % len(ch_keys)]
-        va, vb = fa[(ec, rc)], fb[(ec, rc)]
-        ch_ta[i], ch_m[i] = _pack_seq([TOK_WORLD_SEP, TOK_Q, ec, rc, TOK_EQ, va], 5, va)
-        ch_tb[i], _ = _pack_seq([TOK_WORLD_SEP, TOK_Q, ec, rc, TOK_EQ, vb], 5, vb)
-        ora_a += int(oracle_lookup_world(pk_a, 0, ec, rc) == va)
-        ora_b += int(oracle_lookup_world(pk_b, 0, ec, rc) == vb)
+        ch_ta = np.full((n_sw, SEQ_LEN_V9), TOK_PAD, dtype=np.int64)
+        ch_tb = np.full((n_sw, SEQ_LEN_V9), TOK_PAD, dtype=np.int64)
+        ch_m = np.zeros((n_sw, SEQ_LEN_V9), dtype=bool)
+        un_ta = np.full((n_sw, SEQ_LEN_V9), TOK_PAD, dtype=np.int64)
+        un_tb = np.full((n_sw, SEQ_LEN_V9), TOK_PAD, dtype=np.int64)
+        un_m = np.zeros((n_sw, SEQ_LEN_V9), dtype=bool)
+        ora_a = ora_b = ora_ua = ora_ub = 0
+        for i in range(n_sw):
+            ec, rc = ch_keys[i % len(ch_keys)]
+            va, vb = fa[(ec, rc)], fb[(ec, rc)]
+            ch_ta[i], ch_m[i] = _pack_seq([TOK_WORLD_SEP, TOK_Q, ec, rc, TOK_EQ, va], 5, va)
+            ch_tb[i], _ = _pack_seq([TOK_WORLD_SEP, TOK_Q, ec, rc, TOK_EQ, vb], 5, vb)
+            ora_a += int(oracle_lookup_world(pk_a, 0, ec, rc) == va)
+            ora_b += int(oracle_lookup_world(pk_b, 0, ec, rc) == vb)
 
-        eu, ru = un_keys[i % len(un_keys)]
-        vu = fa[(eu, ru)]
-        un_ta[i], un_m[i] = _pack_seq([TOK_WORLD_SEP, TOK_Q, eu, ru, TOK_EQ, vu], 5, vu)
-        un_tb[i], _ = _pack_seq([TOK_WORLD_SEP, TOK_Q, eu, ru, TOK_EQ, vu], 5, vu)
+            eu, ru = un_keys[i % len(un_keys)]
+            vu = fa[(eu, ru)]
+            un_ta[i], un_m[i] = _pack_seq([TOK_WORLD_SEP, TOK_Q, eu, ru, TOK_EQ, vu], 5, vu)
+            un_tb[i], _ = _pack_seq([TOK_WORLD_SEP, TOK_Q, eu, ru, TOK_EQ, vu], 5, vu)
+            ora_ua += int(oracle_lookup_world(pk_a, 0, eu, ru) == vu)
+            ora_ub += int(oracle_lookup_world(pk_b, 0, eu, ru) == vu)
 
-    pk_empty = WorldStorePack(
-        keys=np.zeros_like(pk_a.keys), vals=np.zeros_like(pk_a.vals),
-        l0_keys=np.zeros_like(pk_a.l0_keys), l1_keys=np.zeros_like(pk_a.l1_keys),
-        n_l0=pk_a.n_l0, n_l1=pk_a.n_l1, n_leaf=pk_a.n_leaf, active_facts_per_world=0,
-    )
-    rng_sh2 = np.random.RandomState(base_seed + 722)
-    perm_v2 = rng_sh2.permutation(pk_a.vals.shape[1])
-    pk_shuf = WorldStorePack(
-        keys=pk_a.keys.copy(), vals=pk_a.vals[:, perm_v2, :].copy(),
-        l0_keys=pk_a.l0_keys.copy(), l1_keys=pk_a.l1_keys.copy(),
-        n_l0=pk_a.n_l0, n_l1=pk_a.n_l1, n_leaf=pk_a.n_leaf, active_facts_per_world=pk_a.active_facts_per_world,
-    )
+        pk_empty = WorldStorePack(
+            keys=np.zeros_like(pk_a.keys), vals=np.zeros_like(pk_a.vals),
+            l0_keys=np.zeros_like(pk_a.l0_keys), l1_keys=np.zeros_like(pk_a.l1_keys),
+            n_l0=pk_a.n_l0, n_l1=pk_a.n_l1, n_leaf=pk_a.n_leaf, active_facts_per_world=0,
+        )
+        rng_sh2 = np.random.RandomState(base_seed + 722 + pair_idx * 31)
+        perm_v2 = rng_sh2.permutation(pk_a.vals.shape[1])
+        pk_shuf = WorldStorePack(
+            keys=pk_a.keys.copy(), vals=pk_a.vals[:, perm_v2, :].copy(),
+            l0_keys=pk_a.l0_keys.copy(), l1_keys=pk_a.l1_keys.copy(),
+            n_l0=pk_a.n_l0, n_l1=pk_a.n_l1, n_leaf=pk_a.n_leaf, active_facts_per_world=pk_a.active_facts_per_world,
+        )
+        assert ora_a == n_sw and ora_b == n_sw and ora_ua == n_sw and ora_ub == n_sw
+        swap_bench_pairs.append({
+            "pair_id": pair_idx,
+            "intervention_kind": "batch_disjoint_interventions",
+            "pack_a": pk_a,
+            "pack_b": pk_b,
+            "pack_empty": pk_empty,
+            "pack_shuf": pk_shuf,
+            "world_a": sw_wa,
+            "world_b": sw_wb,
+            "changed_tokens_a": ch_ta,
+            "changed_tokens_b": ch_tb,
+            "changed_mask": ch_m,
+            "unchanged_tokens": un_ta,
+            "unchanged_tokens_a": un_ta,
+            "unchanged_tokens_b": un_tb,
+            "unchanged_mask": un_m,
+            "oracle_world_a_acc": float(ora_a / max(1, n_sw)),
+            "oracle_world_b_acc": float(ora_b / max(1, n_sw)),
+            "oracle_unchanged_a_acc": float(ora_ua / max(1, n_sw)),
+            "oracle_unchanged_b_acc": float(ora_ub / max(1, n_sw)),
+        })
 
-    swap_bench = {
-        "pack_a": pk_a,
-        "pack_b": pk_b,
-        "pack_empty": pk_empty,
-        "pack_shuf": pk_shuf,
-        "world_a": sw_wa,
-        "world_b": sw_wb,
-        "changed_tokens_a": ch_ta,
-        "changed_tokens_b": ch_tb,
-        "changed_mask": ch_m,
-        "unchanged_tokens": un_ta,
-        "unchanged_tokens_a": un_ta,
-        "unchanged_tokens_b": un_tb,
-        "unchanged_mask": un_m,
-        "oracle_world_a_acc": float(ora_a / max(1, n_sw)),
-        "oracle_world_b_acc": float(ora_b / max(1, n_sw)),
-    }
-
+    swap_bench = swap_bench_pairs[0]
     hop2_cf = build_second_hop_counterfactual_v10(base_seed, n_pairs=min(n_per_task, 64), n_distractors=n_distractors)
     swap_4mb = build_full_4mb_swap_bench_v10(base_seed, n_pairs=min(n_per_task, 64), n_distractors=n_4mb_distractors) if include_4mb else None
 
@@ -457,6 +543,7 @@ def build_knowledge_suite_v10(
         "pack": pack,
         "worlds": worlds,
         "swap_bench": swap_bench,
+        "swap_bench_pairs": swap_bench_pairs,
         "hop2_cf": hop2_cf,
         "swap_4mb": swap_4mb,
     }
@@ -505,7 +592,7 @@ def build_or_load_stream_v10(
         active_facts_per_world=int(np.mean([len(w.raw_records) for w in worlds])),
     )
 
-    tag = f"v10masked_s{seed}_st{steps}_b{batch_size}_kf{int(round(100*know_frac))}_w{n_train_worlds}_{arena_mix}"
+    tag = f"v10v2masked_s{seed}_st{steps}_b{batch_size}_kf{int(round(100*know_frac))}_w{n_train_worlds}_{arena_mix}"
     tok_p = cache_dir / f"{tag}_tok.npy"
     wid_p = cache_dir / f"{tag}_wid.npy"
     msk_p = cache_dir / f"{tag}_msk.npy"
@@ -519,6 +606,22 @@ def build_or_load_stream_v10(
         loss_masks = np.ones((steps, batch_size, SEQ_LEN_V9), dtype=bool)
         dom_order = ("know_direct", "know_assoc", "know_multihop", "know_apply", "know_conflict")
         dom_weights = (0.30, 0.20, 0.22, 0.16, 0.12)
+
+        # Persistent seeded shuffled world cycles per domain -> uniform coverage across ALL n_train_worlds!
+        dom_rngs = {d: random.Random(train_base + 500 + di * 37) for di, d in enumerate(dom_order)}
+        dom_pools: dict[str, list[int]] = {d: [] for d in dom_order}
+
+        def _next_wids(dname: str, count: int) -> list[int]:
+            out_w: list[int] = []
+            pool = dom_pools[dname]
+            drng = dom_rngs[dname]
+            while len(out_w) < count:
+                if not pool:
+                    pool.extend(range(n_train_worlds))
+                    drng.shuffle(pool)
+                out_w.append(pool.pop())
+            return out_w
+
         for st in range(steps):
             # Progressive curriculum across horizon
             prog = st / max(1, steps - 1)
@@ -533,11 +636,17 @@ def build_or_load_stream_v10(
             for idx_k, dname in enumerate(dom_pick):
                 by_dom.setdefault(dname, []).append(batch_size - n_know_per_batch + idx_k)
             for dname, slots in by_dom.items():
-                sub = _gen_knowledge_domain_batch(dname, worlds, len(slots), rng, heldout_rules=False)
+                chosen_wids = _next_wids(dname, len(slots))
+                chosen_worlds = [worlds[wi] for wi in chosen_wids]
+                sub = _gen_knowledge_domain_batch(dname, chosen_worlds, len(slots), rng, heldout_rules=False)
                 for j_s, row_idx in enumerate(slots):
                     batches[st, row_idx] = sub["tokens"][j_s]
-                    wids[st, row_idx] = sub["world_ids"][j_s]
+                    # Preserve true global world ID (`sub["world_ids"][j_s] == j_s`)!
+                    wids[st, row_idx] = chosen_wids[int(sub["world_ids"][j_s])]
                     loss_masks[st, row_idx] = sub["mask"][j_s]
+        if steps >= 100 and n_train_worlds > 1:
+            occ_counts = np.bincount(wids[wids >= 0], minlength=n_train_worlds)
+            assert int(occ_counts.min()) > 0, f"Unbalanced training stream: world counts={occ_counts.tolist()}"
         np.save(tok_p, batches)
         np.save(wid_p, wids)
         np.save(msk_p, loss_masks)

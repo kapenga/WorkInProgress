@@ -1,0 +1,878 @@
+{
+  "device": "cuda:0",
+  "codec": "vreg_v1_struct",
+  "steps": 800,
+  "seed": 4201,
+  "results": [
+    {
+      "arm_name": "1_supplied_row_decoder",
+      "arm_kind": "supplied_row_decoder",
+      "addr_mode": "scalar_interp",
+      "n_groups": 16,
+      "codec": "vreg_v1_struct",
+      "seed": 4201,
+      "steps": 800,
+      "final_loss": 0.0,
+      "interp": {
+        "both_mean": 1.0,
+        "both_std": 0.0,
+        "world_a_mean": 1.0,
+        "unch_acc_mean": 1.0,
+        "unch_stab_mean": 1.0,
+        "empty_mean": 0.099,
+        "disabled_mean": 0.099,
+        "per_pair": [
+          {
+            "world_a": 1.0,
+            "world_b": 1.0,
+            "both": 1.0,
+            "empty": 0.15625,
+            "disabled": 0.15625,
+            "unch_acc": 1.0,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 1.0,
+            "world_b": 1.0,
+            "both": 1.0,
+            "empty": 0.078125,
+            "disabled": 0.078125,
+            "unch_acc": 1.0,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 1.0,
+            "world_b": 1.0,
+            "both": 1.0,
+            "empty": 0.0625,
+            "disabled": 0.0625,
+            "unch_acc": 1.0,
+            "unch_stab": 1.0
+          }
+        ]
+      },
+      "nearest": {
+        "both_mean": 1.0,
+        "both_std": 0.0,
+        "world_a_mean": 1.0,
+        "unch_acc_mean": 1.0,
+        "unch_stab_mean": 1.0,
+        "empty_mean": 0.099,
+        "disabled_mean": 0.099,
+        "per_pair": [
+          {
+            "world_a": 1.0,
+            "world_b": 1.0,
+            "both": 1.0,
+            "empty": 0.15625,
+            "disabled": 0.15625,
+            "unch_acc": 1.0,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 1.0,
+            "world_b": 1.0,
+            "both": 1.0,
+            "empty": 0.078125,
+            "disabled": 0.078125,
+            "unch_acc": 1.0,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 1.0,
+            "world_b": 1.0,
+            "both": 1.0,
+            "empty": 0.0625,
+            "disabled": 0.0625,
+            "unch_acc": 1.0,
+            "unch_stab": 1.0
+          }
+        ]
+      },
+      "seconds": 5.91
+    },
+    {
+      "arm_name": "2a_fixed_dec_scalar_G256",
+      "arm_kind": "fixed_pub_decoder",
+      "addr_mode": "scalar_interp",
+      "n_groups": 256,
+      "codec": "vreg_v1_struct",
+      "seed": 4201,
+      "steps": 800,
+      "final_loss": 2.6497,
+      "interp": {
+        "both_mean": 0.0,
+        "both_std": 0.0,
+        "world_a_mean": 0.0469,
+        "unch_acc_mean": 0.0625,
+        "unch_stab_mean": 1.0,
+        "empty_mean": 0.0469,
+        "disabled_mean": 0.0469,
+        "per_pair": [
+          {
+            "world_a": 0.078125,
+            "world_b": 0.109375,
+            "both": 0.0,
+            "empty": 0.078125,
+            "disabled": 0.078125,
+            "unch_acc": 0.0625,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 0.03125,
+            "world_b": 0.125,
+            "both": 0.0,
+            "empty": 0.03125,
+            "disabled": 0.03125,
+            "unch_acc": 0.046875,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 0.03125,
+            "world_b": 0.0625,
+            "both": 0.0,
+            "empty": 0.03125,
+            "disabled": 0.03125,
+            "unch_acc": 0.078125,
+            "unch_stab": 1.0
+          }
+        ]
+      },
+      "nearest": {
+        "both_mean": 0.0,
+        "both_std": 0.0,
+        "world_a_mean": 0.0469,
+        "unch_acc_mean": 0.0625,
+        "unch_stab_mean": 1.0,
+        "empty_mean": 0.0469,
+        "disabled_mean": 0.0469,
+        "per_pair": [
+          {
+            "world_a": 0.078125,
+            "world_b": 0.109375,
+            "both": 0.0,
+            "empty": 0.078125,
+            "disabled": 0.078125,
+            "unch_acc": 0.0625,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 0.03125,
+            "world_b": 0.125,
+            "both": 0.0,
+            "empty": 0.03125,
+            "disabled": 0.03125,
+            "unch_acc": 0.046875,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 0.03125,
+            "world_b": 0.0625,
+            "both": 0.0,
+            "empty": 0.03125,
+            "disabled": 0.03125,
+            "unch_acc": 0.078125,
+            "unch_stab": 1.0
+          }
+        ]
+      },
+      "seconds": 5.66
+    },
+    {
+      "arm_name": "2b_fixed_dec_scalar_G16",
+      "arm_kind": "fixed_pub_decoder",
+      "addr_mode": "scalar_interp",
+      "n_groups": 16,
+      "codec": "vreg_v1_struct",
+      "seed": 4201,
+      "steps": 800,
+      "final_loss": 2.6444,
+      "interp": {
+        "both_mean": 0.0,
+        "both_std": 0.0,
+        "world_a_mean": 0.0469,
+        "unch_acc_mean": 0.0625,
+        "unch_stab_mean": 1.0,
+        "empty_mean": 0.0469,
+        "disabled_mean": 0.0469,
+        "per_pair": [
+          {
+            "world_a": 0.046875,
+            "world_b": 0.109375,
+            "both": 0.0,
+            "empty": 0.046875,
+            "disabled": 0.046875,
+            "unch_acc": 0.09375,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 0.0625,
+            "world_b": 0.09375,
+            "both": 0.0,
+            "empty": 0.0625,
+            "disabled": 0.0625,
+            "unch_acc": 0.046875,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 0.03125,
+            "world_b": 0.015625,
+            "both": 0.0,
+            "empty": 0.03125,
+            "disabled": 0.03125,
+            "unch_acc": 0.046875,
+            "unch_stab": 1.0
+          }
+        ]
+      },
+      "nearest": {
+        "both_mean": 0.0,
+        "both_std": 0.0,
+        "world_a_mean": 0.0469,
+        "unch_acc_mean": 0.0625,
+        "unch_stab_mean": 1.0,
+        "empty_mean": 0.0469,
+        "disabled_mean": 0.0469,
+        "per_pair": [
+          {
+            "world_a": 0.046875,
+            "world_b": 0.109375,
+            "both": 0.0,
+            "empty": 0.046875,
+            "disabled": 0.046875,
+            "unch_acc": 0.09375,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 0.0625,
+            "world_b": 0.09375,
+            "both": 0.0,
+            "empty": 0.0625,
+            "disabled": 0.0625,
+            "unch_acc": 0.046875,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 0.03125,
+            "world_b": 0.015625,
+            "both": 0.0,
+            "empty": 0.03125,
+            "disabled": 0.03125,
+            "unch_acc": 0.046875,
+            "unch_stab": 1.0
+          }
+        ]
+      },
+      "seconds": 5.74
+    },
+    {
+      "arm_name": "2c_fixed_dec_scalar_G1",
+      "arm_kind": "fixed_pub_decoder",
+      "addr_mode": "scalar_interp",
+      "n_groups": 1,
+      "codec": "vreg_v1_struct",
+      "seed": 4201,
+      "steps": 800,
+      "final_loss": 2.6354,
+      "interp": {
+        "both_mean": 0.0,
+        "both_std": 0.0,
+        "world_a_mean": 0.0469,
+        "unch_acc_mean": 0.0573,
+        "unch_stab_mean": 1.0,
+        "empty_mean": 0.0469,
+        "disabled_mean": 0.0469,
+        "per_pair": [
+          {
+            "world_a": 0.046875,
+            "world_b": 0.09375,
+            "both": 0.0,
+            "empty": 0.046875,
+            "disabled": 0.046875,
+            "unch_acc": 0.046875,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 0.0625,
+            "world_b": 0.125,
+            "both": 0.0,
+            "empty": 0.0625,
+            "disabled": 0.0625,
+            "unch_acc": 0.0625,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 0.03125,
+            "world_b": 0.03125,
+            "both": 0.0,
+            "empty": 0.03125,
+            "disabled": 0.03125,
+            "unch_acc": 0.0625,
+            "unch_stab": 1.0
+          }
+        ]
+      },
+      "nearest": {
+        "both_mean": 0.0,
+        "both_std": 0.0,
+        "world_a_mean": 0.0469,
+        "unch_acc_mean": 0.0573,
+        "unch_stab_mean": 1.0,
+        "empty_mean": 0.0469,
+        "disabled_mean": 0.0469,
+        "per_pair": [
+          {
+            "world_a": 0.046875,
+            "world_b": 0.09375,
+            "both": 0.0,
+            "empty": 0.046875,
+            "disabled": 0.046875,
+            "unch_acc": 0.046875,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 0.0625,
+            "world_b": 0.125,
+            "both": 0.0,
+            "empty": 0.0625,
+            "disabled": 0.0625,
+            "unch_acc": 0.0625,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 0.03125,
+            "world_b": 0.03125,
+            "both": 0.0,
+            "empty": 0.03125,
+            "disabled": 0.03125,
+            "unch_acc": 0.0625,
+            "unch_stab": 1.0
+          }
+        ]
+      },
+      "seconds": 5.76
+    },
+    {
+      "arm_name": "2d_fixed_dec_hier64_G1",
+      "arm_kind": "fixed_pub_decoder",
+      "addr_mode": "hier64x64",
+      "n_groups": 1,
+      "codec": "vreg_v1_struct",
+      "seed": 4201,
+      "steps": 800,
+      "final_loss": 1.9062,
+      "interp": {
+        "both_mean": 0.276,
+        "both_std": 0.0074,
+        "world_a_mean": 0.3073,
+        "unch_acc_mean": 0.3646,
+        "unch_stab_mean": 1.0,
+        "empty_mean": 0.0521,
+        "disabled_mean": 0.0521,
+        "per_pair": [
+          {
+            "world_a": 0.328125,
+            "world_b": 0.359375,
+            "both": 0.28125,
+            "empty": 0.046875,
+            "disabled": 0.046875,
+            "unch_acc": 0.375,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 0.265625,
+            "world_b": 0.375,
+            "both": 0.265625,
+            "empty": 0.046875,
+            "disabled": 0.046875,
+            "unch_acc": 0.34375,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 0.328125,
+            "world_b": 0.34375,
+            "both": 0.28125,
+            "empty": 0.0625,
+            "disabled": 0.0625,
+            "unch_acc": 0.375,
+            "unch_stab": 1.0
+          }
+        ]
+      },
+      "nearest": {
+        "both_mean": 0.276,
+        "both_std": 0.0074,
+        "world_a_mean": 0.3073,
+        "unch_acc_mean": 0.3646,
+        "unch_stab_mean": 1.0,
+        "empty_mean": 0.0521,
+        "disabled_mean": 0.0521,
+        "per_pair": [
+          {
+            "world_a": 0.328125,
+            "world_b": 0.359375,
+            "both": 0.28125,
+            "empty": 0.046875,
+            "disabled": 0.046875,
+            "unch_acc": 0.375,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 0.265625,
+            "world_b": 0.375,
+            "both": 0.265625,
+            "empty": 0.046875,
+            "disabled": 0.046875,
+            "unch_acc": 0.34375,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 0.328125,
+            "world_b": 0.34375,
+            "both": 0.28125,
+            "empty": 0.0625,
+            "disabled": 0.0625,
+            "unch_acc": 0.375,
+            "unch_stab": 1.0
+          }
+        ]
+      },
+      "seconds": 11.49
+    },
+    {
+      "arm_name": "2e_fixed_dec_pubkey_page_G16",
+      "arm_kind": "fixed_pub_decoder",
+      "addr_mode": "pubkey_page_learned_off",
+      "n_groups": 16,
+      "codec": "vreg_v1_struct",
+      "seed": 4201,
+      "steps": 800,
+      "final_loss": 0.302,
+      "interp": {
+        "both_mean": 1.0,
+        "both_std": 0.0,
+        "world_a_mean": 1.0,
+        "unch_acc_mean": 1.0,
+        "unch_stab_mean": 1.0,
+        "empty_mean": 0.0729,
+        "disabled_mean": 0.0729,
+        "per_pair": [
+          {
+            "world_a": 1.0,
+            "world_b": 1.0,
+            "both": 1.0,
+            "empty": 0.03125,
+            "disabled": 0.03125,
+            "unch_acc": 1.0,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 1.0,
+            "world_b": 1.0,
+            "both": 1.0,
+            "empty": 0.109375,
+            "disabled": 0.109375,
+            "unch_acc": 1.0,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 1.0,
+            "world_b": 1.0,
+            "both": 1.0,
+            "empty": 0.078125,
+            "disabled": 0.078125,
+            "unch_acc": 1.0,
+            "unch_stab": 1.0
+          }
+        ]
+      },
+      "nearest": {
+        "both_mean": 1.0,
+        "both_std": 0.0,
+        "world_a_mean": 1.0,
+        "unch_acc_mean": 1.0,
+        "unch_stab_mean": 1.0,
+        "empty_mean": 0.0729,
+        "disabled_mean": 0.0729,
+        "per_pair": [
+          {
+            "world_a": 1.0,
+            "world_b": 1.0,
+            "both": 1.0,
+            "empty": 0.03125,
+            "disabled": 0.03125,
+            "unch_acc": 1.0,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 1.0,
+            "world_b": 1.0,
+            "both": 1.0,
+            "empty": 0.109375,
+            "disabled": 0.109375,
+            "unch_acc": 1.0,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 1.0,
+            "world_b": 1.0,
+            "both": 1.0,
+            "empty": 0.078125,
+            "disabled": 0.078125,
+            "unch_acc": 1.0,
+            "unch_stab": 1.0
+          }
+        ]
+      },
+      "seconds": 9.67
+    },
+    {
+      "arm_name": "2f_fixed_dec_pubkey_page_G1",
+      "arm_kind": "fixed_pub_decoder",
+      "addr_mode": "pubkey_page_learned_off",
+      "n_groups": 1,
+      "codec": "vreg_v1_struct",
+      "seed": 4201,
+      "steps": 800,
+      "final_loss": 0.3072,
+      "interp": {
+        "both_mean": 1.0,
+        "both_std": 0.0,
+        "world_a_mean": 1.0,
+        "unch_acc_mean": 1.0,
+        "unch_stab_mean": 1.0,
+        "empty_mean": 0.1042,
+        "disabled_mean": 0.1042,
+        "per_pair": [
+          {
+            "world_a": 1.0,
+            "world_b": 1.0,
+            "both": 1.0,
+            "empty": 0.03125,
+            "disabled": 0.03125,
+            "unch_acc": 1.0,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 1.0,
+            "world_b": 1.0,
+            "both": 1.0,
+            "empty": 0.15625,
+            "disabled": 0.15625,
+            "unch_acc": 1.0,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 1.0,
+            "world_b": 1.0,
+            "both": 1.0,
+            "empty": 0.125,
+            "disabled": 0.125,
+            "unch_acc": 1.0,
+            "unch_stab": 1.0
+          }
+        ]
+      },
+      "nearest": {
+        "both_mean": 1.0,
+        "both_std": 0.0,
+        "world_a_mean": 1.0,
+        "unch_acc_mean": 1.0,
+        "unch_stab_mean": 1.0,
+        "empty_mean": 0.1042,
+        "disabled_mean": 0.1042,
+        "per_pair": [
+          {
+            "world_a": 1.0,
+            "world_b": 1.0,
+            "both": 1.0,
+            "empty": 0.03125,
+            "disabled": 0.03125,
+            "unch_acc": 1.0,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 1.0,
+            "world_b": 1.0,
+            "both": 1.0,
+            "empty": 0.15625,
+            "disabled": 0.15625,
+            "unch_acc": 1.0,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 1.0,
+            "world_b": 1.0,
+            "both": 1.0,
+            "empty": 0.125,
+            "disabled": 0.125,
+            "unch_acc": 1.0,
+            "unch_stab": 1.0
+          }
+        ]
+      },
+      "seconds": 9.19
+    },
+    {
+      "arm_name": "3a_full_learned_scalar_G16",
+      "arm_kind": "fully_learned",
+      "addr_mode": "scalar_interp",
+      "n_groups": 16,
+      "codec": "vreg_v1_struct",
+      "seed": 4201,
+      "steps": 800,
+      "final_loss": 2.6877,
+      "interp": {
+        "both_mean": 0.0052,
+        "both_std": 0.0074,
+        "world_a_mean": 0.0729,
+        "unch_acc_mean": 0.0599,
+        "unch_stab_mean": 0.5469,
+        "empty_mean": 0.0573,
+        "disabled_mean": 0.0729,
+        "per_pair": [
+          {
+            "world_a": 0.046875,
+            "world_b": 0.046875,
+            "both": 0.0,
+            "empty": 0.0625,
+            "disabled": 0.09375,
+            "unch_acc": 0.0546875,
+            "unch_stab": 0.546875
+          },
+          {
+            "world_a": 0.109375,
+            "world_b": 0.15625,
+            "both": 0.015625,
+            "empty": 0.078125,
+            "disabled": 0.078125,
+            "unch_acc": 0.078125,
+            "unch_stab": 0.40625
+          },
+          {
+            "world_a": 0.0625,
+            "world_b": 0.015625,
+            "both": 0.0,
+            "empty": 0.03125,
+            "disabled": 0.046875,
+            "unch_acc": 0.046875,
+            "unch_stab": 0.6875
+          }
+        ]
+      },
+      "nearest": {
+        "both_mean": 0.0052,
+        "both_std": 0.0074,
+        "world_a_mean": 0.0938,
+        "unch_acc_mean": 0.0521,
+        "unch_stab_mean": 0.5677,
+        "empty_mean": 0.0573,
+        "disabled_mean": 0.0729,
+        "per_pair": [
+          {
+            "world_a": 0.078125,
+            "world_b": 0.03125,
+            "both": 0.0,
+            "empty": 0.0625,
+            "disabled": 0.09375,
+            "unch_acc": 0.0546875,
+            "unch_stab": 0.53125
+          },
+          {
+            "world_a": 0.140625,
+            "world_b": 0.15625,
+            "both": 0.015625,
+            "empty": 0.078125,
+            "disabled": 0.078125,
+            "unch_acc": 0.0703125,
+            "unch_stab": 0.484375
+          },
+          {
+            "world_a": 0.0625,
+            "world_b": 0.015625,
+            "both": 0.0,
+            "empty": 0.03125,
+            "disabled": 0.046875,
+            "unch_acc": 0.03125,
+            "unch_stab": 0.6875
+          }
+        ]
+      },
+      "seconds": 5.98
+    },
+    {
+      "arm_name": "3b_full_learned_pubkey_page_G16",
+      "arm_kind": "fully_learned",
+      "addr_mode": "pubkey_page_learned_off",
+      "n_groups": 16,
+      "codec": "vreg_v1_struct",
+      "seed": 4201,
+      "steps": 800,
+      "final_loss": 1.2435,
+      "interp": {
+        "both_mean": 0.1562,
+        "both_std": 0.0,
+        "world_a_mean": 0.224,
+        "unch_acc_mean": 0.2161,
+        "unch_stab_mean": 0.8542,
+        "empty_mean": 0.0729,
+        "disabled_mean": 0.0469,
+        "per_pair": [
+          {
+            "world_a": 0.21875,
+            "world_b": 0.21875,
+            "both": 0.15625,
+            "empty": 0.0,
+            "disabled": 0.046875,
+            "unch_acc": 0.21875,
+            "unch_stab": 0.9375
+          },
+          {
+            "world_a": 0.21875,
+            "world_b": 0.21875,
+            "both": 0.15625,
+            "empty": 0.140625,
+            "disabled": 0.046875,
+            "unch_acc": 0.2421875,
+            "unch_stab": 0.78125
+          },
+          {
+            "world_a": 0.234375,
+            "world_b": 0.203125,
+            "both": 0.15625,
+            "empty": 0.078125,
+            "disabled": 0.046875,
+            "unch_acc": 0.1875,
+            "unch_stab": 0.84375
+          }
+        ]
+      },
+      "nearest": {
+        "both_mean": 0.1458,
+        "both_std": 0.0147,
+        "world_a_mean": 0.2188,
+        "unch_acc_mean": 0.2188,
+        "unch_stab_mean": 0.9427,
+        "empty_mean": 0.0729,
+        "disabled_mean": 0.0469,
+        "per_pair": [
+          {
+            "world_a": 0.21875,
+            "world_b": 0.21875,
+            "both": 0.15625,
+            "empty": 0.0,
+            "disabled": 0.046875,
+            "unch_acc": 0.171875,
+            "unch_stab": 0.984375
+          },
+          {
+            "world_a": 0.1875,
+            "world_b": 0.203125,
+            "both": 0.125,
+            "empty": 0.140625,
+            "disabled": 0.046875,
+            "unch_acc": 0.234375,
+            "unch_stab": 0.890625
+          },
+          {
+            "world_a": 0.25,
+            "world_b": 0.171875,
+            "both": 0.15625,
+            "empty": 0.078125,
+            "disabled": 0.046875,
+            "unch_acc": 0.25,
+            "unch_stab": 0.953125
+          }
+        ]
+      },
+      "seconds": 9.72
+    },
+    {
+      "arm_name": "3c_full_learned_pubkey_page_G1",
+      "arm_kind": "fully_learned",
+      "addr_mode": "pubkey_page_learned_off",
+      "n_groups": 1,
+      "codec": "vreg_v1_struct",
+      "seed": 4201,
+      "steps": 800,
+      "final_loss": 0.3041,
+      "interp": {
+        "both_mean": 0.8594,
+        "both_std": 0.0255,
+        "world_a_mean": 0.8698,
+        "unch_acc_mean": 0.8854,
+        "unch_stab_mean": 0.9792,
+        "empty_mean": 0.0312,
+        "disabled_mean": 0.0833,
+        "per_pair": [
+          {
+            "world_a": 0.84375,
+            "world_b": 0.828125,
+            "both": 0.828125,
+            "empty": 0.015625,
+            "disabled": 0.078125,
+            "unch_acc": 0.921875,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 0.90625,
+            "world_b": 0.890625,
+            "both": 0.890625,
+            "empty": 0.0625,
+            "disabled": 0.09375,
+            "unch_acc": 0.84375,
+            "unch_stab": 0.953125
+          },
+          {
+            "world_a": 0.859375,
+            "world_b": 0.859375,
+            "both": 0.859375,
+            "empty": 0.015625,
+            "disabled": 0.078125,
+            "unch_acc": 0.890625,
+            "unch_stab": 0.984375
+          }
+        ]
+      },
+      "nearest": {
+        "both_mean": 0.8594,
+        "both_std": 0.0255,
+        "world_a_mean": 0.8594,
+        "unch_acc_mean": 0.8854,
+        "unch_stab_mean": 1.0,
+        "empty_mean": 0.0312,
+        "disabled_mean": 0.0833,
+        "per_pair": [
+          {
+            "world_a": 0.828125,
+            "world_b": 0.828125,
+            "both": 0.828125,
+            "empty": 0.015625,
+            "disabled": 0.078125,
+            "unch_acc": 0.921875,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 0.890625,
+            "world_b": 0.890625,
+            "both": 0.890625,
+            "empty": 0.0625,
+            "disabled": 0.09375,
+            "unch_acc": 0.84375,
+            "unch_stab": 1.0
+          },
+          {
+            "world_a": 0.859375,
+            "world_b": 0.890625,
+            "both": 0.859375,
+            "empty": 0.015625,
+            "disabled": 0.078125,
+            "unch_acc": 0.890625,
+            "unch_stab": 1.0
+          }
+        ]
+      },
+      "seconds": 9.18
+    }
+  ]
+}
