@@ -795,20 +795,50 @@ def _build_transfer_jobs_v10(
     return t_jobs
 
 
+def _normalize_transfer_job_v10(j: dict) -> dict:
+    """Normalize a full Phase 3 job dict (including interface body, steps, batch_size, and resolved paths)."""
+    out = dict(j)
+    for pk in ("path", "stream_cache_dir", "save_ckpt"):
+        v = out.get(pk)
+        if v:
+            out[pk] = str(Path(str(v)).resolve())
+        else:
+            out[pk] = ""
+    if out.get("interface") is not None:
+        out["interface"] = RegisterInterfaceGeneV10.from_dict(out["interface"]).to_dict()
+    out["seed"] = int(out.get("seed", -1))
+    out["steps"] = int(out.get("steps", -1))
+    out["batch_size"] = int(out.get("batch_size", -1))
+    out["gen"] = int(out.get("gen", 0))
+    out["final"] = bool(out.get("final", False))
+    out["test_seed_offset"] = int(out.get("test_seed_offset", -1))
+    out["include_4mb"] = bool(out.get("include_4mb", False))
+    out["run_eval_oracle"] = bool(out.get("run_eval_oracle", False))
+    out["telemetry_steps"] = [int(x) for x in (out.get("telemetry_steps") or [])]
+    return out
+
+
 def verify_transfer_manifest_v10(
     cfg_now: dict,
     t_manifest: dict,
     existing_phase3_jobs: list[dict] | None = None,
     expected_phase3_jobs: list[dict] | None = None,
+    saved_manifest_sha256: str | None = None,
 ) -> None:
-    """Strictly verify frozen `transfer_manifest.json` digest, scientific config binding, reserved host,
-    seeds, split, finalist interface IDs, matched disabled controls, and any existing Phase 3 manifest."""
+    """Strictly verify frozen `transfer_manifest.json` digest, freeze-state digest binding, scientific config
+    binding, reserved host, seeds, split, finalist interface IDs, matched disabled controls, and full
+    normalized Phase 3 job equality (interface body, steps, batch_size, paths, split, offset, 4MiB)."""
     if not isinstance(t_manifest, dict):
         raise RuntimeError("Invalid transfer_manifest.json: not a JSON object")
     saved_digest = t_manifest.get("manifest_sha256")
     calc_digest = compute_transfer_manifest_digest_v10(t_manifest)
     if not saved_digest or saved_digest != calc_digest:
         raise RuntimeError(f"Transfer manifest digest mismatch: saved={saved_digest} vs computed={calc_digest}")
+    if saved_manifest_sha256 is not None and saved_manifest_sha256 != saved_digest:
+        raise RuntimeError(
+            f"Transfer manifest digest does not match freeze-recorded run_state digest: "
+            f"run_state={saved_manifest_sha256} vs manifest={saved_digest}"
+        )
     exp_cfg_sha = _canonical_json_sha256(cfg_now)
     if t_manifest.get("config_sha256") != exp_cfg_sha:
         raise RuntimeError(f"Transfer manifest config_sha256 mismatch: saved={t_manifest.get('config_sha256')} vs current={exp_cfg_sha}")
@@ -856,17 +886,17 @@ def verify_transfer_manifest_v10(
         raise RuntimeError("Transfer manifest matched_controls mismatch with selected_interfaces")
 
     if existing_phase3_jobs is not None and expected_phase3_jobs is not None:
-        def _sig(jlist: list[dict]) -> list[tuple]:
-            return [
-                (
-                    j.get("job_id"), j.get("host_id"), j.get("mode"), j.get("interface_id"),
-                    j.get("disabled_ctrl_key"), int(j.get("seed", -1)), j.get("split"),
-                    bool(j.get("final")), int(j.get("test_seed_offset", -1)), bool(j.get("include_4mb")),
+        if not isinstance(existing_phase3_jobs, list) or len(existing_phase3_jobs) != len(expected_phase3_jobs):
+            raise RuntimeError(
+                f"Existing manifests/phase3_transfer_test.json length mismatch: "
+                f"saved={len(existing_phase3_jobs) if isinstance(existing_phase3_jobs, list) else None} vs expected={len(expected_phase3_jobs)}"
+            )
+        for idx_j, (ej, xj) in enumerate(zip(existing_phase3_jobs, expected_phase3_jobs)):
+            if not isinstance(ej, dict) or _normalize_transfer_job_v10(ej) != _normalize_transfer_job_v10(xj):
+                raise RuntimeError(
+                    f"Existing manifests/phase3_transfer_test.json job[{idx_j}] ({xj.get('job_id')}) "
+                    f"does not match regenerated expected plan from verified transfer_manifest.json"
                 )
-                for j in jlist
-            ]
-        if _sig(existing_phase3_jobs) != _sig(expected_phase3_jobs):
-            raise RuntimeError("Existing manifests/phase3_transfer_test.json does not match verified transfer_manifest.json")
 
 
 def _make_job_v10(
@@ -1031,23 +1061,91 @@ def main() -> None:
                     out_m[(r["host_id"], dkey)] = float(r["evo8_legacy_overall"])
         return out_m
 
-    def _validate_transfer_outputs(t_jobs_chk: list[dict]) -> list[str]:
+    def _validate_transfer_outputs(t_jobs_chk: list[dict], allow_missing: bool = False) -> list[str]:
         issues: list[str] = []
+        role_seeds: dict[tuple[str, str, str, str], set[int]] = defaultdict(set)
+        expected_confirm_seeds = {int(s) for s in cfg_now["confirm_seeds"]}
         for j in t_jobs_chk:
             jp = Path(j["path"])
+            jid = str(j["job_id"])
             if not jp.exists():
-                issues.append(f"missing:{j['job_id']}")
+                if not allow_missing:
+                    issues.append(f"missing:{jid}")
                 continue
             try:
                 rj = read_json(jp)
             except Exception:
-                issues.append(f"corrupt:{j['job_id']}")
+                issues.append(f"corrupt:{jid}")
+                continue
+            if not isinstance(rj, dict):
+                issues.append(f"corrupt_type:{jid}")
                 continue
             if not rj.get("stable"):
-                issues.append(f"unstable:{j['job_id']}:{rj.get('abort_reason')}")
+                issues.append(f"unstable:{jid}:{rj.get('abort_reason')}")
                 continue
+            # Strict result identity checks against the expected Phase 3 job spec!
+            if str(rj.get("host_id")) != str(j["host_id"]):
+                issues.append(f"host_mismatch:{jid}:{rj.get('host_id')}!={j['host_id']}")
+                continue
+            if str(rj.get("mode")) != str(j["mode"]):
+                issues.append(f"mode_mismatch:{jid}:{rj.get('mode')}!={j['mode']}")
+                continue
+            if str(rj.get("interface_id")) != str(j["interface_id"]):
+                issues.append(f"interface_id_mismatch:{jid}:{rj.get('interface_id')}!={j['interface_id']}")
+                continue
+            exp_if = RegisterInterfaceGeneV10.from_dict(j["interface"]).to_dict() if j.get("interface") is not None else None
+            got_if = RegisterInterfaceGeneV10.from_dict(rj["interface"]).to_dict() if rj.get("interface") is not None else None
+            if got_if != exp_if:
+                issues.append(f"interface_body_mismatch:{jid}")
+                continue
+            if "disabled_ctrl_key" in rj and str(rj.get("disabled_ctrl_key", "")) != str(j.get("disabled_ctrl_key", "")):
+                issues.append(f"disabled_key_mismatch:{jid}")
+                continue
+            try:
+                got_seed = int(rj["seed"])
+                got_steps = int(rj["steps"])
+            except (KeyError, TypeError, ValueError):
+                issues.append(f"missing_seed_or_steps:{jid}")
+                continue
+            if got_seed != int(j["seed"]):
+                issues.append(f"seed_mismatch:{jid}:{got_seed}!={j['seed']}")
+                continue
+            if got_steps != int(j["steps"]):
+                issues.append(f"steps_mismatch:{jid}:{got_steps}!={j['steps']}")
+                continue
+            if "steps_done" in rj and int(rj["steps_done"]) != int(j["steps"]):
+                issues.append(f"steps_done_mismatch:{jid}:{rj['steps_done']}!={j['steps']}")
+                continue
+            if str(rj.get("split")) != str(j["split"]):
+                issues.append(f"split_mismatch:{jid}:{rj.get('split')}!={j['split']}")
+                continue
+            if bool(rj.get("final")) != bool(j["final"]):
+                issues.append(f"final_mismatch:{jid}:{rj.get('final')}!={j['final']}")
+                continue
+            if int(rj.get("test_seed_offset", -999999)) != int(j["test_seed_offset"]):
+                issues.append(f"offset_mismatch:{jid}:{rj.get('test_seed_offset')}!={j['test_seed_offset']}")
+                continue
+            if "include_4mb" in rj and bool(rj.get("include_4mb")) != bool(j["include_4mb"]):
+                issues.append(f"include_4mb_mismatch:{jid}")
+                continue
+            if bool(j["include_4mb"]) and ("swap_4mb_probe" in rj):
+                s4 = rj.get("swap_4mb_probe")
+                if not isinstance(s4, dict) or int(s4.get("store_bytes", 0)) != 4194304:
+                    issues.append(f"missing_or_invalid_4mb_probe:{jid}")
+                    continue
             if extract_canonical_world_swap_v10(rj.get("world_swap_probe")) is None:
-                issues.append(f"incomplete_swap:{j['job_id']}")
+                issues.append(f"incomplete_swap:{jid}")
+                continue
+            role_seeds[(str(j["host_id"]), str(j["origin"]), str(j["mode"]), str(j["interface_id"]))].add(got_seed)
+
+        if not allow_missing:
+            expected_roles = {
+                (str(j["host_id"]), str(j["origin"]), str(j["mode"]), str(j["interface_id"]))
+                for j in t_jobs_chk
+            }
+            for rk in sorted(expected_roles):
+                if role_seeds.get(rk, set()) != expected_confirm_seeds:
+                    issues.append(f"role_confirm_seeds_mismatch:{rk}:got={sorted(role_seeds.get(rk, set()))}:exp={sorted(expected_confirm_seeds)}")
         return issues
 
     tm_p = root / "transfer_manifest.json"
@@ -1062,10 +1160,19 @@ def main() -> None:
                 raise RuntimeError(
                     f"Cannot release transfer in '{root}': discovery is not frozen (missing transfer_manifest.json or discovery_frozen=True)"
                 )
+            frozen_sha_saved = run_state.get("transfer_manifest_sha256")
+            if not frozen_sha_saved:
+                raise RuntimeError(f"Cannot release transfer in '{root}': run_state.json missing transfer_manifest_sha256 recorded at freeze")
             t_manifest = read_json(tm_p)
             expected_t_jobs = _build_transfer_jobs_v10(root, stream_cache, ckpt_dir, cfg_now, t_manifest)
             existing_m3 = read_json(m3_p) if m3_p.exists() else None
-            verify_transfer_manifest_v10(cfg_now, t_manifest, existing_phase3_jobs=existing_m3, expected_phase3_jobs=expected_t_jobs)
+            verify_transfer_manifest_v10(
+                cfg_now,
+                t_manifest,
+                existing_phase3_jobs=existing_m3,
+                expected_phase3_jobs=expected_t_jobs,
+                saved_manifest_sha256=str(frozen_sha_saved),
+            )
 
             if not args.smoke_split:
                 if int(args.test_seed_offset) < 10000:
@@ -1085,20 +1192,29 @@ def main() -> None:
                     f"Refusing transfer release due to flagged finalists {rev_flags} (re-run with --allow-flagged-transfer to override)"
                 )
 
+            # Always execute from the regenerated, verified expected plan (never an unverified saved list)!
+            t_jobs = expected_t_jobs
             if existing_m3 is None:
-                write_json(m3_p, expected_t_jobs)
-                t_jobs = expected_t_jobs
-            else:
-                t_jobs = existing_m3
+                write_json(m3_p, t_jobs)
+
+            # Surface ANY inconsistent existing transfer files BEFORE repeating or dispatching held-out evaluation!
+            pre_issues = _validate_transfer_outputs(t_jobs, allow_missing=True)
+            if pre_issues:
+                save_state(done=False, failed_gate="transfer_existing_inconsistent", transfer_issues=pre_issues)
+                write_status_v10(root, "FAILED_GATE", "phase3_transfer_test", 0, len(t_jobs), 0, 0, counters["restarts"], counters["timeouts"], note=f"Inconsistent existing transfer files: {pre_issues[:3]}")
+                raise RuntimeError(f"Inconsistent existing transfer files detected before dispatch (refusing to continue): {pre_issues}")
 
             # Zero-job completed restart check: if ALL transfer outputs already exist & validate, dispatch 0 jobs!
             pending_t = [j for j in t_jobs if not Path(j["path"]).exists()]
             if not pending_t:
-                issues = _validate_transfer_outputs(t_jobs)
-                if not issues:
-                    save_state(transfer_done=True, done=True)
-                    write_status_v10(root, "COMPLETED", "all_done", len(t_jobs), len(t_jobs), 0, 0, counters["restarts"], counters["timeouts"], note="Evo10 transfer already completed cleanly (0 jobs dispatched)")
-                    return
+                issues = _validate_transfer_outputs(t_jobs, allow_missing=False)
+                if issues:
+                    save_state(done=False, failed_gate="transfer_incomplete", transfer_issues=issues)
+                    write_status_v10(root, "FAILED_GATE", "phase3_transfer_test", 0, len(t_jobs), 0, 0, counters["restarts"], counters["timeouts"], note=f"Transfer validation failed: {issues[:3]}")
+                    raise RuntimeError(f"Phase 3 transfer validation failed (refusing done=True): {issues}")
+                save_state(transfer_done=True, done=True)
+                write_status_v10(root, "COMPLETED", "all_done", len(t_jobs), len(t_jobs), 0, 0, counters["restarts"], counters["timeouts"], note="Evo10 transfer already completed cleanly (0 jobs dispatched)")
+                return
 
             # Pre-generate only the confirm-seed streams required for pending transfer jobs
             write_status_v10(root, "RUNNING", "stream_cache_transfer", 0, 1, 0, 0, counters["restarts"], counters["timeouts"])
@@ -1107,7 +1223,7 @@ def main() -> None:
 
             dispatch_workers_v10(root, "phase3_transfer_test", t_jobs, args.n_gpus, cpu=args.cpu, inactivity_stall_sec=args.inactivity_stall_sec, max_wall_sec=args.max_wall_sec, progress_every=args.progress_every, counters=counters)
 
-            missing_or_failed = _validate_transfer_outputs(t_jobs)
+            missing_or_failed = _validate_transfer_outputs(t_jobs, allow_missing=False)
             if missing_or_failed:
                 save_state(done=False, failed_gate="transfer_incomplete", transfer_issues=missing_or_failed)
                 write_status_v10(root, "FAILED_GATE", "phase3_transfer_test", len(t_jobs) - len(missing_or_failed), len(t_jobs), 0, 0, counters["restarts"], counters["timeouts"], note=f"Incomplete transfer: {missing_or_failed[:3]}")
@@ -1125,9 +1241,15 @@ def main() -> None:
             t_manifest = read_json(tm_p)
             expected_t_jobs = _build_transfer_jobs_v10(root, stream_cache, ckpt_dir, cfg_now, t_manifest)
             existing_m3 = read_json(m3_p) if m3_p.exists() else None
-            verify_transfer_manifest_v10(cfg_now, t_manifest, existing_phase3_jobs=existing_m3, expected_phase3_jobs=expected_t_jobs)
-            if run_state.get("done") and existing_m3 is not None and not _validate_transfer_outputs(existing_m3):
-                write_status_v10(root, "COMPLETED", "all_done", len(existing_m3), len(existing_m3), 0, 0, counters["restarts"], counters["timeouts"], note="Evo10 already completed cleanly (0 jobs dispatched)")
+            verify_transfer_manifest_v10(
+                cfg_now,
+                t_manifest,
+                existing_phase3_jobs=existing_m3,
+                expected_phase3_jobs=expected_t_jobs,
+                saved_manifest_sha256=(str(run_state["transfer_manifest_sha256"]) if run_state.get("transfer_manifest_sha256") else None),
+            )
+            if run_state.get("done") and existing_m3 is not None and not _validate_transfer_outputs(expected_t_jobs, allow_missing=False):
+                write_status_v10(root, "COMPLETED", "all_done", len(expected_t_jobs), len(expected_t_jobs), 0, 0, counters["restarts"], counters["timeouts"], note="Evo10 already completed cleanly (0 jobs dispatched)")
                 return
             write_status_v10(root, "READY_FOR_TRANSFER_AUDIT", "discovery_frozen", 1, 1, 0, 0, counters["restarts"], counters["timeouts"], note="Discovery frozen; plain restart preserved pause before reserved TEST (use --release-transfer to release)")
             return

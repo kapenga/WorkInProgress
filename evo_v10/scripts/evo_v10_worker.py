@@ -764,6 +764,7 @@ def run_evo10_job(
         "split": str(job.get("split", "dev")),
         "final": bool(job.get("final", False)),
         "test_seed_offset": int(job.get("test_seed_offset", 0)),
+        "include_4mb": bool(job.get("include_4mb", False)),
         "arena_version": ARENA_V10_VERSION,
         "stream_hash": stream_hash,
         "device": dev_name,

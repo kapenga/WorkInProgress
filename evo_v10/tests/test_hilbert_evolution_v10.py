@@ -621,6 +621,36 @@ for j in jobs:
             self.assertEqual(_run_cli(r1, [], retrieval=0.5), [])
             self.assertTrue(planner_mod.read_json(r1 / "run_state.json")["done"])
 
+            # 6b) Astra v3 transfer recovery checks:
+            #     (a) Editing steps & interface body in manifests/phase3_transfer_test.json MUST be rejected!
+            m3_p = r1 / "manifests" / "phase3_transfer_test.json"
+            m3_orig = planner_mod.read_json(m3_p)
+            m3_bad = [dict(x) for x in m3_orig]
+            m3_bad[-1] = dict(m3_bad[-1])
+            m3_bad[-1]["steps"] = 1
+            m3_bad[-1]["interface"] = dict(m3_bad[-1]["interface"], n_reads=3 - int(m3_bad[-1]["interface"]["n_reads"]))
+            planner_mod.write_json(m3_p, m3_bad)
+            with self.assertRaises(RuntimeError):
+                _run_cli(r1, ["--release-transfer"], retrieval=0.5)
+            planner_mod.write_json(m3_p, m3_orig)
+
+            #     (b) Substituting seed B's valid row into seed A's path MUST be rejected (done=False)!
+            p_s0 = Path(m3_orig[0]["path"])
+            s0_orig = planner_mod.read_json(p_s0)
+            planner_mod.write_json(p_s0, planner_mod.read_json(Path(m3_orig[1]["path"])))
+            with self.assertRaises(RuntimeError):
+                _run_cli(r1, ["--release-transfer"], retrieval=0.5)
+            self.assertFalse(planner_mod.read_json(r1 / "run_state.json")["done"])
+            planner_mod.write_json(p_s0, s0_orig)
+
+            #     (c) Mismatching run_state.json transfer_manifest_sha256 MUST be rejected!
+            rs_p = r1 / "run_state.json"
+            rs_orig = planner_mod.read_json(rs_p)
+            planner_mod.write_json(rs_p, dict(rs_orig, transfer_manifest_sha256="0" * 64))
+            with self.assertRaises(RuntimeError):
+                _run_cli(r1, ["--release-transfer"], retrieval=0.5)
+            planner_mod.write_json(rs_p, rs_orig)
+
             # 7) Zero-retrieval run: freezes manifest WITH explicit review_flags, pauses, blocks --release-transfer without override!
             r_weak = d / "run_weak"
             _run_cli(r_weak, [], retrieval=0.0)

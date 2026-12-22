@@ -16,8 +16,8 @@ python -u scripts/run_evo10_gate0.py --out-json runs/gate0_check.json --steps 18
 
 ## Vector-to-Register Decomposition & Pilot (`G in {256, 16, 1}`, `struct` & `perm`)
 ```bash
-python -u scripts/run_evo10_vreg_decomp.py --out-json runs/vreg_decomp_struct.json --layout vreg_v1_struct --steps 800 --seed 4201
-python -u scripts/run_evo10_vreg_decomp.py --out-json runs/vreg_decomp_perm.json --layout vreg_v1_perm --steps 800 --seed 4201
+python -u scripts/run_evo10_vreg_decomp.py --out-json runs/vreg_decomp_struct.json --codec vreg_v1_struct --steps 800 --seed 4201
+python -u scripts/run_evo10_vreg_decomp.py --out-json runs/vreg_decomp_perm.json --codec vreg_v1_perm --steps 800 --seed 4201
 python -u scripts/run_evo10_vreg_pilot.py --out-json runs/vreg_pilot_scalar.json --host-id host_evo8_d17194ce --addr-mode scalar_interp --steps 1800 --seed 4201
 python -u scripts/run_evo10_vreg_pilot.py --out-json runs/vreg_pilot_hier64x64.json --host-id host_evo8_d17194ce --addr-mode hier64x64 --skip-bsp --steps 1800 --seed 4201
 ```
