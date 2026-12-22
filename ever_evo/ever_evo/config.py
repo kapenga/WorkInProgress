@@ -220,7 +220,7 @@ class BudgetPolicy:
     charge_controls_and_retries: bool = True
     review_trigger_new_evals: int = 5000
     review_trigger_hours: float = 6.0
-    max_ai_tokens_per_review: int = 8192
+    max_ai_tokens_per_review: int = 32_768
     max_ai_retries: int = 2
     max_ai_revisions: int = 1
     max_trial_jobs_per_proposal: int = 12
@@ -254,9 +254,9 @@ class ResearcherConfig:
     base_url: str = "http://localhost:8001/v1"          # Local DeepSeek V4.1 Flash 1214 server on H200 host
     model_id: str | None = None                         # Discovered dynamically via GET /v1/models when None
     api_key: str = "local-none"                         # Local vLLM/SGLang dummy key; never cloud
-    timeout_seconds: float = 60.0
+    timeout_seconds: float = 120.0
     temperature: float = 0.2
-    max_tokens: int = 2048
+    max_tokens: int = 2560
     prompt_version: str = "neural_mechanic_v2"
     allow_remote_hosts: bool = False                    # Strictly reject non-localhost URLs unless explicitly opted in
 

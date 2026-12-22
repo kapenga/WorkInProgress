@@ -178,15 +178,19 @@ CUDA_VISIBLE_DEVICES=4 python -u scripts/run_ever_evo.py bench-gpu --concurrenci
 ## 9. Honest Verification Accounting
 
 - **What actually ran:**
-  - Full `tests/test_ever_evo.py` (`5/5 OK` locally on CPU: all positive & all 8 negative tests).
+  - Full `tests/test_ever_evo.py` (`10/10 OK`: all positive checks + all negative tests + v2 regression tests for all 9 Astra findings & historical attributions).
+  - Astra's unchanged `scripts/check_ever_evo_review.py` against `WorkInProgress/ever_evo` (`exit 0`, all 9 findings verified green).
   - Full real Evo8 archive import reconciliation (`25,380` rows / `413` complete dev R2 / `26` sealed holdout files excluded) and top-10 ancestry audit (`1` effective lineage, shared crossover `293867eb` & `252a4327`).
-  - Complete CLI `demo-offline` 2-cycle run on CPU with real PyTorch training, mid-cycle stop/resume DB reopen verification, isolated promotion fixture, and rendered ASCII `OFFLINE_DEMO_RESEARCH_JOURNAL.md`.
-  - Disposable RTX 5000 Ada `bench-gpu` (`1` vs `2` vs `3` concurrent workers, `18/18` jobs succeeded, `0` failures, solo re-timing verified) and `bash -n` syntax checks on all 4 `.sh` wrappers (`SH_SYNTAX_OK`).
-  - Real RTX 5000 Ada `probe-feedback` runs (`1,200`-step 2-seed + transplant and `1,800`-step 2-seed production-optimizer `d17194ce` runs).
+  - **Genuine Live Local DeepSeek Two-Pass Proposal Through Production Validator** ([live_deepseek_proposal_v2.json](evidence/live_deepseek_proposal_v2.json)): tested against the real work server (`deepseek-ai/DeepSeek-V4.1-Flash-1017` via tunneled `http://127.0.0.1:8080/v1`, remote `localhost:8001`):
+    - `probe-endpoint`: `reachable=True`, `json_mode_ok=True`, `used_json_fallback=False`, `4.8s`.
+    - Two-pass cycle (`Proposer -> Fresh-Context Critic -> validate_research_proposal`) on disposable Evo8 dev data (`413` R2 archs, `26` sealed excluded): **`status="validated"`, `verdict="approve"`, `valid=True, errors=[]`, `27s`, `12,349` total tokens (`6,309` Proposer + `6,040` Critic)**.
+    - Proposed `bp_mined_gated_add_rmsnorm_delay1_v1` (`gated_add[rand_small]` lag-1 self-loop + `rmsnorm[ones]`), cited 5 verified dev `exp_id`s, honestly flagged single-family ancestry & 4.45x capacity confound, compiled cleanly into `gru_internal_reg` (`6N/8E -> 7N/10E`), froze `trial_contract` on disjoint `world_seed_offset=1901000`, and atomically reserved 4 `ai_trial` budget charges.
+    - Testing live caught an operational prompt-size issue (initial uncompacted evidence packet was `12,326` prompt tokens/pass and tripped the original `8,192` cap) and a contract-alignment issue (proposer invented a 5-arm prose protocol); compacting the packet (`~5.1k` prompt tokens/pass), adding `SCHEDULER_EXECUTION_CONTRACT_V2`, and raising default `max_ai_tokens_per_review` to `32,768` fixed both cleanly.
+  - Complete CLI `demo-offline` 2-cycle run on CPU + disposable RTX 5000 Ada `bench-gpu` (`1 vs 2 vs 3`), `c=2` subprocess-pool production campaign timeline (`9/9` jobs, `0` failures), and RTX 5000 Ada `probe-feedback` runs (`1,800`-step causal aggregate interventions + v2 in-eval BSP `sham_max_abs_logit_diff=0.0` verification).
 - **What was simulated:**
-  - Offline Neural Mechanic reasoning (`ScriptedResearcherClient`) using the exact same JSON schema, two-pass prompt structure, and deterministic validator as `LiveDeepSeekClient`.
-  - Deterministic promotion fixture (`run_deterministic_promotion_fixture`) in an isolated SQLite DB (`is_fixture=True`) to prove multi-host promotion & Cycle 2 selection without mixing synthetic data into measured evidence.
-- **What remains unverified pending H200 / Astra review:**
-  - Live `GET http://localhost:8001/v1/models` and structured-output probing against DeepSeek V4.1 Flash 1214 on the H200 host (`probe_endpoint.sh` is ready for H200 execution).
-  - H200-specific 4-GPU concurrency calibration (`bench-gpu` on H200) and full-horizon live multi-round discovery.
-  - Completed H200 Evo10 `runs/h200_evo10_interface_v3` archive import (live run still in progress and intentionally untouched).
+  - Offline Neural Mechanic reasoning (`ScriptedResearcherClient`, strictly blocked from `journal_mode='live'`) and the isolated multi-host promotion fixture (`is_fixture=True`).
+  - 4-device multi-GPU work-stealing unit test (`test_07`) using simulated device ordinals on a 1-GPU laptop.
+- **What remains unverified pending H200 / Astra v2 re-review:**
+  - Disposable 4-GPU H200 concurrency calibration (`bench-gpu` & short 4-GPU campaign timeline on physical H200 slots `4,5,6,7`).
+  - Importing the completed H200 Evo10 `runs/h200_evo10_interface_v3` dev run (live run untouched).
+  - Optional full 1,800-step v2 in-eval BSP intended-slot counting on H200.

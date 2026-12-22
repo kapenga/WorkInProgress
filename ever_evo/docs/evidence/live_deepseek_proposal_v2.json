@@ -1,0 +1,281 @@
+{
+  "probe_endpoint": {
+    "reachable": true,
+    "base_url": "http://127.0.0.1:8080/v1",
+    "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "json_mode_ok": true,
+    "used_json_fallback": false,
+    "probe_response": {
+      "ok": true,
+      "role": "neural_mechanic"
+    },
+    "usage": {
+      "prompt_tokens": 35,
+      "total_tokens": 51,
+      "completion_tokens": 16,
+      "prompt_tokens_details": null,
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "latency_ms": 4845.5
+  },
+  "evo8_import_r2_complete": 413,
+  "sealed_excluded": 26,
+  "cycle_id": "cycle_001",
+  "status": "validated",
+  "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "prompt_version": "neural_mechanic_v2",
+  "evidence_snapshot_sha256": "35dc9176c8249904a1bc7735653d1f248d69d821e828c09b08caab7e191e2039",
+  "token_cost": {
+    "n_passes": 2,
+    "passes": [
+      {
+        "rev": 0,
+        "role": "proposer",
+        "usage": {
+          "completion_tokens": 1129,
+          "completion_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+          "prompt_tokens": 5180,
+          "prompt_tokens_details": null,
+          "total_tokens": 6309
+        }
+      },
+      {
+        "rev": 0,
+        "role": "critic",
+        "usage": {
+          "completion_tokens": 389,
+          "completion_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+          "prompt_tokens": 5651,
+          "prompt_tokens_details": null,
+          "total_tokens": 6040
+        },
+        "verdict": "approve"
+      }
+    ],
+    "total_tokens": 12349
+  },
+  "proposal": {
+    "action": "propose_blueprint",
+    "blueprint": {
+      "blueprint_id": "bp_mined_gated_add_rmsnorm_delay1_v1",
+      "constituent_graph": {
+        "edges": [
+          {
+            "delay": 1,
+            "dst": 0,
+            "etype": "direct",
+            "port": 1,
+            "src": 0
+          },
+          {
+            "delay": 0,
+            "dst": 1,
+            "etype": "direct",
+            "port": 0,
+            "src": 0
+          }
+        ],
+        "entry_nodes": [
+          0
+        ],
+        "exit_node": 1,
+        "nodes": [
+          {
+            "bound": "none",
+            "dim": 64,
+            "init_mode": "rand_small",
+            "op": "gated_add"
+          },
+          {
+            "bound": "none",
+            "dim": 64,
+            "init_mode": "ones",
+            "op": "rmsnorm"
+          }
+        ]
+      },
+      "evidence_ids": [
+        "evo8:G8_multi_v_N15_E33_S4096_ffeca2a8:r2:s2201",
+        "evo8:G8_multi_v_N15_E33_S4096_ffeca2a8:r2:s2202",
+        "evo8:G8_multi_v_N15_E33_S4096_59d7c1d2:r2:s2201",
+        "evo8:G8_multi_v_N15_E33_S4096_59d7c1d2:r2:s2202",
+        "evo8:G8_multi_v_N14_E32_S4096_252a4327:r2:s2201"
+      ],
+      "input_ports": [
+        {
+          "dim": 64,
+          "name": "x_in",
+          "role": "activation"
+        }
+      ],
+      "kind": "subgraph",
+      "name": "Mined Gated-Add + RMSNorm Delay-1 Recurrent Motif",
+      "output_ports": [
+        {
+          "dim": 64,
+          "name": "h_out",
+          "role": "activation"
+        }
+      ],
+      "version": 1
+    },
+    "cited_exp_ids": [
+      "evo8:G8_multi_v_N15_E33_S4096_ffeca2a8:r2:s2201",
+      "evo8:G8_multi_v_N15_E33_S4096_ffeca2a8:r2:s2202",
+      "evo8:G8_multi_v_N15_E33_S4096_59d7c1d2:r2:s2201",
+      "evo8:G8_multi_v_N15_E33_S4096_59d7c1d2:r2:s2202",
+      "evo8:G8_multi_v_N14_E32_S4096_252a4327:r2:s2201"
+    ],
+    "cost": "2 nodes at dim 64; negligible params/state vs matched control; one paired 2-arm transplant across planned seeds on gru_internal_reg.",
+    "expected_effect": "Positive paired_delta_q_mean (estimated +0.02 to +0.05) over matched-capacity control, with stable state norms and no tps regression beyond capacity_diff.",
+    "failure_criterion": "Candidate fails if paired_delta_q_mean <= 0 versus matched-capacity control, or if paired_delta_q_stderr overlaps zero, or if cand_unchanged_flip_mean indicates the gain is not attributable to the inserted motif.",
+    "hypothesis_statement": "A delay-1 self-recurrent gated_add followed by rmsnorm (MOTIF_2N_9f62ab01c59d) is a reusable computational mechanism: the gated_add provides a learned convex state update with a one-step memory, and rmsnorm stabilizes the recurrent state scale before readout. Transplanting this 2-node motif into an unrelated host should improve paired delta_q over a matched-capacity neutral silu->linear control.",
+    "measure_on_unrelated_architectures": "Repeat the same 2-arm matched-capacity transplant on hilbert_internal_reg, evo8_d17194ce_internal_reg, and evo8_7c608ee3_internal_reg; report paired_delta_q_mean, paired_delta_q_stderr, cand_swap_both_mean, cand_unchanged_flip_mean, and capacity_diff per host.",
+    "proposal_name": "bp_mined_gated_add_rmsnorm_delay1_v1",
+    "strongest_competing_explanation": "The motif's observed advantage is a shared-ancestry and capacity/compute confound: all 10 carriers trace to one founder family, and carriers have 4.45x params, 2.37x state floats, and 0.31x tok/s. The apparent gain may reflect extra capacity or the founder lineage rather than the gated_add->rmsnorm recurrence itself.",
+    "target_host": "gru_internal_reg",
+    "what_would_change_mind": "If the matched-capacity control matches or exceeds the candidate on paired_delta_q_mean across planned seeds, or if the candidate's gain disappears after capacity_diff is accounted for, or if the motif fails to transfer to a second unrelated host family, the mechanism claim is falsified."
+  },
+  "critique": {
+    "cheaper_falsification_test": "Before spending the full multi-seed transplant, run a single-seed (s2201) 2-arm matched-capacity transplant of bp_mined_gated_add_rmsnorm_delay1_v1 on gru_internal_reg only, and check the automatically reported cand_unchanged_flip_mean and cand_swap_both_mean: if the candidate's paired_delta_q_mean is <= 0 or the gain flips when the motif is swapped out (cand_unchanged_flip_mean near 0), the mechanism claim is falsified at 1 seed and the remaining seeds/hosts can be skipped. Only if the single-seed paired_delta_q_mean is positive and attributable (swap-sensitive) should the planned multi-seed, multi-host validation proceed.",
+    "identified_confounders": [
+      "shared_ancestry_inflation: all 10 carriers trace to 1 independent founder family (largest_family_share=1.0, effective_independent_lineages=1); the cited evidence is therefore not independent support for the motif.",
+      "size_or_compute_confound: carriers have 4.45x median params, 2.37x median state floats, and 0.31x median tok/s vs matched non-carriers, so the historical delta_overall cannot be attributed to the motif without a matched-capacity control.",
+      "sparse_support: only 10 confirmed carrier archs and 6 failed r2 archs, with all cited exp_ids drawn from the same founder lineage (G8_multi_v_N15/N14 family).",
+      "observational selection bias: the motif was mined from the same runs used as evidence, so the reported delta is in-sample; the transplant is the correct remedy rather than a reason to block."
+    ],
+    "verdict": "approve"
+  },
+  "validation": {
+    "abstained": false,
+    "blueprint": {
+      "approximation_note": "exact",
+      "blueprint_id": "bp_mined_gated_add_rmsnorm_delay1_v1",
+      "canonical_hash": "f7f95d8250721a5071987b4019a446a4d4fe5db8584dd48c786ddd0d94562a5c",
+      "constituent_graph": {
+        "edges": [
+          {
+            "delay": 1,
+            "dst": 0,
+            "etype": "direct",
+            "port": 1,
+            "src": 0
+          },
+          {
+            "delay": 0,
+            "dst": 1,
+            "etype": "direct",
+            "port": 0,
+            "src": 0
+          }
+        ],
+        "entry_nodes": [
+          0
+        ],
+        "exit_node": 1,
+        "nodes": [
+          {
+            "bound": "none",
+            "dim": 64,
+            "init_mode": "rand_small",
+            "op": "gated_add"
+          },
+          {
+            "bound": "none",
+            "dim": 64,
+            "init_mode": "ones",
+            "op": "rmsnorm"
+          }
+        ]
+      },
+      "cost": {},
+      "delay_semantics": {},
+      "evidence_ids": [
+        "evo8:G8_multi_v_N15_E33_S4096_ffeca2a8:r2:s2201",
+        "evo8:G8_multi_v_N15_E33_S4096_ffeca2a8:r2:s2202",
+        "evo8:G8_multi_v_N15_E33_S4096_59d7c1d2:r2:s2201",
+        "evo8:G8_multi_v_N15_E33_S4096_59d7c1d2:r2:s2202",
+        "evo8:G8_multi_v_N14_E32_S4096_252a4327:r2:s2201"
+      ],
+      "init_policy": "zeros",
+      "input_ports": [
+        {
+          "dim": 64,
+          "dtype": "float32",
+          "name": "x_in",
+          "role": "activation"
+        }
+      ],
+      "kind": "subgraph",
+      "name": "Mined Gated-Add + RMSNorm Delay-1 Recurrent Motif",
+      "output_ports": [
+        {
+          "dim": 64,
+          "dtype": "float32",
+          "name": "h_out",
+          "role": "activation"
+        }
+      ],
+      "parentage": {
+        "weights_inherited": false
+      },
+      "permitted_mutations": [],
+      "schema_version": "ever_evo_graph_v1",
+      "shape_rules": {
+        "conversion": "linear_proj"
+      },
+      "source_spec": {},
+      "validation_status": "observed",
+      "version": 1
+    },
+    "blueprint_canonical_hash": "f7f95d8250721a5071987b4019a446a4d4fe5db8584dd48c786ddd0d94562a5c",
+    "errors": [],
+    "reopening_dormant": false,
+    "valid": true
+  },
+  "trial_contract_summary": {
+    "blueprint_id": "bp_mined_gated_add_rmsnorm_delay1_v1",
+    "blueprint_version": 1,
+    "target_hosts": [
+      "gru_internal_reg"
+    ],
+    "planned_seeds": [
+      6101,
+      6102
+    ],
+    "world_seed_offset": 1901000,
+    "graph_diff": {
+      "added_edges": 2,
+      "added_nodes": 1,
+      "candidate_edges": 10,
+      "candidate_hash": "6a404ccbe1b7",
+      "candidate_name": "seed_gru_internal_reg+ins(bp_mined_gated_add_rmsnorm_delay1_v1)",
+      "candidate_nodes": 7,
+      "control_edges": 10,
+      "control_hash": "98857e64302d",
+      "control_name": "gru_internal_reg_matched_ctrl_2N",
+      "control_nodes": 7,
+      "host_edges": 8,
+      "host_name": "seed_gru_internal_reg",
+      "host_nodes": 6
+    },
+    "contract_sha256": "e66655166bf8e8987d67021e660795abeccf3d96340a39cdc9d7191385b2be8f"
+  },
+  "budget_after_validate": {
+    "ai_trial": {
+      "n_charges": 4,
+      "reserved_gpu_s": 4.0,
+      "actual_gpu_s": 0.0,
+      "committed_gpu_s": 4.0
+    }
+  },
+  "decision": {}
+}

@@ -66,6 +66,14 @@ SUPPORTED_ABLATION_KINDS: tuple[str, ...] = (
     "bypass_node",
 )
 
+SCHEDULER_EXECUTION_CONTRACT_V2: dict[str, Any] = {
+    "trial_format": "2-arm paired matched-capacity transplant on ONE unrelated target_host across planned_seeds (fresh weights, identical balanced masked stream).",
+    "arm_candidate": "insert_component(target_host, blueprint) at attach_src=1 -> attach_dst=4.",
+    "arm_control": "build_matched_capacity_control_graph(target_host, neutral silu->linear block matching node count & dim) at identical attach site.",
+    "automatically_reported": ["paired_delta_q_mean", "paired_delta_q_stderr", "paired_delta_legacy_mean", "cand_swap_both_mean", "cand_unchanged_flip_mean", "capacity_diff(delta_params, delta_state_floats, delta_tps)"],
+    "promotion_path": "Passing host 1 earns specialist validation; a subsequent cycle may reuse the blueprint on a second unrelated host family for general validation.",
+}
+
 PROPOSAL_SCHEMA_V2: dict[str, Any] = {
     "required_keys": [
         "action",
@@ -79,19 +87,28 @@ PROPOSAL_SCHEMA_V2: dict[str, Any] = {
     ],
     "actions": list(SUPPORTED_PROPOSAL_ACTIONS),
     "ablation_kinds": list(SUPPORTED_ABLATION_KINDS),
+    "scheduler_execution_contract": SCHEDULER_EXECUTION_CONTRACT_V2,
     "blueprint_fields": {
-        "blueprint_id": "str (unique id)",
-        "version": "int (>=1)",
+        "blueprint_id": "str (unique snake_case id, e.g. 'bp_mined_custom_v1', NOT colliding with existing available_blueprints)",
+        "version": 1,
         "name": "str",
         "kind": "'subgraph' | 'cell' | 'adapter'",
-        "evidence_ids": "list[str] of verified dev exp_ids from evidence_packet",
+        "input_ports": [{"name": "x_in", "dim": "target_dim", "role": "activation"}],
+        "output_ports": [{"name": "h_out", "dim": "target_dim", "role": "activation"}],
+        "evidence_ids": "list[str] subset of evidence_packet.resolvable_exp_ids (NEVER invent IDs!)",
         "constituent_graph": {
-            "entry_nodes": "list[int]",
-            "exit_node": "int",
-            "nodes": "[{'dim': int(1..2048), 'op': allowed_op, 'bound': allowed_bound, 'init_mode': allowed_init}]",
-            "edges": "[{'src': int, 'dst': int, 'delay': int(0..16), 'etype': allowed_etype, 'port': int(0..2)}]",
+            "entry_nodes": [0],
+            "exit_node": "last node index (int)",
+            "nodes": "[{'dim': target_dim, 'op': allowed_op, 'bound': allowed_bound, 'init_mode': allowed_init}]",
+            "edges": "[{'src': int, 'dst': int, 'delay': int(0..4), 'etype': allowed_etype, 'port': int(0..2)}]",
         },
     },
+    "constraints": [
+        "cited_exp_ids AND blueprint.evidence_ids MUST ONLY contain exact strings from evidence_packet.resolvable_exp_ids.",
+        "Every edge src/dst must be valid 0-based indices into constituent_graph.nodes; zero-delay edges must be acyclic; node 0 must have arity headroom for 1 incoming external edge.",
+        "Never use 'vreg_read', 'input', or 'output' inside constituent_graph.nodes; obey op_max_arity strictly.",
+        "Design strictly for scheduler_execution_contract (do NOT invent unexecuted multi-arm/parameter-deletion protocols); keep prose concise (<500 tokens total).",
+    ],
     "allowed_ops": sorted(EXECUTABLE_PRIMITIVE_OPS_V1 - {"input", "output"}),
     "op_max_arity": dict(EXECUTABLE_MAX_ARITY_V1),
     "allowed_bounds": list(NODE_BOUNDS_V8),
@@ -103,7 +120,14 @@ PROPOSAL_SCHEMA_V2: dict[str, Any] = {
 CRITIC_SCHEMA_V2: dict[str, Any] = {
     "required_keys": ["verdict", "identified_confounders", "cheaper_falsification_test"],
     "verdicts": ["approve", "revise", "reject", "abstain"],
-    "note": "ONLY explicit verdict='approve' permits trial scheduling; 'revise' routes back for bounded revision.",
+    "scheduler_execution_contract": SCHEDULER_EXECUTION_CONTRACT_V2,
+    "decision_rubric": (
+        "Return verdict='approve' when the blueprint is structurally valid/minimal, cites ONLY real resolvable_exp_ids, "
+        "acknowledges ancestry/capacity confounders honestly, targets an unrelated host, and defines a clear falsification "
+        "criterion testable by scheduler_execution_contract (note: observational confounders in historical data are expected "
+        "and are the REASON to run a matched transplant, not a reason to block a valid transplant!). Return 'revise' ONLY "
+        "for fixable wiring/citation/protocol mismatches; return 'reject' for fabricated/defective/duplicate proposals. Keep concise."
+    ),
 }
 
 NEURAL_MECHANIC_SYSTEM_PROMPT = (
@@ -294,10 +318,10 @@ class ResearchToolbox:
         self,
         *,
         source_version: str = "auto",
-        top_motifs: int = 5,
+        top_motifs: int = 4,
         include_exposure: bool = True,
     ) -> dict[str, Any]:
-        """Build a bounded, deterministic, auditable evidence packet for one Neural Mechanic cycle.
+        """Build a truly compact (~2k-3k token), deterministic, auditable evidence packet for one Neural Mechanic cycle.
 
         Defaults to `source_version="auto"` so newly generated Ever_Evo results automatically become
         the active motif corpus once available!
@@ -313,25 +337,87 @@ class ResearchToolbox:
         prev_hyps = self.review_previous_hypotheses()
         blueprints = self.store.list_blueprints(include_fixtures=False)
         exp_counts = self.store.count_experiments(include_fixtures=False, include_sealed=False)
-        recent_ee = self.search_experiments(source_version="ever_evo", rung=2, stable_only=True, limit=8)
+        recent_ee = self.search_experiments(source_version="ever_evo", rung=2, stable_only=True, limit=6)
         resolvable_ids: list[str] = []
-        for m in mined.get("motifs", []):
-            for ex in (m.get("successful_examples") or []) + (m.get("unsuccessful_examples") or []):
+        compact_motifs: list[dict[str, Any]] = []
+        for m in (mined.get("motifs") or [])[:top_motifs]:
+            succ = [
+                {
+                    "arch_id": ex["arch_id"],
+                    "exp_ids": list(ex.get("exp_ids", []))[:2],
+                    "primary_score": ex.get("primary_score"),
+                }
+                for ex in (m.get("successful_examples") or [])[:2]
+            ]
+            unsucc = [
+                {
+                    "arch_id": ux["arch_id"],
+                    "exp_ids": list(ux.get("exp_ids", []))[:1],
+                    "primary_score": ux.get("primary_score"),
+                    "abort_reasons": ux.get("abort_reasons", []),
+                }
+                for ux in (m.get("unsuccessful_examples") or [])[:1]
+            ]
+            for ex in succ + unsucc:
                 for eid in ex.get("exp_ids", []):
                     if eid not in resolvable_ids:
                         resolvable_ids.append(eid)
+            compact_motifs.append({
+                "motif_id": m["motif_id"],
+                "readable": m["readable"],
+                "ops": m["ops"],
+                "nodes": m["nodes"],
+                "edges": m["edges"],
+                "has_delay": m["has_delay"],
+                "has_cycle": m["has_cycle"],
+                "unique_confirmed_archs": m["unique_confirmed_archs"],
+                "n_failed_r2_archs": m["n_failed_r2_archs"],
+                "n_independent_families": m["n_independent_families"],
+                "largest_family_share": m["largest_family_share"],
+                "delta_overall": m["delta_overall"],
+                "delta_stderr": m["delta_stderr"],
+                "delta_reasoning": m["delta_reasoning"],
+                "delta_memory": m["delta_memory"],
+                "delta_adaptability": m["delta_adaptability"],
+                "synergy_over_parts": m["synergy_over_parts"],
+                "capacity_ratios": m["capacity_ratios"],
+                "confounder_flags": m["confounder_flags"],
+                "alternative_explanations": list(m.get("alternative_explanations") or [])[:2],
+                "successful_examples": succ,
+                "unsuccessful_examples": unsucc,
+            })
         for r in recent_ee:
             if r["exp_id"] not in resolvable_ids:
                 resolvable_ids.append(r["exp_id"])
+        raw_anc = mined.get("top10_ancestry_audit") or {}
+        compact_anc = {
+            "top_k": raw_anc.get("top_k", 0),
+            "effective_independent_lineages": raw_anc.get("effective_independent_lineages", 0),
+            "lineage_inflation_flagged": raw_anc.get("lineage_inflation_flagged", False),
+            "shared_by_all_top_k": list(raw_anc.get("shared_by_all_top_k") or [])[:3],
+        }
         return {
             "evidence_schema": "ever_evo_packet_v2",
             "source_version": eff_sv,
             "experiment_counts": exp_counts,
-            "top10_ancestry_audit": mined.get("top10_ancestry_audit", {}),
-            "recurring_motifs": mined.get("motifs", []),
-            "recent_ever_evo_experiments": recent_ee,
-            "resolvable_exp_ids": resolvable_ids[:64],
-            "previous_hypotheses": prev_hyps[-12:],
+            "top10_ancestry_audit": compact_anc,
+            "recurring_motifs": compact_motifs,
+            "recent_ever_evo_experiments": [
+                {"exp_id": r["exp_id"], "arch_id": r["arch_id"], "primary_score": r["primary_score"], "anatomy_class": r["anatomy_class"]}
+                for r in recent_ee
+            ],
+            "resolvable_exp_ids": resolvable_ids[:32],
+            "previous_hypotheses": [
+                {
+                    "hypothesis_id": h["hypothesis_id"],
+                    "title": h["title"],
+                    "status": h["status"],
+                    "canonical_blueprint_hash": h["canonical_blueprint_hash"],
+                    "cycle_id": h["cycle_id"],
+                    "target_host": (h.get("prediction") or {}).get("target_host"),
+                }
+                for h in prev_hyps[-8:]
+            ],
             "available_blueprints": [
                 {
                     "blueprint_id": b["blueprint_id"],

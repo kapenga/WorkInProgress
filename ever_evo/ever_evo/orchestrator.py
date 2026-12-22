@@ -193,7 +193,7 @@ def run_research_cycle(
     else:
         pkt = toolbox.build_compact_evidence_packet(
             source_version=source_version,
-            top_motifs=6,
+            top_motifs=4,
             include_exposure=include_exposure,
         )
         model_lbl = getattr(client, "model_id", None) or getattr(cfg.researcher, "model_id", None) or "local_deepseek"
@@ -257,6 +257,9 @@ def run_research_cycle(
                     pass_logs.append({"role": "critic", "rev": rev_idx, "usage": u2, "verdict": critique.get("verdict")})
 
                     if critique.get("verdict") == "revise" and rev_idx < int(cfg.budget.max_ai_revisions):
+                        # Only attempt revision if token budget has headroom; otherwise preserve proposal & critique cleanly!
+                        if total_tokens >= int(cfg.budget.max_ai_tokens_per_review):
+                            break
                         revision_feedback = critique
                         continue
                     break
@@ -281,16 +284,24 @@ def run_research_cycle(
                 store.update_cycle(
                     cycle_id,
                     status="queued",
+                    model_id=model_used,
+                    proposal=proposal,
+                    critique=critique,
                     validation={"endpoint_deferred": str(exc)},
                     token_cost={"passes": pass_logs, "total_tokens": total_tokens},
                 )
                 return store.get_cycle(cycle_id)  # type: ignore[return-value]
             except Exception as exc:
                 last_err = str(exc)
+                if total_tokens > int(cfg.budget.max_ai_tokens_per_review):
+                    break
         if last_err:
             store.update_cycle(
                 cycle_id,
                 status="rejected",
+                model_id=model_used,
+                proposal=proposal,
+                critique=critique,
                 validation={"valid": False, "errors": [f"malformed_or_failed_response:{last_err}"]},
                 token_cost={"passes": pass_logs, "total_tokens": total_tokens},
             )
