@@ -1,0 +1,51 @@
+{
+  "benchmark_kind": "disposable_gpu_concurrency_v1",
+  "device": "NVIDIA RTX 5000 Ada Generation Laptop GPU",
+  "steps": 100,
+  "batch_size": 64,
+  "dim": 64,
+  "levels": [
+    {
+      "concurrency": 1,
+      "jobs_planned": 6,
+      "jobs_completed": 6,
+      "failures": 0,
+      "wall_seconds": 139.096,
+      "completed_jobs_per_hour": 155.29,
+      "mean_per_job_useful_tps": 16736.2,
+      "est_aggregate_useful_tps": 16736.2,
+      "peak_cuda_mb_per_worker": 115.06,
+      "est_slot_idle_frac": 0.045
+    },
+    {
+      "concurrency": 2,
+      "jobs_planned": 6,
+      "jobs_completed": 6,
+      "failures": 0,
+      "wall_seconds": 81.684,
+      "completed_jobs_per_hour": 264.43,
+      "mean_per_job_useful_tps": 14241.3,
+      "est_aggregate_useful_tps": 28482.5,
+      "peak_cuda_mb_per_worker": 115.06,
+      "est_slot_idle_frac": 0.0428
+    },
+    {
+      "concurrency": 3,
+      "jobs_planned": 6,
+      "jobs_completed": 6,
+      "failures": 0,
+      "wall_seconds": 70.385,
+      "completed_jobs_per_hour": 306.88,
+      "mean_per_job_useful_tps": 10811.8,
+      "est_aggregate_useful_tps": 32435.5,
+      "peak_cuda_mb_per_worker": 115.06,
+      "est_slot_idle_frac": 0.0383
+    }
+  ],
+  "solo_retime": {
+    "tokens_per_second": 21559.74,
+    "useful_tokens_per_second": 16254.02,
+    "batch1_decode_ms_per_tok": 1.3595
+  },
+  "created_utc": "2026-12-22 19:54:38Z"
+}

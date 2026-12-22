@@ -1,0 +1,1509 @@
+"""Unified Versioned Compositional Graph IR, Seed Blueprint Library, Internal Register & Verifier.
+
+One versioned representation (`schema_version = "ever_evo_graph_v1"`) supports:
+  - Primitives (all Evo8/Evo9 ops + internal `reg_read` anywhere in the graph + separate `vreg_read` backend)
+  - Reusable subgraphs (`kind = "subgraph"`) and intact recurrent cells (`kind = "cell"`)
+  - Exact lossless expansion (`expand_component` / `expand_compiled_model`) preserving BOTH outputs
+    and recurrent delay state before mutation!
+  - Compositional graph edits: insert, duplicate, replace, bypass, rewire, and expand!
+  - Internal external-register access: hidden activations generate addresses, and retrieved vectors enter
+    intermediate computation, recurrent state, or subsequent queries — while preserving Evo10's output
+    adapter as an explicit baseline and keeping the grouped vector register as a separate experimental backend.
+  - Extensible operation / cell / host registries so adding a new op, cell, or host never requires forking a runner.
+"""
+from __future__ import annotations
+
+from collections import defaultdict, deque
+from dataclasses import asdict, dataclass, field
+import copy
+import math
+from pathlib import Path
+import sys
+from typing import Any, Callable
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+# Ensure sibling `scripts/` is importable when running from repo root or standalone package
+_ROOT_CANDS = (Path(__file__).resolve().parent.parent / "scripts", Path(__file__).resolve().parent / "scripts")
+for _sc in _ROOT_CANDS:
+    if _sc.exists() and str(_sc) not in sys.path:
+        sys.path.insert(0, str(_sc))
+
+from evo_v8_genesis import (
+    ALL_OPS_V8,
+    BINARY_OPS_V8,
+    DELAY_CHOICES_V8,
+    EDGE_TYPES_V8,
+    INIT_MODES_V8,
+    NODE_BOUNDS_V8,
+    NODE_DIMS_V8,
+    ORDERED_PORT_OPS_V8,
+    TERNARY_OPS_V8,
+    VOCAB_SIZE,
+    EdgeGeneV8,
+    NodeGeneV8,
+    NodeModuleV8,
+    _snap_dim,
+)
+from evo_v9_genesis import (
+    GenesisGraphV9,
+    SparseRegisterReadV9,
+    build_evo8_reference_genomes_v9,
+)
+from evo_v9_worlds import (
+    PUBLIC_ENT_KEY_BASIS,
+    PUBLIC_REL_KEY_BASIS,
+    PUBLIC_VAL_BASIS,
+    REG_KEY_DIM,
+    REG_VAL_DIM,
+    DeviceWorldStore,
+)
+from evo_v6_topology import build_yardsticks_v6
+from ever_evo.config import CampaignPolicy, canonical_sha256
+
+GRAPH_IR_SCHEMA_VERSION = "ever_evo_graph_v1"
+
+# Extensible registries (register new primitives/cells/hosts at runtime without forking runners!)
+PRIMITIVE_OPS_V1: set[str] = set(ALL_OPS_V8) | {"reg_read", "vreg_read", "input", "output"}
+ORDERED_PORT_OPS_V1: set[str] = set(ORDERED_PORT_OPS_V8)
+CUSTOM_OP_FACTORIES: dict[str, Callable[[int, str, str], nn.Module]] = {}
+
+
+def register_custom_op(op_name: str, factory: Callable[[int, str, str], nn.Module], *, ordered_ports: bool = False) -> None:
+    """Register a new primitive op cleanly into Ever_Evo without editing or forking any runner."""
+    PRIMITIVE_OPS_V1.add(str(op_name))
+    CUSTOM_OP_FACTORIES[str(op_name)] = factory
+    if ordered_ports:
+        ORDERED_PORT_OPS_V1.add(str(op_name))
+
+
+def max_port_for_op_v1(op: str) -> int:
+    if op in TERNARY_OPS_V8:
+        return 2
+    if op in ("sub", "safe_div", "dot_proj", "bilinear"):
+        return 1
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Versioned Blueprint & Graph Dataclasses
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class PortSpec:
+    name: str
+    dim: int
+    role: str = "activation"     # activation | state | query | value | gate
+    dtype: str = "float32"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "PortSpec":
+        return cls(
+            name=str(d["name"]),
+            dim=int(d["dim"]),
+            role=str(d.get("role", "activation")),
+            dtype=str(d.get("dtype", "float32")),
+        )
+
+
+@dataclass(frozen=True)
+class GraphNodeV1:
+    """One node in an `EverEvoGraph`: either a primitive op or an intact composite blueprint instance."""
+    dim: int = 128
+    op: str = "tanh"                               # primitive op OR "component"
+    bound: str = "none"                            # none | rmsnorm | tanh_clamp
+    init_mode: str = "zeros"                       # zeros | ones | rand_small | learned_vec | learned_scalar
+    component_id: str | None = None                # when op == "component": references BlueprintSpec.blueprint_id
+    component_version: int = 1
+    component_spec: dict[str, Any] | None = None   # embedded immutable constituent graph for self-contained replay & expansion!
+    use_pub_bus: bool = True                       # for op == "reg_read": include causal public token bus features alongside hidden query
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "dim": int(self.dim),
+            "op": str(self.op),
+            "bound": str(self.bound),
+            "init_mode": str(self.init_mode),
+        }
+        if self.op == "component":
+            d["component_id"] = self.component_id
+            d["component_version"] = int(self.component_version)
+            d["component_spec"] = self.component_spec
+        if self.op in ("reg_read", "vreg_read"):
+            d["use_pub_bus"] = bool(self.use_pub_bus)
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "GraphNodeV1":
+        return cls(
+            dim=int(d.get("dim", 128)),
+            op=str(d.get("op", "tanh")),
+            bound=str(d.get("bound", "none")),
+            init_mode=str(d.get("init_mode", "zeros")),
+            component_id=d.get("component_id"),
+            component_version=int(d.get("component_version", 1)),
+            component_spec=d.get("component_spec"),
+            use_pub_bus=bool(d.get("use_pub_bus", True)),
+        )
+
+
+@dataclass(frozen=True)
+class GraphEdgeV1:
+    src: int
+    dst: int
+    delay: int = 0
+    etype: str = "direct"        # direct | scale | linear
+    port: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "src": int(self.src),
+            "dst": int(self.dst),
+            "delay": int(self.delay),
+            "etype": str(self.etype),
+            "port": int(self.port),
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "GraphEdgeV1":
+        return cls(
+            src=int(d["src"]),
+            dst=int(d["dst"]),
+            delay=int(d.get("delay", 0)),
+            etype=str(d.get("etype", "direct")),
+            port=int(d.get("port", 0)),
+        )
+
+
+@dataclass
+class BlueprintSpec:
+    """First-class versioned executable neural blueprint in the Ever_Evo library.
+
+    Different names/metadata for the exact same executable structure resolve to the exact same `canonical_hash`!
+    """
+    blueprint_id: str
+    version: int
+    name: str
+    kind: str                                      # primitive | subgraph | cell | adapter | backend
+    input_ports: list[PortSpec]
+    output_ports: list[PortSpec]
+    shape_rules: dict[str, Any]
+    delay_semantics: dict[str, Any]
+    init_policy: str
+    permitted_mutations: list[str]
+    constituent_graph: dict[str, Any]              # {"nodes": [...], "edges": [...], "entry_nodes": [...], "exit_node": int}
+    parentage: dict[str, Any]                      # {"source_arch_ids": [...], "parent_blueprints": [...], "weights_inherited": False}
+    evidence_ids: list[str]
+    cost: dict[str, Any]
+    validation_status: str = "observed"
+    approximation_note: str = "exact"
+    source_spec: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def canonical_hash(self) -> str:
+        """Pure executable structural hash — strictly independent of human name, notes, or evidence IDs!"""
+        cg = self.constituent_graph or {}
+        norm_nodes = [
+            {
+                "dim": int(n.get("dim", 128)),
+                "op": str(n.get("op", "tanh")),
+                "bound": str(n.get("bound", "none")),
+                "init_mode": str(n.get("init_mode", "zeros")),
+                "use_pub_bus": bool(n.get("use_pub_bus", True)) if n.get("op") in ("reg_read", "vreg_read") else None,
+            }
+            for n in cg.get("nodes", [])
+        ]
+        norm_edges = sorted(
+            [
+                {
+                    "src": int(e["src"]),
+                    "dst": int(e["dst"]),
+                    "delay": int(e.get("delay", 0)),
+                    "etype": str(e.get("etype", "direct")),
+                    "port": int(e.get("port", 0)),
+                }
+                for e in cg.get("edges", [])
+            ],
+            key=lambda x: (x["dst"], x["port"], x["delay"], x["src"], x["etype"]),
+        )
+        structural_core = {
+            "schema_version": GRAPH_IR_SCHEMA_VERSION,
+            "kind": str(self.kind),
+            "input_dims": [int(p.dim) for p in self.input_ports],
+            "output_dims": [int(p.dim) for p in self.output_ports],
+            "shape_rules": self.shape_rules,
+            "init_policy": str(self.init_policy),
+            "nodes": norm_nodes,
+            "edges": norm_edges,
+            "entry_nodes": list(cg.get("entry_nodes", [0])),
+            "exit_node": int(cg.get("exit_node", max(0, len(norm_nodes) - 1))),
+        }
+        return canonical_sha256(structural_core)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": GRAPH_IR_SCHEMA_VERSION,
+            "blueprint_id": str(self.blueprint_id),
+            "version": int(self.version),
+            "canonical_hash": self.canonical_hash,
+            "name": str(self.name),
+            "kind": str(self.kind),
+            "input_ports": [p.to_dict() for p in self.input_ports],
+            "output_ports": [p.to_dict() for p in self.output_ports],
+            "shape_rules": dict(self.shape_rules),
+            "delay_semantics": dict(self.delay_semantics),
+            "init_policy": str(self.init_policy),
+            "permitted_mutations": list(self.permitted_mutations),
+            "constituent_graph": copy.deepcopy(self.constituent_graph),
+            "parentage": dict(self.parentage),
+            "evidence_ids": list(self.evidence_ids),
+            "cost": dict(self.cost),
+            "validation_status": str(self.validation_status),
+            "approximation_note": str(self.approximation_note),
+            "source_spec": copy.deepcopy(self.source_spec),
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "BlueprintSpec":
+        return cls(
+            blueprint_id=str(d["blueprint_id"]),
+            version=int(d.get("version", 1)),
+            name=str(d.get("name", d["blueprint_id"])),
+            kind=str(d.get("kind", "subgraph")),
+            input_ports=[PortSpec.from_dict(p) for p in d.get("input_ports", [])],
+            output_ports=[PortSpec.from_dict(p) for p in d.get("output_ports", [])],
+            shape_rules=dict(d.get("shape_rules", {"conversion": "linear_proj"})),
+            delay_semantics=dict(d.get("delay_semantics", {})),
+            init_policy=str(d.get("init_policy", "zeros")),
+            permitted_mutations=list(d.get("permitted_mutations", [])),
+            constituent_graph=copy.deepcopy(d.get("constituent_graph", {})),
+            parentage=dict(d.get("parentage", {"weights_inherited": False})),
+            evidence_ids=list(d.get("evidence_ids", [])),
+            cost=dict(d.get("cost", {})),
+            validation_status=str(d.get("validation_status", "observed")),
+            approximation_note=str(d.get("approximation_note", "exact")),
+            source_spec=copy.deepcopy(d.get("source_spec", {})),
+        )
+
+
+@dataclass(frozen=True)
+class EverEvoGraph:
+    """Unified versioned temporal computational graph supporting primitives, subgraphs, cells, and internal register."""
+    nodes: tuple[GraphNodeV1, ...]
+    edges: tuple[GraphEdgeV1, ...]
+    schema_version: str = GRAPH_IR_SCHEMA_VERSION
+    name: str = "unnamed_graph"
+    parent_ids: tuple[str, ...] = ()
+    root_founders: tuple[str, ...] = ()
+    is_access_disabled_control: bool = False
+    is_historical_control: bool = False
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def canonical_hash(self) -> str:
+        """Executable graph identity independent of human name/parent metadata."""
+        core = {
+            "schema_version": self.schema_version,
+            "nodes": [n.to_dict() for n in self.nodes],
+            "edges": sorted([e.to_dict() for e in self.edges], key=lambda x: (x["dst"], x["port"], x["delay"], x["src"], x["etype"])),
+            "is_access_disabled_control": bool(self.is_access_disabled_control),
+        }
+        return canonical_sha256(core)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "name": self.name,
+            "canonical_hash": self.canonical_hash,
+            "nodes": [n.to_dict() for n in self.nodes],
+            "edges": [e.to_dict() for e in self.edges],
+            "parent_ids": list(self.parent_ids),
+            "root_founders": list(self.root_founders),
+            "is_access_disabled_control": bool(self.is_access_disabled_control),
+            "is_historical_control": bool(self.is_historical_control),
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "EverEvoGraph":
+        return cls(
+            nodes=tuple(GraphNodeV1.from_dict(n) for n in d["nodes"]),
+            edges=tuple(GraphEdgeV1.from_dict(e) for e in d["edges"]),
+            schema_version=str(d.get("schema_version", GRAPH_IR_SCHEMA_VERSION)),
+            name=str(d.get("name", "unnamed_graph")),
+            parent_ids=tuple(str(x) for x in d.get("parent_ids", ())),
+            root_founders=tuple(str(x) for x in d.get("root_founders", ())),
+            is_access_disabled_control=bool(d.get("is_access_disabled_control", False)),
+            is_historical_control=bool(d.get("is_historical_control", False)),
+            metadata=dict(d.get("metadata", {})),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Graph Expansion & Compositional Edits (Lossless Before Mutation!)
+# ---------------------------------------------------------------------------
+def expand_component(graph: EverEvoGraph, comp_idx: int) -> tuple[EverEvoGraph, dict[str, Any]]:
+    """Expand a composite (`op == 'component'`) node into editable internal primitive nodes.
+
+    Returns `(expanded_graph, mapping)` where `mapping` records the exact node/edge correspondence
+    so weights and recurrent state can be transferred losslessly via `expand_compiled_model(...)`!
+    """
+    nodes = list(graph.nodes)
+    edges = list(graph.edges)
+    if not (0 < comp_idx < len(nodes) - 1):
+        raise ValueError(f"comp_idx={comp_idx} must refer to an internal component node")
+    nd = nodes[comp_idx]
+    if nd.op != "component" or not isinstance(nd.component_spec, dict):
+        raise ValueError(f"Node {comp_idx} is not an expandable component (op='{nd.op}')")
+
+    cg = nd.component_spec
+    sub_nodes = [GraphNodeV1.from_dict(x) for x in cg["nodes"]]
+    sub_edges = [GraphEdgeV1.from_dict(x) for x in cg["edges"]]
+    entry_nodes = list(cg.get("entry_nodes", [0]))
+    exit_local = int(cg.get("exit_node", len(sub_nodes) - 1))
+    k = len(sub_nodes)
+    assert k >= 1 and 0 <= exit_local < k
+
+    # Build new node list: replace `comp_idx` with `sub_nodes[0..k-1]`, shifting indices > comp_idx by +(k-1)
+    shift = k - 1
+    def _remap_outer(idx: int) -> int:
+        if idx < comp_idx:
+            return idx
+        if idx > comp_idx:
+            return idx + shift
+        raise AssertionError("comp_idx handled explicitly")
+
+    new_nodes = nodes[:comp_idx] + sub_nodes + nodes[comp_idx + 1 :]
+    new_edges: list[GraphEdgeV1] = []
+    outer_edge_map: list[tuple[int, int]] = []  # (old_outer_edge_idx, new_edge_idx)
+    sub_edge_map: list[tuple[int, int]] = []    # (sub_edge_idx, new_edge_idx)
+
+    for oi, e in enumerate(edges):
+        if e.src == comp_idx and e.dst == comp_idx:
+            # Self-loop on composite node -> from exit_local back to entry_nodes[0] with same delay/etype/port!
+            new_idx = len(new_edges)
+            new_edges.append(GraphEdgeV1(comp_idx + exit_local, comp_idx + entry_nodes[0], e.delay, e.etype, e.port))
+            outer_edge_map.append((oi, new_idx))
+        elif e.dst == comp_idx:
+            # Incoming outer edge -> route to entry_nodes[e.port % len(entry_nodes)] with port=0
+            target_local = entry_nodes[e.port % len(entry_nodes)]
+            new_idx = len(new_edges)
+            new_edges.append(GraphEdgeV1(_remap_outer(e.src), comp_idx + target_local, e.delay, e.etype, 0))
+            outer_edge_map.append((oi, new_idx))
+        elif e.src == comp_idx:
+            # Outgoing outer edge -> source becomes exit_local!
+            new_idx = len(new_edges)
+            new_edges.append(GraphEdgeV1(comp_idx + exit_local, _remap_outer(e.dst), e.delay, e.etype, e.port))
+            outer_edge_map.append((oi, new_idx))
+        else:
+            new_idx = len(new_edges)
+            new_edges.append(GraphEdgeV1(_remap_outer(e.src), _remap_outer(e.dst), e.delay, e.etype, e.port))
+            outer_edge_map.append((oi, new_idx))
+
+    for si, se in enumerate(sub_edges):
+        new_idx = len(new_edges)
+        new_edges.append(GraphEdgeV1(comp_idx + se.src, comp_idx + se.dst, se.delay, se.etype, se.port))
+        sub_edge_map.append((si, new_idx))
+
+    expanded = EverEvoGraph(
+        nodes=tuple(new_nodes),
+        edges=tuple(new_edges),
+        schema_version=graph.schema_version,
+        name=f"{graph.name}_exp{comp_idx}",
+        parent_ids=(graph.canonical_hash,),
+        root_founders=graph.root_founders,
+        is_access_disabled_control=graph.is_access_disabled_control,
+        is_historical_control=graph.is_historical_control,
+        metadata={**graph.metadata, "expanded_component": nd.component_id, "expanded_at_idx": comp_idx},
+    )
+    mapping = {
+        "comp_idx": comp_idx,
+        "sub_offset": comp_idx,
+        "sub_count": k,
+        "exit_global": comp_idx + exit_local,
+        "entry_globals": [comp_idx + x for x in entry_nodes],
+        "outer_edge_map": outer_edge_map,
+        "sub_edge_map": sub_edge_map,
+        "old_node_count": len(nodes),
+    }
+    return expanded, mapping
+
+
+def expand_all_components(graph: EverEvoGraph) -> EverEvoGraph:
+    """Recursively expand all composite component nodes until every node is a primitive."""
+    cur = graph
+    for _ in range(32):
+        c_idx = next((i for i, nd in enumerate(cur.nodes) if nd.op == "component"), None)
+        if c_idx is None:
+            return cur
+        cur, _ = expand_component(cur, c_idx)
+    raise RuntimeError("Exceeded max component expansion depth (possible circular blueprint reference)")
+
+
+def insert_component(
+    graph: EverEvoGraph,
+    blueprint: BlueprintSpec,
+    *,
+    attach_src: int,
+    attach_dst: int,
+    as_composite: bool = True,
+    residual_bypass: bool = True,
+    dst_port: int = 0,
+    delay_in: int = 0,
+    delay_out: int = 0,
+) -> EverEvoGraph:
+    """Insert a blueprint component cleanly between `attach_src` and `attach_dst` (before output node)."""
+    nodes = list(graph.nodes)
+    edges = list(graph.edges)
+    out_idx = len(nodes) - 1
+    if not (0 <= attach_src < out_idx and 0 < attach_dst <= out_idx):
+        raise ValueError(f"Invalid attach points src={attach_src}, dst={attach_dst} for N={len(nodes)}")
+
+    # Insert new node right before output node (index = out_idx), shifting output to out_idx + 1
+    new_idx = out_idx
+    remapped_edges: list[GraphEdgeV1] = []
+    for e in edges:
+        ns = e.src + 1 if e.src == out_idx else e.src
+        nd = e.dst + 1 if e.dst == out_idx else e.dst
+        remapped_edges.append(GraphEdgeV1(ns, nd, e.delay, e.etype, e.port))
+
+    eff_dst = attach_dst + 1 if attach_dst == out_idx else attach_dst
+    out_dim = int(blueprint.output_ports[0].dim) if blueprint.output_ports else int(nodes[attach_src].dim)
+    comp_node = GraphNodeV1(
+        dim=out_dim,
+        op="component",
+        bound="none",
+        init_mode=blueprint.init_policy,
+        component_id=blueprint.blueprint_id,
+        component_version=blueprint.version,
+        component_spec=copy.deepcopy(blueprint.constituent_graph),
+    )
+    new_nodes = nodes[:out_idx] + [comp_node, nodes[out_idx]]
+    remapped_edges.append(GraphEdgeV1(attach_src, new_idx, delay_in, "linear", 0))
+    remapped_edges.append(GraphEdgeV1(new_idx, eff_dst, delay_out, "linear", dst_port))
+    if not residual_bypass:
+        remapped_edges = [e for e in remapped_edges if not (e.src == attach_src and e.dst == eff_dst and e.delay == 0)]
+
+    res = EverEvoGraph(
+        nodes=tuple(new_nodes),
+        edges=tuple(remapped_edges),
+        schema_version=graph.schema_version,
+        name=f"{graph.name}+ins({blueprint.blueprint_id})",
+        parent_ids=(graph.canonical_hash,),
+        root_founders=graph.root_founders,
+        is_access_disabled_control=graph.is_access_disabled_control,
+        is_historical_control=False,
+        metadata={**graph.metadata, "inserted_blueprint": blueprint.blueprint_id, "inserted_version": blueprint.version},
+    )
+    return res if as_composite else expand_component(res, new_idx)[0]
+
+
+def duplicate_component(graph: EverEvoGraph, node_idx: int) -> EverEvoGraph:
+    """Duplicate an internal node or component into a parallel sibling branch."""
+    nodes = list(graph.nodes)
+    edges = list(graph.edges)
+    out_idx = len(nodes) - 1
+    if not (0 < node_idx < out_idx):
+        raise ValueError(f"Cannot duplicate non-internal node {node_idx}")
+    new_idx = out_idx
+    remapped: list[GraphEdgeV1] = []
+    extra: list[GraphEdgeV1] = []
+    for e in edges:
+        ns = e.src + 1 if e.src == out_idx else e.src
+        nd = e.dst + 1 if e.dst == out_idx else e.dst
+        remapped.append(GraphEdgeV1(ns, nd, e.delay, e.etype, e.port))
+        if e.src == node_idx and e.dst == node_idx:
+            extra.append(GraphEdgeV1(new_idx, new_idx, e.delay, e.etype, e.port))
+        elif e.dst == node_idx:
+            extra.append(GraphEdgeV1(ns, new_idx, e.delay, e.etype, e.port))
+        elif e.src == node_idx:
+            extra.append(GraphEdgeV1(new_idx, nd, e.delay, e.etype, e.port))
+    new_nodes = nodes[:out_idx] + [copy.deepcopy(nodes[node_idx]), nodes[out_idx]]
+    return EverEvoGraph(
+        nodes=tuple(new_nodes),
+        edges=tuple(remapped + extra),
+        schema_version=graph.schema_version,
+        name=f"{graph.name}_dup{node_idx}",
+        parent_ids=(graph.canonical_hash,),
+        root_founders=graph.root_founders,
+        is_access_disabled_control=graph.is_access_disabled_control,
+        metadata={**graph.metadata, "duplicated_node": node_idx},
+    )
+
+
+def replace_component(graph: EverEvoGraph, node_idx: int, new_blueprint: BlueprintSpec) -> EverEvoGraph:
+    """Replace an internal node with another blueprint, reconciling shape rules via linear edges where needed."""
+    nodes = list(graph.nodes)
+    edges = list(graph.edges)
+    if not (0 < node_idx < len(nodes) - 1):
+        raise ValueError(f"Cannot replace non-internal node {node_idx}")
+    out_dim = int(new_blueprint.output_ports[0].dim) if new_blueprint.output_ports else nodes[node_idx].dim
+    nodes[node_idx] = GraphNodeV1(
+        dim=out_dim,
+        op="component",
+        bound="none",
+        init_mode=new_blueprint.init_policy,
+        component_id=new_blueprint.blueprint_id,
+        component_version=new_blueprint.version,
+        component_spec=copy.deepcopy(new_blueprint.constituent_graph),
+    )
+    fixed_edges: list[GraphEdgeV1] = []
+    for e in edges:
+        et = e.etype
+        if (e.src == node_idx or e.dst == node_idx) and nodes[e.src].dim != nodes[e.dst].dim:
+            et = "linear"
+        fixed_edges.append(GraphEdgeV1(e.src, e.dst, e.delay, et, e.port))
+    return EverEvoGraph(
+        nodes=tuple(nodes),
+        edges=tuple(fixed_edges),
+        schema_version=graph.schema_version,
+        name=f"{graph.name}_rep{node_idx}({new_blueprint.blueprint_id})",
+        parent_ids=(graph.canonical_hash,),
+        root_founders=graph.root_founders,
+        is_access_disabled_control=graph.is_access_disabled_control,
+        metadata={**graph.metadata, "replaced_node": node_idx, "replacement": new_blueprint.blueprint_id},
+    )
+
+
+def bypass_component(graph: EverEvoGraph, node_idx: int) -> EverEvoGraph:
+    """Add direct bypass edges around an internal node (`src -> dst`) and detach its outgoing edges."""
+    nodes = list(graph.nodes)
+    edges = list(graph.edges)
+    if not (0 < node_idx < len(nodes) - 1):
+        raise ValueError(f"Cannot bypass non-internal node {node_idx}")
+    in_srcs = [e for e in edges if e.dst == node_idx and e.src != node_idx]
+    out_dsts = [e for e in edges if e.src == node_idx and e.dst != node_idx]
+    kept = [e for e in edges if e.src != node_idx and e.dst != node_idx]
+    for ei in in_srcs:
+        for eo in out_dsts:
+            et = "linear" if nodes[ei.src].dim != nodes[eo.dst].dim else eo.etype
+            kept.append(GraphEdgeV1(ei.src, eo.dst, ei.delay + eo.delay, et, eo.port))
+    return EverEvoGraph(
+        nodes=tuple(nodes),
+        edges=tuple(kept),
+        schema_version=graph.schema_version,
+        name=f"{graph.name}_byp{node_idx}",
+        parent_ids=(graph.canonical_hash,),
+        root_founders=graph.root_founders,
+        is_access_disabled_control=graph.is_access_disabled_control,
+        metadata={**graph.metadata, "bypassed_node": node_idx},
+    )
+
+
+def rewire_edge(
+    graph: EverEvoGraph,
+    edge_idx: int,
+    *,
+    new_src: int | None = None,
+    new_dst: int | None = None,
+    new_delay: int | None = None,
+    new_etype: str | None = None,
+    new_port: int | None = None,
+) -> EverEvoGraph:
+    edges = list(graph.edges)
+    if not (0 <= edge_idx < len(edges)):
+        raise ValueError(f"Invalid edge_idx={edge_idx}")
+    old = edges[edge_idx]
+    edges[edge_idx] = GraphEdgeV1(
+        src=old.src if new_src is None else int(new_src),
+        dst=old.dst if new_dst is None else int(new_dst),
+        delay=old.delay if new_delay is None else int(new_delay),
+        etype=old.etype if new_etype is None else str(new_etype),
+        port=old.port if new_port is None else int(new_port),
+    )
+    return EverEvoGraph(
+        nodes=graph.nodes,
+        edges=tuple(edges),
+        schema_version=graph.schema_version,
+        name=f"{graph.name}_rew{edge_idx}",
+        parent_ids=(graph.canonical_hash,),
+        root_founders=graph.root_founders,
+        is_access_disabled_control=graph.is_access_disabled_control,
+        metadata={**graph.metadata, "rewired_edge": edge_idx},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Strict Static Graph Verifier (Causality, Ports, Shapes, Campaign Policy)
+# ---------------------------------------------------------------------------
+def verify_graph_v1(graph: EverEvoGraph, policy: CampaignPolicy | None = None) -> dict[str, Any]:
+    """Validate structural, causal, shape, port, and campaign-policy soundness of an `EverEvoGraph`."""
+    pol = policy or CampaignPolicy()
+    errors: list[str] = []
+
+    # Validate component specs first, then expand for complete static verification!
+    for i, nd in enumerate(graph.nodes):
+        if nd.op == "component":
+            if not isinstance(nd.component_spec, dict) or not nd.component_spec.get("nodes"):
+                errors.append(f"node[{i}]: component missing constituent_graph nodes")
+        elif nd.op not in PRIMITIVE_OPS_V1:
+            errors.append(f"node[{i}]: unknown op '{nd.op}'")
+        if nd.dim <= 0 or nd.dim > 2048:
+            errors.append(f"node[{i}]: invalid dim {nd.dim}")
+        if nd.bound not in NODE_BOUNDS_V8:
+            errors.append(f"node[{i}]: invalid bound '{nd.bound}'")
+        if nd.init_mode not in INIT_MODES_V8:
+            errors.append(f"node[{i}]: invalid init_mode '{nd.init_mode}'")
+
+    N_raw = len(graph.nodes)
+    if N_raw < 2:
+        errors.append("graph must have at least 2 nodes (input and output)")
+    else:
+        if graph.nodes[0].op != "input":
+            errors.append(f"node[0] must have op='input', got '{graph.nodes[0].op}'")
+        if graph.nodes[-1].op != "output":
+            errors.append(f"node[-1] must have op='output', got '{graph.nodes[-1].op}'")
+
+    for ei, e in enumerate(graph.edges):
+        if not (0 <= e.src < N_raw and 0 <= e.dst < N_raw):
+            errors.append(f"edge[{ei}]: endpoint out of bounds ({e.src}->{e.dst}, N={N_raw})")
+        if e.dst == 0:
+            errors.append(f"edge[{ei}]: incoming edge to input node 0 forbidden")
+        if e.delay < 0 or e.delay > 16:
+            errors.append(f"edge[{ei}]: non-causal or excessive delay {e.delay}")
+        if e.delay == 0 and e.src == e.dst:
+            errors.append(f"edge[{ei}]: zero-delay self-loop on node {e.src} violates causality")
+        if e.etype not in EDGE_TYPES_V8:
+            errors.append(f"edge[{ei}]: invalid etype '{e.etype}'")
+
+    if errors:
+        return {"valid": False, "errors": errors}
+
+    # Expand components so ALL internal delays, ports, feedback cycles, and register paths are verified!
+    exp = expand_all_components(graph)
+    N = len(exp.nodes)
+    if N > pol.max_nodes:
+        errors.append(f"expanded node count {N} exceeds max_nodes={pol.max_nodes}")
+
+    # Check ordered ports & arity on expanded primitives
+    in_by_dst: dict[int, list[GraphEdgeV1]] = defaultdict(list)
+    for ei, e in enumerate(exp.edges):
+        if e.delay < 0:
+            errors.append(f"expanded edge[{ei}]: negative delay {e.delay}")
+        if e.delay == 0 and e.src == e.dst:
+            errors.append(f"expanded edge[{ei}]: zero-delay self-loop on node {e.src}")
+        in_by_dst[e.dst].append(e)
+
+    for dst, elist in in_by_dst.items():
+        op = exp.nodes[dst].op
+        mp = max_port_for_op_v1(op)
+        for e in elist:
+            if e.port < 0 or (mp > 0 and e.port > mp):
+                errors.append(f"expanded node[{dst}] ({op}): invalid port {e.port} (max={mp})")
+
+    # 1) Zero-delay subgraph MUST be a strict DAG (causal topological execution!)
+    z_adj: dict[int, list[int]] = defaultdict(list)
+    indeg = [0] * N
+    for e in exp.edges:
+        if e.delay == 0:
+            z_adj[e.src].append(e.dst)
+            indeg[e.dst] += 1
+    q = deque([i for i in range(N) if indeg[i] == 0])
+    topo: list[int] = []
+    while q:
+        u = q.popleft()
+        topo.append(u)
+        for v in z_adj.get(u, ()):
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                q.append(v)
+    if len(topo) != N:
+        errors.append("zero-delay cycle detected (non-causal instantaneous feedback loop!)")
+
+    # 2) Reachability: live input->output path, delayed feedback cycles, and reachable external reads!
+    adj: dict[int, list[int]] = defaultdict(list)
+    rev: dict[int, list[int]] = defaultdict(list)
+    for e in exp.edges:
+        adj[e.src].append(e.dst)
+        rev[e.dst].append(e.src)
+
+    def _reach(start: int, gmap: dict[int, list[int]]) -> set[int]:
+        seen = {start}
+        stk = [start]
+        while stk:
+            u = stk.pop()
+            for w in gmap.get(u, ()):
+                if w not in seen:
+                    seen.add(w)
+                    stk.append(w)
+        return seen
+
+    from_in = _reach(0, adj)
+    to_out = _reach(N - 1, rev)
+    live = from_in & to_out
+    if 0 not in live or (N - 1) not in live:
+        errors.append("no live path from input node 0 to output node N-1")
+
+    cyc_delayed_edges = [
+        f"{e.src}->{e.dst}[d={e.delay}]"
+        for e in exp.edges
+        if e.delay >= 1 and e.src in live and e.dst in live and (e.src in _reach(e.dst, adj))
+    ]
+    has_feedback_cycle = len(cyc_delayed_edges) >= 1
+
+    # Reachable external read capable of affecting answer (in `live` AND has an incoming edge from `from_in`!)
+    reg_nodes_live = [
+        i for i in live
+        if exp.nodes[i].op in ("reg_read", "vreg_read") and len(in_by_dst.get(i, ())) >= 1
+    ]
+    has_reachable_external_read = len(reg_nodes_live) >= 1
+
+    # Compute total delay state floats
+    max_delay_by_src: dict[int, int] = defaultdict(int)
+    for e in exp.edges:
+        if e.delay >= 1 and e.src in live and e.dst in live:
+            max_delay_by_src[e.src] = max(max_delay_by_src[e.src], e.delay)
+    total_state_floats = sum(int(exp.nodes[u].dim) * int(d) for u, d in max_delay_by_src.items())
+    if total_state_floats > pol.max_state_floats:
+        errors.append(f"total_state_floats={total_state_floats} exceeds max_state_floats={pol.max_state_floats}")
+
+    # Campaign eligibility checks (exempting disabled twins & historical controls when configured!)
+    exempt = (
+        (graph.is_access_disabled_control and pol.exempt_disabled_controls)
+        or (graph.is_historical_control and pol.exempt_historical_controls)
+    )
+    if not exempt:
+        if pol.require_feedback_cycle and not has_feedback_cycle:
+            errors.append("campaign policy requires a live delayed feedback cycle (pure feedforward/delay-line rejected)")
+        if pol.require_reachable_external_read and not has_reachable_external_read:
+            errors.append("campaign policy requires a reachable external register read capable of affecting the output")
+
+    return {
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "expanded_node_count": N,
+        "live_nodes": sorted(live),
+        "topo_order": topo,
+        "has_feedback_cycle": has_feedback_cycle,
+        "cycle_delayed_edges": cyc_delayed_edges,
+        "has_reachable_external_read": has_reachable_external_read,
+        "live_register_nodes": reg_nodes_live,
+        "total_state_floats": total_state_floats,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Internal Register Node Module (Usable ANYWHERE Inside an EverEvoGraph!)
+# ---------------------------------------------------------------------------
+class InternalRegReadNodeV1(nn.Module):
+    """Associative 3-level BSP register read node usable at ANY internal graph position!
+
+    Hidden activations generate the query key + skip gate + value gate (optionally fused with the
+    causal public token bus), and retrieved vectors feed directly into downstream hidden states,
+    recurrent loops, or subsequent queries — NEVER seeing target addresses or oracle answers during training.
+    """
+
+    def __init__(self, in_dim: int, out_dim: int, bound: str = "rmsnorm", use_pub_bus: bool = True):
+        super().__init__()
+        self.in_dim = int(in_dim)
+        self.out_dim = int(out_dim)
+        self.use_pub_bus = bool(use_pub_bus)
+        bus_extra = (REG_KEY_DIM * 2) if self.use_pub_bus else 0
+        self.in_fuse = nn.Linear(self.in_dim + bus_extra, self.out_dim, bias=True)
+        self.reader = SparseRegisterReadV9(self.out_dim, self.out_dim, bound=bound)
+
+    def forward(
+        self,
+        h_in: torch.Tensor,
+        pub_bus_t: torch.Tensor | None,
+        world_store: DeviceWorldStore | None,
+        world_ids: torch.Tensor | None,
+        disable_reads: bool = False,
+        stats_acc: dict[str, Any] | None = None,
+    ) -> torch.Tensor:
+        if self.use_pub_bus:
+            if pub_bus_t is None:
+                bus_f = torch.zeros((h_in.shape[0], REG_KEY_DIM * 2), device=h_in.device, dtype=h_in.dtype)
+            else:
+                bus_f = pub_bus_t.to(dtype=h_in.dtype)
+            x = self.in_fuse(torch.cat((h_in, bus_f), dim=-1))
+        else:
+            x = self.in_fuse(h_in)
+        return self.reader.forward_read(x, world_store=world_store, world_ids=world_ids, disable_reads=disable_reads, stats_acc=stats_acc)
+
+
+class _EdgeTransformV1(nn.Module):
+    def __init__(self, src_dim: int, dst_dim: int, etype: str):
+        super().__init__()
+        self.src_dim = int(src_dim)
+        self.dst_dim = int(dst_dim)
+        self.etype = str(etype)
+        self.proj: nn.Linear | None = None
+        self.scale: nn.Parameter | None = None
+        if self.etype == "linear":
+            self.proj = nn.Linear(self.src_dim, self.dst_dim, bias=False)
+            nn.init.normal_(self.proj.weight, std=1.0 / math.sqrt(max(1, self.src_dim)))
+        elif self.etype == "scale" and self.src_dim == self.dst_dim:
+            self.scale = nn.Parameter(torch.ones(self.dst_dim))
+        elif self.src_dim != self.dst_dim:
+            self.proj = nn.Linear(self.src_dim, self.dst_dim, bias=False)
+            nn.init.normal_(self.proj.weight, std=1.0 / math.sqrt(max(1, self.src_dim)))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.proj is not None:
+            return self.proj(x)
+        if self.scale is not None:
+            return x * self.scale
+        return x
+
+
+class CompiledEverEvoModel(nn.Module):
+    """Executable PyTorch model compiled from an `EverEvoGraph`.
+
+    Supports BOTH intact composite nodes AND expanded primitive graphs with identical per-primitive
+    execution semantics, so `expand_compiled_model(model, comp_idx)` preserves outputs AND recurrent
+    state to floating-point precision (`< 1e-5`) before any mutation!
+    """
+
+    def __init__(self, graph: EverEvoGraph, *, vocab_size: int = VOCAB_SIZE, seed: int = 42):
+        super().__init__()
+        torch.manual_seed(int(seed))
+        self.original_graph = graph
+        self.expanded_graph = expand_all_components(graph)
+        v_rep = verify_graph_v1(
+            self.expanded_graph,
+            CampaignPolicy(require_feedback_cycle=False, require_reachable_external_read=False),
+        )
+        if not v_rep["valid"]:
+            raise ValueError(f"Cannot compile invalid EverEvoGraph: {v_rep['errors']}")
+
+        self.vocab_size = int(vocab_size)
+        self.bos_id = self.vocab_size
+        self.N = len(self.expanded_graph.nodes)
+        self.topo_order: list[int] = list(v_rep["topo_order"])
+        self.live_nodes: set[int] = set(v_rep["live_nodes"])
+        self.access_disabled_default = bool(graph.is_access_disabled_control)
+        self.uses_register = bool(v_rep["has_reachable_external_read"]) and (not self.access_disabled_default)
+
+        # Input embedding (5-bit signed Boolean + token embedding, matching Evo8/Evo9!)
+        in_dim = int(self.expanded_graph.nodes[0].dim)
+        self.tok_emb = nn.Embedding(self.vocab_size + 1, in_dim)
+        nn.init.normal_(self.tok_emb.weight, std=0.05)
+
+        # World-independent public token bus table for internal `reg_read` nodes
+        bus_tab = torch.zeros((self.vocab_size + 1, REG_KEY_DIM * 2), dtype=torch.float32)
+        bus_tab[:64, :REG_KEY_DIM] = torch.tensor(PUBLIC_ENT_KEY_BASIS, dtype=torch.float32)
+        bus_tab[:64, REG_KEY_DIM:] = torch.tensor(PUBLIC_REL_KEY_BASIS, dtype=torch.float32)
+        self.register_buffer("pub_tok_bus", bus_tab, persistent=False)
+
+        # Group incoming edges by dst (sorted by port, delay, src so ordered ports match Evo8/Evo9 exactly!)
+        self.in_edges_by_dst: dict[int, list[tuple[int, GraphEdgeV1]]] = defaultdict(list)
+        for ei, e in enumerate(self.expanded_graph.edges):
+            self.in_edges_by_dst[e.dst].append((ei, e))
+        for dst in list(self.in_edges_by_dst.keys()):
+            self.in_edges_by_dst[dst].sort(key=lambda pair: (pair[1].port, pair[1].delay, pair[1].src, pair[0]))
+
+        # Per-edge transforms used ONLY for `reg_read`, `output`, and custom ops (NodeModuleV8 owns its own EdgeModuleV8s!)
+        self.edge_mods = nn.ModuleList([
+            _EdgeTransformV1(
+                self.expanded_graph.nodes[e.src].dim,
+                self.expanded_graph.nodes[e.dst].dim,
+                e.etype,
+            )
+            if (e.dst == self.N - 1 or self.expanded_graph.nodes[e.dst].op in ("reg_read", "vreg_read") or self.expanded_graph.nodes[e.dst].op in CUSTOM_OP_FACTORIES)
+            else nn.Identity()
+            for e in self.expanded_graph.edges
+        ])
+
+        all_v8_nodes = tuple(
+            NodeGeneV8(dim=nd.dim, op=("add" if nd.op in ("reg_read", "vreg_read") else nd.op), bound=nd.bound, init_mode=nd.init_mode)
+            for nd in self.expanded_graph.nodes
+        )
+
+        # Per-node modules
+        self.node_mods = nn.ModuleList()
+        for i, nd in enumerate(self.expanded_graph.nodes):
+            if i == 0:
+                self.node_mods.append(nn.Identity())
+            elif i == self.N - 1:
+                self.node_mods.append(nn.RMSNorm(nd.dim) if nd.bound == "rmsnorm" else nn.Identity())
+            elif nd.op == "reg_read":
+                self.node_mods.append(InternalRegReadNodeV1(nd.dim, nd.dim, bound=nd.bound, use_pub_bus=nd.use_pub_bus))
+            elif nd.op in CUSTOM_OP_FACTORIES:
+                self.node_mods.append(CUSTOM_OP_FACTORIES[nd.op](nd.dim, nd.bound, nd.init_mode))
+            else:
+                v8_edges = [
+                    EdgeGeneV8(e.src, e.dst, e.delay, e.etype, e.port)
+                    for _, e in self.in_edges_by_dst.get(i, ())
+                ]
+                self.node_mods.append(NodeModuleV8(all_v8_nodes[i], v8_edges, all_v8_nodes))
+
+        # Evolvable initial state buffers/parameters for delayed source nodes
+        self.max_delay_by_src: dict[int, int] = defaultdict(int)
+        for e in self.expanded_graph.edges:
+            if e.delay >= 1:
+                self.max_delay_by_src[e.src] = max(self.max_delay_by_src[e.src], e.delay)
+        self.delayed_srcs: list[int] = sorted(self.max_delay_by_src.keys())
+        self.total_state_floats = int(sum(self.expanded_graph.nodes[u].dim * self.max_delay_by_src[u] for u in self.delayed_srcs))
+        self.native_state_floats = self.total_state_floats
+        self.adapter_state_floats = 0
+        self.combined_live_state_bytes = self.total_state_floats * 4
+
+        self.init_params = nn.ParameterDict()
+        for u in self.delayed_srcs:
+            im = self.expanded_graph.nodes[u].init_mode
+            d = self.expanded_graph.nodes[u].dim
+            if im == "learned_vec":
+                self.init_params[f"n{u}"] = nn.Parameter(torch.zeros(d))
+            elif im == "learned_scalar":
+                self.init_params[f"n{u}"] = nn.Parameter(torch.zeros(1))
+
+        out_dim = int(self.expanded_graph.nodes[-1].dim)
+        self.out_head = nn.Linear(out_dim, self.vocab_size, bias=False)
+        nn.init.normal_(self.out_head.weight, std=0.05)
+
+    def _init_node_state(self, u: int, B: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        d = self.expanded_graph.nodes[u].dim
+        im = self.expanded_graph.nodes[u].init_mode
+        if im == "ones":
+            return torch.ones((B, d), device=device, dtype=dtype)
+        if im == "rand_small":
+            gen = torch.Generator(device="cpu").manual_seed(10007 + u * 31)
+            v = torch.randn((1, d), generator=gen, dtype=torch.float32) * 0.1
+            return v.to(device=device, dtype=dtype).expand(B, d).clone()
+        if im == "learned_vec" and f"n{u}" in self.init_params:
+            return self.init_params[f"n{u}"].to(dtype=dtype).unsqueeze(0).expand(B, d).clone()
+        if im == "learned_scalar" and f"n{u}" in self.init_params:
+            return self.init_params[f"n{u}"].to(dtype=dtype).expand(B, d).clone()
+        return torch.zeros((B, d), device=device, dtype=dtype)
+
+    def _init_history(self, B: int, device: torch.device, dtype: torch.dtype) -> dict[int, list[torch.Tensor]]:
+        hist: dict[int, list[torch.Tensor]] = {}
+        for u in self.delayed_srcs:
+            base = self._init_node_state(u, B, device, dtype)
+            # hist[u][0] = h_u(t-1), hist[u][d-1] = h_u(t-d)
+            hist[u] = [base.clone() for _ in range(self.max_delay_by_src[u])]
+        return hist
+
+    def _pack_state(self, hist: dict[int, list[torch.Tensor]], B: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        if not self.delayed_srcs:
+            return torch.zeros((B, 0), device=device, dtype=dtype)
+        parts: list[torch.Tensor] = []
+        for u in self.delayed_srcs:
+            for slot in hist[u]:
+                parts.append(slot)
+        return torch.cat(parts, dim=-1)
+
+    def _unpack_state(self, flat: torch.Tensor) -> dict[int, list[torch.Tensor]]:
+        hist: dict[int, list[torch.Tensor]] = {}
+        off = 0
+        for u in self.delayed_srcs:
+            d = self.expanded_graph.nodes[u].dim
+            k = self.max_delay_by_src[u]
+            slots: list[torch.Tensor] = []
+            for _ in range(k):
+                slots.append(flat[:, off : off + d])
+                off += d
+            hist[u] = slots
+        return hist
+
+    def forward_logits(
+        self,
+        tokens: torch.Tensor,
+        init_state: tuple[torch.Tensor, dict | None] | None = None,
+        return_final_state: bool = False,
+        return_diag: bool = False,
+        return_hidden_trace: bool = False,
+        force_fp32: bool = False,
+        world_store: DeviceWorldStore | None = None,
+        world_ids: torch.Tensor | None = None,
+        disable_reads: bool | None = None,
+        **kwargs,
+    ):
+        B, T = tokens.shape
+        device = tokens.device
+        use_bf16 = (device.type == "cuda") and (not force_fp32)
+        dt = torch.bfloat16 if use_bf16 else torch.float32
+        eff_disable = True if self.access_disabled_default else bool(disable_reads or False)
+
+        if init_state is None:
+            prev = torch.cat([torch.full((B, 1), self.bos_id, device=device, dtype=torch.long), tokens[:, :-1]], dim=1)
+            hist = self._init_history(B, device, dt)
+        else:
+            prev = tokens
+            hist = self._unpack_state(init_state[0].to(device=device, dtype=dt))
+
+        reg_stats: dict[str, Any] = {"physical_reads": 0, "total_sites": 0, "bytes_read_total": 0}
+        max_abs = torch.zeros((), device=device, dtype=torch.float32)
+        hidden_trace: dict[int, list[torch.Tensor]] = defaultdict(list) if return_hidden_trace else {}
+
+        with torch.amp.autocast("cuda", enabled=use_bf16, dtype=torch.bfloat16):
+            emb_seq = self.tok_emb(prev).to(dt)              # [B, T, d0]
+            bus_seq = F.embedding(prev, self.pub_tok_bus)    # [B, T, 32]
+            out_seq: list[torch.Tensor] = []
+
+            for t in range(T):
+                cur: dict[int, torch.Tensor] = {0: emb_seq[:, t]}
+                bus_t = bus_seq[:, t]
+                for u in self.topo_order:
+                    if u == 0:
+                        continue
+                    nd = self.expanded_graph.nodes[u]
+                    inc = self.in_edges_by_dst.get(u, ())
+                    if not inc:
+                        val = torch.zeros((B, nd.dim), device=device, dtype=dt)
+                    else:
+                        if u == self.N - 1:
+                            in_vecs = [self.edge_mods[ei](cur[e.src] if e.delay == 0 else hist[e.src][e.delay - 1]) for ei, e in inc]
+                            agg = sum(in_vecs[1:], in_vecs[0])
+                            val = self.node_mods[u](agg)
+                        elif nd.op == "reg_read":
+                            in_vecs = [self.edge_mods[ei](cur[e.src] if e.delay == 0 else hist[e.src][e.delay - 1]) for ei, e in inc]
+                            agg = sum(in_vecs[1:], in_vecs[0])
+                            val = self.node_mods[u](
+                                agg,
+                                pub_bus_t=bus_t,
+                                world_store=world_store,
+                                world_ids=world_ids,
+                                disable_reads=eff_disable,
+                                stats_acc=reg_stats,
+                            )
+                        elif nd.op in CUSTOM_OP_FACTORIES:
+                            in_vecs = [self.edge_mods[ei](cur[e.src] if e.delay == 0 else hist[e.src][e.delay - 1]) for ei, e in inc]
+                            val = self.node_mods[u](in_vecs)
+                        else:
+                            raw_vecs = [cur[e.src] if e.delay == 0 else hist[e.src][e.delay - 1] for _, e in inc]
+                            val = self.node_mods[u](raw_vecs)
+                    cur[u] = val
+                    if return_diag:
+                        max_abs = torch.maximum(max_abs, val.detach().float().abs().max())
+                    if return_hidden_trace:
+                        hidden_trace[u].append(val.detach().float())
+
+                # Commit causal delay ring buffers after all zero-delay nodes finish step t!
+                for u in self.delayed_srcs:
+                    k = self.max_delay_by_src[u]
+                    if k == 1:
+                        hist[u] = [cur[u]]
+                    else:
+                        hist[u] = [cur[u]] + hist[u][:-1]
+
+                out_seq.append(cur[self.N - 1])
+
+            out_all = torch.stack(out_seq, dim=1)
+            logits = self.out_head(out_all).float()
+
+        diag = {
+            "max_abs_psi": max_abs,
+            "reg_stats": reg_stats,
+        }
+        if return_hidden_trace:
+            diag["hidden_trace"] = {u: torch.stack(vs, dim=1) for u, vs in hidden_trace.items()}
+        final_state = (self._pack_state(hist, B, device, dt), None)
+
+        if return_final_state and (return_diag or return_hidden_trace):
+            return logits, final_state, diag
+        if return_final_state:
+            return logits, final_state
+        if return_diag or return_hidden_trace:
+            return logits, diag
+        return logits
+
+
+def expand_compiled_model(
+    model: CompiledEverEvoModel,
+    comp_idx: int,
+) -> tuple[CompiledEverEvoModel, EverEvoGraph]:
+    """Expand a composite component node in `model.original_graph` AND preserve exact weights & recurrent state!
+
+    Because `CompiledEverEvoModel` already lowers composite nodes deterministically into the exact same
+    primitive subgraph, expanding `comp_idx` in the graph and copying the exact `state_dict` yields
+    bit/float-exact identical outputs and recurrent state before any subsequent mutation!
+    """
+    exp_g, _ = expand_component(model.original_graph, comp_idx)
+    new_m = CompiledEverEvoModel(exp_g, vocab_size=model.vocab_size, seed=0)
+    # Match exact module weights & training/eval mode (both models expand to the exact same expanded_graph!)
+    new_m.load_state_dict(model.state_dict(), strict=True)
+    new_m.train(model.training)
+    return new_m, exp_g
+
+
+@torch.no_grad()
+def verify_compiled_model_v1(
+    model: CompiledEverEvoModel,
+    world_store: DeviceWorldStore | None = None,
+    device: torch.device | None = None,
+) -> dict[str, Any]:
+    """Runtime behavioral verification: prefix causality, chunked streaming replay, and episode isolation."""
+    dev = device or next(model.parameters()).device
+    model.eval()
+    B, T = 2, 10
+    toks = torch.randint(0, 64, (B, T), device=dev, dtype=torch.long)
+    wids = torch.tensor([0, -1], device=dev, dtype=torch.long)
+
+    # 1) Prefix causality: mutating tokens[:, 5:] MUST give exact 0.0 diff on logits[:, :6]
+    toks_mut = toks.clone()
+    toks_mut[:, 5:] = (toks_mut[:, 5:] + 1) % 64
+    la = model.forward_logits(toks, world_store=world_store, world_ids=wids, force_fp32=True)
+    lb = model.forward_logits(toks_mut, world_store=world_store, world_ids=wids, force_fp32=True)
+    causality_diff = float((la[:, :6] - lb[:, :6]).abs().max().item())
+
+    # 2) Chunked streaming replay: full == chunk1 + chunk2 with carried state!
+    l_p1, st1 = model.forward_logits(toks[:, :5], world_store=world_store, world_ids=wids, force_fp32=True, return_final_state=True)
+    l_p2 = model.forward_logits(toks[:, 4:9], init_state=st1, world_store=world_store, world_ids=wids, force_fp32=True)
+    stream_diff = float((la - torch.cat((l_p1, l_p2), dim=1)).abs().max().item())
+
+    # 3) Episode isolation: mutating batch row 1 MUST give exact 0.0 diff on batch row 0!
+    toks_ep = toks.clone()
+    toks_ep[1] = (toks_ep[1] + 7) % 64
+    lc = model.forward_logits(toks_ep, world_store=world_store, world_ids=wids, force_fp32=True)
+    episode_iso_diff = float((la[0] - lc[0]).abs().max().item())
+
+    ok = (causality_diff == 0.0) and (stream_diff < 1e-4) and (episode_iso_diff == 0.0)
+    return {
+        "valid": ok,
+        "causality_max_diff": causality_diff,
+        "streaming_max_diff": stream_diff,
+        "episode_isolation_max_diff": episode_iso_diff,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Seed Blueprint Library (GRU, Evo5 HilbertDelta Cell, Evo8 Motifs, Evo10 Reader, VReg Backend)
+# ---------------------------------------------------------------------------
+def build_seed_blueprint_library(dim: int = 128) -> list[BlueprintSpec]:
+    """Build the initial executable NM Labs blueprint library with exact parentage & approximation labels."""
+    d = _snap_dim(dim, 64, 512)
+    evo8_refs = build_evo8_reference_genomes_v9()
+    evo5_ys = build_yardsticks_v6()["yardstick_evo5_gen27"]
+
+    # 1. Exact Standard GRU Recurrent Cell (expandable into primitive ops: r-gate, z-gate, candidate, convex_lerp!)
+    # Subgraph nodes:
+    #   0: linear (input adapter)
+    #   1: sigmoid (reset gate r_t from [x_t, h_{t-1}])
+    #   2: mul (r_t * h_{t-1})
+    #   3: tanh (candidate n_t from [x_t, r_t * h_{t-1}])
+    #   4: linear (update gate logit z_t from [x_t, h_{t-1}])
+    #   5: convex_lerp (h_t = h_{t-1} + sigmoid(z_t) * (n_t - h_{t-1}))
+    bp_gru = BlueprintSpec(
+        blueprint_id="bp_cell_gru_v1",
+        version=1,
+        name="Standard GRU Recurrent Cell",
+        kind="cell",
+        input_ports=[PortSpec("x_in", d, "activation")],
+        output_ports=[PortSpec("h_out", d, "state")],
+        shape_rules={"conversion": "linear_proj", "supported_dims": [64, 96, 128, 192, 256, 384, 512]},
+        delay_semantics={"max_internal_delay": 1, "has_internal_feedback_cycle": True, "state_floats": d},
+        init_policy="zeros",
+        permitted_mutations=["scale_dim", "change_bound", "change_init_mode", "expand_internals"],
+        constituent_graph={
+            "entry_nodes": [0],
+            "exit_node": 5,
+            "nodes": [
+                {"dim": d, "op": "linear", "bound": "none", "init_mode": "zeros"},
+                {"dim": d, "op": "sigmoid", "bound": "none", "init_mode": "zeros"},
+                {"dim": d, "op": "mul", "bound": "none", "init_mode": "zeros"},
+                {"dim": d, "op": "tanh", "bound": "none", "init_mode": "zeros"},
+                {"dim": d, "op": "linear", "bound": "none", "init_mode": "zeros"},
+                {"dim": d, "op": "convex_lerp", "bound": "none", "init_mode": "zeros"},
+            ],
+            "edges": [
+                {"src": 0, "dst": 1, "delay": 0, "etype": "linear", "port": 0},
+                {"src": 5, "dst": 1, "delay": 1, "etype": "linear", "port": 0},
+                {"src": 1, "dst": 2, "delay": 0, "etype": "direct", "port": 0},
+                {"src": 5, "dst": 2, "delay": 1, "etype": "direct", "port": 0},
+                {"src": 0, "dst": 3, "delay": 0, "etype": "linear", "port": 0},
+                {"src": 2, "dst": 3, "delay": 0, "etype": "linear", "port": 0},
+                {"src": 0, "dst": 4, "delay": 0, "etype": "linear", "port": 0},
+                {"src": 5, "dst": 4, "delay": 1, "etype": "linear", "port": 0},
+                {"src": 5, "dst": 5, "delay": 1, "etype": "direct", "port": 0},
+                {"src": 3, "dst": 5, "delay": 0, "etype": "direct", "port": 1},
+                {"src": 4, "dst": 5, "delay": 0, "etype": "direct", "port": 2},
+            ],
+        },
+        parentage={"source_arch_ids": ["classic_gru_reference"], "parent_blueprints": [], "weights_inherited": False},
+        evidence_ids=[],
+        cost={"state_floats": d, "register_backend": "none", "bytes_per_read": 0},
+        validation_status="established",
+        approximation_note="exact_primitive_decomposition",
+    )
+
+    # 2. Identifiable HilbertDelta Cell extracted from the Evo5 Gen27 reference!
+    # Faithfully implements the Gen27 error-driven Einstein write mechanism:
+    #   err = cand - psi_{t-1}
+    #   g_err = gate * err
+    #   disp = einstein(g_err, gate) -> psi_t = tanh_clamp(psi_{t-1} + disp)
+    #   read_out = einstein(h_in, psi_t)[rmsnorm]
+    # Explicitly preserves the full Evo5 Gen27 `GenomeV6` spec in `source_spec` and labels the single-bank
+    # composable cell extraction cleanly in `approximation_note`!
+    bp_hilbert_evo5 = BlueprintSpec(
+        blueprint_id="bp_cell_hilbert_delta_evo5_v1",
+        version=1,
+        name="Evo5 Gen27 HilbertDelta Einstein-Delta Cell",
+        kind="cell",
+        input_ports=[PortSpec("x_in", d, "activation")],
+        output_ports=[PortSpec("h_out", d, "state")],
+        shape_rules={"conversion": "linear_proj", "supported_dims": [64, 96, 128, 192, 256, 384, 512]},
+        delay_semantics={"max_internal_delay": 1, "has_internal_feedback_cycle": True, "state_floats": d},
+        init_policy="zeros",
+        permitted_mutations=["scale_dim", "change_bound", "change_init_mode", "expand_internals"],
+        constituent_graph={
+            "entry_nodes": [0],
+            "exit_node": 6,
+            "nodes": [
+                {"dim": d, "op": "silu", "bound": "rmsnorm", "init_mode": "zeros"},       # 0: candidate projection
+                {"dim": d, "op": "sigmoid", "bound": "none", "init_mode": "zeros"},       # 1: learned write gate g
+                {"dim": d, "op": "sub", "bound": "none", "init_mode": "zeros"},           # 2: prediction error err = cand - psi_{t-1}
+                {"dim": d, "op": "mul", "bound": "none", "init_mode": "zeros"},           # 3: gated error g * err
+                {"dim": d, "op": "einstein", "bound": "none", "init_mode": "zeros"},      # 4: Gen27 Einstein combine (g*err) (+) g
+                {"dim": d, "op": "add", "bound": "tanh_clamp", "init_mode": "zeros"},     # 5: central Hilbert vector psi_t commit
+                {"dim": d, "op": "einstein", "bound": "rmsnorm", "init_mode": "zeros"},   # 6: Einstein state read interaction
+            ],
+            "edges": [
+                {"src": 0, "dst": 1, "delay": 0, "etype": "linear", "port": 0},
+                {"src": 5, "dst": 1, "delay": 1, "etype": "linear", "port": 0},
+                {"src": 0, "dst": 2, "delay": 0, "etype": "direct", "port": 0},
+                {"src": 5, "dst": 2, "delay": 1, "etype": "direct", "port": 1},
+                {"src": 1, "dst": 3, "delay": 0, "etype": "direct", "port": 0},
+                {"src": 2, "dst": 3, "delay": 0, "etype": "direct", "port": 0},
+                {"src": 3, "dst": 4, "delay": 0, "etype": "direct", "port": 0},
+                {"src": 1, "dst": 4, "delay": 0, "etype": "scale", "port": 0},
+                {"src": 5, "dst": 5, "delay": 1, "etype": "direct", "port": 0},
+                {"src": 4, "dst": 5, "delay": 0, "etype": "direct", "port": 0},
+                {"src": 0, "dst": 6, "delay": 0, "etype": "direct", "port": 0},
+                {"src": 5, "dst": 6, "delay": 0, "etype": "direct", "port": 0},
+            ],
+        },
+        parentage={"source_arch_ids": ["yardstick_evo5_gen27"], "parent_blueprints": [], "weights_inherited": False},
+        evidence_ids=["yardstick_evo5_gen27"],
+        cost={"state_floats": d, "register_backend": "none", "bytes_per_read": 0},
+        validation_status="established",
+        approximation_note=(
+            "single_bank_composable_extraction: preserves Gen27's error-driven (g*err) (+) g Einstein write "
+            "and bounded psi commit in EverEvoGraph primitives; omits the full 2.38M GenomeV6 2x512 partner-bank "
+            "SwiGLU/CompInhibit stack (exact full GenomeV6 parameters preserved in source_spec)."
+        ),
+        source_spec={"genome_v6": evo5_ys.to_dict()},
+    )
+
+    # 3. Extracted Evo8 Mechanism #1: Gated-Add Self-Loop -> Temporal Bilinear Interaction
+    # Exact mechanism from founder `G8_single__N5_E8_S384_3c54ae58` inherited into `7c608ee3` & `54cc0007`!
+    bp_evo8_gb = BlueprintSpec(
+        blueprint_id="bp_subgraph_evo8_gated_bilinear_v1",
+        version=1,
+        name="Evo8 Gated-Add + Lag-1 Bilinear Temporal Comparator",
+        kind="subgraph",
+        input_ports=[PortSpec("x_in", d, "activation")],
+        output_ports=[PortSpec("h_out", d, "activation")],
+        shape_rules={"conversion": "linear_proj", "supported_dims": [64, 96, 128, 192, 256, 384]},
+        delay_semantics={"max_internal_delay": 1, "has_internal_feedback_cycle": True, "state_floats": d},
+        init_policy="zeros",
+        permitted_mutations=["scale_dim", "change_delay", "change_bound", "expand_internals"],
+        constituent_graph={
+            "entry_nodes": [0],
+            "exit_node": 1,
+            "nodes": [
+                {"dim": d, "op": "gated_add", "bound": "none", "init_mode": "zeros"},
+                {"dim": d, "op": "bilinear", "bound": "rmsnorm", "init_mode": "zeros"},
+            ],
+            "edges": [
+                {"src": 0, "dst": 0, "delay": 1, "etype": "direct", "port": 1},
+                {"src": 0, "dst": 1, "delay": 0, "etype": "linear", "port": 0},
+                {"src": 0, "dst": 1, "delay": 1, "etype": "direct", "port": 1},
+            ],
+        },
+        parentage={
+            "source_arch_ids": ["G8_single__N5_E8_S384_3c54ae58", "G8_multi_v_N14_E32_S4096_7c608ee3"],
+            "parent_blueprints": [],
+            "weights_inherited": False,
+        },
+        evidence_ids=["evo8:G8_multi_v_N14_E32_S4096_7c608ee3:r2:s2201", "evo8:G8_multi_v_N14_E32_S4096_7c608ee3:r2:s2202"],
+        cost={"state_floats": d, "register_backend": "none", "bytes_per_read": 0},
+        validation_status="observed",
+        approximation_note="exact_subgraph_from_evo8_7c608ee3_nodes_1_2",
+        source_spec={"evo8_7c608ee3_graph": evo8_refs["ref_evo8_7c608ee3"].to_dict()},
+    )
+
+    # 4. Extracted Evo8 Mechanism #2: Delayed Min/Max Multi-Scale Envelope Branch (from Markov donor 86ed1ec5 -> 7c608ee3)
+    bp_evo8_mm = BlueprintSpec(
+        blueprint_id="bp_subgraph_evo8_minmax_branch_v1",
+        version=1,
+        name="Evo8 Multi-Lag Min/Max Envelope Branch",
+        kind="subgraph",
+        input_ports=[PortSpec("x_in", d, "activation")],
+        output_ports=[PortSpec("h_out", d, "activation")],
+        shape_rules={"conversion": "linear_proj", "supported_dims": [64, 96, 128, 192, 256]},
+        delay_semantics={"max_internal_delay": 3, "has_internal_feedback_cycle": True, "state_floats": d * 4},
+        init_policy="zeros",
+        permitted_mutations=["scale_dim", "change_delay", "change_bound", "expand_internals"],
+        constituent_graph={
+            "entry_nodes": [0],
+            "exit_node": 2,
+            "nodes": [
+                {"dim": d, "op": "min", "bound": "none", "init_mode": "zeros"},
+                {"dim": d, "op": "max", "bound": "none", "init_mode": "zeros"},
+                {"dim": d, "op": "rmsnorm", "bound": "none", "init_mode": "zeros"},
+            ],
+            "edges": [
+                {"src": 0, "dst": 0, "delay": 1, "etype": "direct", "port": 0},
+                {"src": 0, "dst": 1, "delay": 0, "etype": "linear", "port": 0},
+                {"src": 1, "dst": 1, "delay": 2, "etype": "direct", "port": 0},
+                {"src": 1, "dst": 2, "delay": 3, "etype": "direct", "port": 0},
+            ],
+        },
+        parentage={
+            "source_arch_ids": ["G8_multi_v_N7_E12_S2048_86ed1ec5", "G8_multi_v_N14_E32_S4096_7c608ee3"],
+            "parent_blueprints": [],
+            "weights_inherited": False,
+        },
+        evidence_ids=["evo8:G8_multi_v_N7_E12_S2048_86ed1ec5:r2:s2201", "evo8:G8_multi_v_N7_E12_S2048_86ed1ec5:r2:s2202"],
+        cost={"state_floats": d * 4, "register_backend": "none", "bytes_per_read": 0},
+        validation_status="observed",
+        approximation_note="exact_3node_delay_envelope_from_markov_donor_86ed1ec5",
+    )
+
+    # 5. Evo10 Associative Register Reader (with internal recurrent state feedback — usable anywhere in the graph!)
+    bp_evo10_reader = BlueprintSpec(
+        blueprint_id="bp_adapter_evo10_assoc_reader_v1",
+        version=1,
+        name="Evo10 Associative BSP Reader + Recurrent State Feedback",
+        kind="adapter",
+        input_ports=[PortSpec("query_in", d, "query")],
+        output_ports=[PortSpec("val_out", d, "value")],
+        shape_rules={"conversion": "linear_proj", "supported_dims": [64, 96, 128, 192, 256]},
+        delay_semantics={"max_internal_delay": 1, "has_internal_feedback_cycle": True, "state_floats": d},
+        init_policy="zeros",
+        permitted_mutations=["scale_dim", "toggle_pub_bus", "change_bound", "expand_internals"],
+        constituent_graph={
+            "entry_nodes": [0],
+            "exit_node": 1,
+            "nodes": [
+                {"dim": d, "op": "reg_read", "bound": "rmsnorm", "init_mode": "zeros", "use_pub_bus": True},
+                {"dim": d, "op": "gated_add", "bound": "rmsnorm", "init_mode": "zeros"},
+            ],
+            "edges": [
+                {"src": 1, "dst": 0, "delay": 1, "etype": "linear", "port": 0},   # recurrent feedback steers next address!
+                {"src": 0, "dst": 1, "delay": 0, "etype": "direct", "port": 1},
+                {"src": 1, "dst": 1, "delay": 1, "etype": "direct", "port": 0},
+            ],
+        },
+        parentage={"source_arch_ids": ["evo10:tok+st/rec_upd/R1/W4/D128"], "parent_blueprints": [], "weights_inherited": False},
+        evidence_ids=["evo10:gate0_v3_balanced_rtx5000"],
+        cost={"state_floats": d, "register_backend": "associative_bsp_4mb", "bytes_per_read": 8832},
+        validation_status="experimental",
+        approximation_note=(
+            "internal_graph_form: implements causal hidden+pub_bus associative BSP query with lag-1 recurrent "
+            "adapter feedback inside EverEvoGraph; exact Evo10 output-adapter wrapper also preserved in evo_v10_hosts.py."
+        ),
+    )
+
+    # 6. Experimental Grouped Vector-Register Backend (kept strictly separate with its own codec & cost accounting!)
+    bp_vreg_backend = BlueprintSpec(
+        blueprint_id="bp_backend_evo10_vreg_v1",
+        version=1,
+        name="Experimental Grouped Vector-to-Register Backend (vreg_v1)",
+        kind="backend",
+        input_ports=[PortSpec("addr_vec", 256, "query")],
+        output_ports=[PortSpec("val_vec", 256, "value")],
+        shape_rules={"conversion": "fixed_256", "groups": [256, 64, 16, 4, 1], "codecs": ["vreg_v1_struct", "vreg_v1_perm"]},
+        delay_semantics={"max_internal_delay": 0, "has_internal_feedback_cycle": False, "state_floats": 0},
+        init_policy="zeros",
+        permitted_mutations=["change_groups", "change_addr_mode"],
+        constituent_graph={
+            "entry_nodes": [0],
+            "exit_node": 0,
+            "nodes": [{"dim": 256, "op": "vreg_read", "bound": "rmsnorm", "init_mode": "zeros", "use_pub_bus": False}],
+            "edges": [],
+        },
+        parentage={"source_arch_ids": ["evo10:vreg_decomp_pubkey_page_G1"], "parent_blueprints": [], "weights_inherited": False},
+        evidence_ids=["evo10:vreg_decomp_struct_rtx5000"],
+        cost={
+            "state_floats": 0,
+            "register_backend": "vector_table_4mb_experimental",
+            "payload_bytes_per_hard_read": 1024,
+            "index_bytes_per_pubkey_page_read": 8192,
+            "total_materialized_hard_bytes": 9216,
+            "soft_interp_bytes": 335872,
+        },
+        validation_status="experimental",
+        approximation_note=(
+            "separate_experimental_backend: uses Evo10 vector-table codec (`evo_v10_vector_register.py`) "
+            "with distinct index (8,192 B page keys) + payload (1,024 B hard / 335,872 B soft) accounting."
+        ),
+    )
+
+    return [bp_gru, bp_hilbert_evo5, bp_evo8_gb, bp_evo8_mm, bp_evo10_reader, bp_vreg_backend]
+
+
+def make_internal_register_recurrent_host(
+    host_kind: str = "gru_internal_reg",
+    dim: int = 128,
+    *,
+    access_disabled: bool = False,
+) -> EverEvoGraph:
+    """Build a clean, valid recurrent `EverEvoGraph` with an INTERNAL `reg_read` BEFORE hidden recurrent state & readout!
+
+    Demonstrates the core Ever_Evo property: changing the external `world_store` directly alters
+    intermediate hidden activations AND delayed recurrent state BEFORE the output head!
+    """
+    d = _snap_dim(dim, 64, 512)
+    lib = {bp.blueprint_id: bp for bp in build_seed_blueprint_library(dim=d)}
+    if host_kind == "hilbert_internal_reg":
+        cell_bp = lib["bp_cell_hilbert_delta_evo5_v1"]
+        root_name = "seed_hilbert_internal_reg"
+    elif host_kind == "evo8_d17194ce_internal_reg":
+        cell_bp = lib["bp_subgraph_evo8_gated_bilinear_v1"]
+        root_name = "seed_evo8_gb_internal_reg"
+    else:
+        cell_bp = lib["bp_cell_gru_v1"]
+        root_name = "seed_gru_internal_reg"
+
+    # Topology:
+    #   0: input [d]
+    #   1: pre-read hidden projection `silu` [d] (also receives delayed feedback from recurrent cell node 3!)
+    #   2: INTERNAL `reg_read` [d] (reads hidden state + causal pub_bus -> feeds into recurrent cell 3!)
+    #   3: composite recurrent cell (`GRU` or `HilbertDelta` or `Evo8 GatedBilinear`) [d] (takes BOTH x_1 AND reg_read_2!)
+    #   4: post-memory hidden transform `tanh` [d]
+    #   5: output [d]
+    nodes = (
+        GraphNodeV1(dim=d, op="input", bound="none", init_mode="zeros"),
+        GraphNodeV1(dim=d, op="silu", bound="rmsnorm", init_mode="zeros"),
+        GraphNodeV1(dim=d, op="reg_read", bound="rmsnorm", init_mode="zeros", use_pub_bus=True),
+        GraphNodeV1(
+            dim=d,
+            op="component",
+            bound="none",
+            init_mode=cell_bp.init_policy,
+            component_id=cell_bp.blueprint_id,
+            component_version=cell_bp.version,
+            component_spec=copy.deepcopy(cell_bp.constituent_graph),
+        ),
+        GraphNodeV1(dim=d, op="tanh", bound="rmsnorm", init_mode="zeros"),
+        GraphNodeV1(dim=d, op="output", bound="rmsnorm", init_mode="zeros"),
+    )
+    edges = (
+        GraphEdgeV1(0, 1, 0, "linear", 0),   # token -> hidden pre-read
+        GraphEdgeV1(3, 1, 1, "linear", 0),   # delayed recurrent state -> pre-read hidden (steers next query!)
+        GraphEdgeV1(1, 2, 0, "linear", 0),   # hidden activation -> INTERNAL reg_read query!
+        GraphEdgeV1(1, 3, 0, "direct", 0),   # hidden activation -> recurrent cell
+        GraphEdgeV1(2, 3, 0, "linear", 0),   # retrieved vector -> enters recurrent cell state!
+        GraphEdgeV1(3, 4, 0, "linear", 0),   # recurrent state -> post-memory hidden transform
+        GraphEdgeV1(4, 5, 0, "direct", 0),   # post-memory hidden -> output
+        GraphEdgeV1(2, 5, 0, "linear", 0),   # auxiliary skip from retrieved vector to output
+    )
+    return EverEvoGraph(
+        nodes=nodes,
+        edges=edges,
+        name=f"{root_name}{'_dis' if access_disabled else ''}",
+        root_founders=(root_name,),
+        is_access_disabled_control=bool(access_disabled),
+        metadata={"host_kind": host_kind, "internal_register_node": 2, "recurrent_cell_node": 3},
+    )
+
+
+def ever_evo_graph_from_evo8_genome(genome_dict: dict[str, Any], name: str = "evo8_imported", root_founders: tuple[str, ...] = ()) -> EverEvoGraph:
+    """Convert any saved Evo8 `GenesisGraph` JSON cleanly into an `EverEvoGraph` (marked historical_control=True)."""
+    nodes = tuple(GraphNodeV1.from_dict(n) for n in genome_dict["nodes"])
+    edges = tuple(GraphEdgeV1.from_dict(e) for e in genome_dict["edges"])
+    return EverEvoGraph(
+        nodes=nodes,
+        edges=edges,
+        name=name,
+        root_founders=root_founders,
+        is_historical_control=True,
+        metadata={"imported_from": "evo8"},
+    )

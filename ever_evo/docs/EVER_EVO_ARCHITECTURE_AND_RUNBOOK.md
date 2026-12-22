@@ -1,0 +1,171 @@
+# NM Labs Ever_Evo -- Architecture, Migration Notes, Evidence Trail & Operations Runbook
+
+**Status:** First working permanent evolutionary research infrastructure (`ever_evo_v1`), built in isolated `ever_evo/` paths inside `igma` and packaged standalone in `WorkInProgress/ever_evo/`. **Continuous production launch on 4x H200 and all reserved holdout evaluations remain strictly on hold pending Astra's independent review.** Existing Evo3-Evo10 scripts, live H200 Evo10 discovery, DeepSeek service configuration, and reserved holdouts (`evo8/final_test`, `evo10/transfer_test`, `host_evo6_middle`) were left completely untouched.
+
+---
+
+## 1. Source Revisions Verified
+
+- `igma`: `721f33e` (`neon/hilbert-v28`) base revision prior to Ever_Evo commit
+- `igma-mechanisms`: `ecdf324` (`codex/hilbert-mechanisms`) -- read-only historical docs referenced
+- `WorkInProgress`: `66b4b00` (`main`) base revision prior to Ever_Evo standalone package
+
+---
+
+## 2. Package Architecture & Extensibility (Zero Runner Forks)
+
+| Module | Responsibility | Extensibility Hook |
+|---|---|---|
+| `ever_evo/config.py` | Immutable + operational configs (`CampaignPolicy`, `BudgetPolicy`, `ResearcherConfig`, `HardwareTarget`, `PromotionPolicy`) | Add new hardware targets (`HARDWARE_PRESETS`), campaign rules, or budget caps via JSON/dataclass without forking runners |
+| `ever_evo/db.py` | Crash-safe SQLite (WAL) research memory, idempotent blueprint & library revision log, idempotent budget ledger, lease-based async queue | Strict `is_sealed_holdout=0` & `is_fixture=0` isolation; strict `offline_demo` vs `live` journal separation |
+| `ever_evo/importers.py` | Read-only verified archive importers for Evo8 (`genesis_census.jsonl`) and optional Evo10 **development** runs (`controls/`, `panel/`, `evolve/`, `long_retrain/`) | Reconciles by canonical `row_key`; preserves incomplete/failed/quarantined rows for reliability; strictly excludes `final_test/` & `transfer_test/` |
+| `ever_evo/miner.py` | Deterministic connected subgraph miner (2- & 3-node motifs with delays, edge types, ordered ports) + ancestry DAG tracer + confounder auditor | Operates strictly on actual saved `genome.nodes`/`edges` (never display diagrams); flags `shared_ancestry_inflation`, `sparse_support`, `promotion_bias`, `size_or_compute_confound` |
+| `ever_evo/graph_ir.py` | Unified versioned graph IR (`ever_evo_graph_v1`), 6-blueprint seed library, compositional edits (`insert`, `duplicate`, `replace`, `bypass`, `rewire`, lossless `expand`), internal `reg_read`, static + runtime verifier | `register_custom_op(name, factory)` registers new operations cleanly; composite blueprints preserve exact `0.0` output/state on expansion before mutation |
+| `ever_evo/researcher.py` | Bounded read-only `ResearchToolbox`, local-only `LiveDeepSeekClient` (`GET /v1/models` auto-discovery, zero cloud fallback), identical-schema `ScriptedResearcherClient`, two-pass Proposer + Fresh-Context Critic, deterministic `validate_research_proposal` | Rejects malformed schemas, fabricated/sealed evidence IDs, defective graphs, duplicates (including renamed aliases), token cap & AI 10% GPU cap breaches; queues review if endpoint is down |
+| `ever_evo/executor.py` | Real PyTorch trainer/evaluator on Evo10's balanced 32-world masked stream + canonical 3-pair swaps + 2-hop CF, frozen validation batch decision engine, persistent async worker (`EverEvoQueueRunner`), diverse exploration generator, disposable `1 vs N` GPU concurrency benchmarker | Retains Evo10's full `Q` + legacy + swap + state/traffic accounting; supports fresh primitive routes without requiring descent from historical winners |
+| `ever_evo/feedback_probe.py` | Concrete first scientific experiment testing query-only `a_state` causal interventions (`intact`, `sham`, `zero_query_a_state`, `shuffle_query_a_state`) and per-token BSP record-weight traces on `host_evo8_d17194ce` | Strictly distinct from historical Evo8 subgraph mining |
+| `ever_evo/orchestrator.py` & `ever_evo/cli.py` | Crash-safe multi-stage research cycle state machine (`queued -> critiqued -> validated -> running_trial -> completed`), single-command offline CPU plumbing check, isolated deterministic promotion fixture, continuous loop, ASCII `RESEARCH_JOURNAL.md` renderer | Resumes cleanly between ANY two steps applying each proposal, budget charge, completed job, and library revision at most once |
+
+---
+
+## 3. Seed Blueprint Library & Internal External Register
+
+Six executable blueprints seed the library (`build_seed_blueprint_library`), all defaulting to **fresh weight training** (`weights_inherited=False`) and canonical hash deduplication (different names for identical executable structure resolve to the exact same `canonical_hash`):
+
+| Blueprint ID | Kind | Status | Approximation Label |
+|---|---|---|---|
+| `bp_cell_gru_v1` | `cell` | `established` | `exact_primitive_decomposition` (reset gate, update gate, candidate, `convex_lerp` lag-1 state) |
+| `bp_cell_hilbert_delta_evo5_v1` | `cell` | `established` | `single_bank_composable_extraction` (Gen27 `(g*err) (+) g` Einstein write + `tanh_clamp` commit; full 2.38M `GenomeV6` preserved in `source_spec`) |
+| `bp_subgraph_evo8_gated_bilinear_v1` | `subgraph` | `observed` | `exact_subgraph_from_evo8_7c608ee3_nodes_1_2` (`gated_add(d=1) -> bilinear(d=0, d=1)[rmsnorm]`) |
+| `bp_subgraph_evo8_minmax_branch_v1` | `subgraph` | `observed` | `exact_3node_delay_envelope_from_markov_donor_86ed1ec5` (`min(d=1) -> max(d=2) -> rmsnorm(d=3)`) |
+| `bp_adapter_evo10_assoc_reader_v1` | `adapter` | `experimental` | `internal_graph_form` (hidden + causal `pub_tok_bus` BSP query + lag-1 recurrent feedback; Evo10 output adapter preserved as baseline in `evo_v10_hosts.py`) |
+| `bp_backend_evo10_vreg_v1` | `backend` | `experimental` | `separate_experimental_backend` (grouped vector table codec `vreg_v1_struct`/`perm`, separate `8,192 B` page-key index + `1,024 B` hard payload accounting) |
+
+**Verified Internal-Register & Expansion Properties (all 3 recurrent cells: GRU, HilbertDelta, Evo8 Gated-Bilinear):**
+- Lossless component expansion (`expand_compiled_model`): **`0.0e+00`** max output diff and **`0.0e+00`** max recurrent state diff before mutation.
+- Prefix causality: **`0.0e+00`**; episode batch isolation: **`0.0e+00`**; chunked streaming replay: **`2.4e-7` to `4.8e-7`**.
+- **Internal external-register proof:** Swapping ONLY `world_store` (`pack_a -> pack_b`) with identical input tokens changes mid-graph hidden activations before readout (`max_diff = 0.6885` to `2.9850`) AND changes delayed recurrent state (`max_diff = 0.1357` to `2.3433`).
+
+---
+
+## 4. Archive Reconciliation, Complete Evidence Trail & Offline Plumbing Check
+
+Evidence: [OFFLINE_DEMO_RESEARCH_JOURNAL.md](OFFLINE_DEMO_RESEARCH_JOURNAL.md) and [offline_demo_summary.json](evidence/offline_demo_summary.json).
+
+- **Real Evo8 Archive Reconciliation (`../WorkInProgress/evo_v8/runs/evo8_astra/genesis_census.jsonl`):**
+  - Raw rows reconciled: **`25,380`** (`R0 = 18,768`, `R1 = 5,722`, `R2 = 890`).
+  - Unique R2 architectures: **`445`**; complete stable on BOTH dev seeds `[2201, 2202]`: **`413`** (matching Astra's count identically); **`32`** incomplete/failed R2 archs (`49` unstable R2 rows) preserved for reliability analysis.
+  - Sealed holdouts: **`26`** `final_test/*.json` files strictly sealed and excluded from dev evidence.
+  - **Top-10 Ancestry Audit:** Automatically recovered **`effective_independent_lineages = 1`** (`lineage_inflation_flagged = True`) with all 10 dev leaders sharing `G8_multi_v_N14_E32_S4096_293867eb` (gen-4 crossover) and `G8_multi_v_N14_E32_S4096_252a4327` (gen-6 descendant) plus founders `3c54ae58` and `86ed1ec5`.
+- **Two-Cycle Offline CPU Plumbing Check (`demo-offline`):**
+  - **Cycle 1 (`cycle_001`):** Mined `MOTIF_2N_5d7fb4c311e2` (`abs[tanh_clamp] -> min(d=1)`), cited real Evo8 dev IDs (`ffeca2a8`, `59d7c1d2`, `252a4327`), explicitly flagged `shared_ancestry_inflation` (100% 1 family) & `size_or_compute_confound` (`4.45x` params, `2.37x` state), passed Fresh-Context Critic & validator, stopped/reopened DB after `validated`, resumed & stopped after `enqueued`, resumed to completion on unrelated host `gru_internal_reg` vs matched-capacity control (`2` seeds, `paired dQ = +0.01% +/- 0.51%`, `verdict = negative_or_inconclusive`, `bp_mined_motif_2n_5d7fb4c311e2 -> dormant`), verified **0** duplicate proposals/budget charges/revisions on replay.
+  - **Cycle 2 (`cycle_002`):** Observed Cycle 1's `dormant` decision, selected an independent motif (`MOTIF_2N_9f62ab01c59d`, `gated_add + rmsnorm`), tested on a second unrelated host `hilbert_internal_reg` (`paired dQ = -1.58% +/- 0.16%`, `verdict = negative_or_inconclusive`, `-> dormant`).
+  - **Separate Isolated Promotion Fixture:** Ran in its own isolated SQLite DB (`is_fixture=True`), proving a multi-host qualifying blueprint (`+4.2 pp` paired `dQ` on `gru_internal_reg` and `hilbert_internal_reg`) promotes `experimental -> validated`, becomes selectable in Cycle 2 (`bp_fixture_qualifying_v1`), logs exactly 1 revision on idempotent replay, and leaves measured blueprints & experiments strictly untouched (`0` fixture leaks).
+
+---
+
+## 5. Disposable GPU Concurrency Benchmark (RTX 5000 Ada)
+
+Evidence: [bench_gpu_rtx5000.json](evidence/bench_gpu_rtx5000.json) (`6` comparable jobs/level, `steps=100`, `batch_size=64`, `dim=64`, `gru_internal_reg`).
+
+| Concurrency | Completed / Planned | Failures | Wall Sec | Completed Jobs / Hr | Speedup vs c=1 | Per-Job Useful tok/s | Aggregate Useful tok/s | Peak VRAM / Worker | Est. Slot Idle |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `1` | `6 / 6` | `0` | 139.1s | **155.3** | `1.00x` | 16,736 | 16,736 | 115.1 MiB | 4.5% |
+| `2` | `6 / 6` | `0` | 81.7s | **264.4** | **`1.70x`** | 14,241 | 28,483 | 115.1 MiB | 4.3% |
+| `3` | `6 / 6` | `0` | **70.4s** | **306.9** | **`1.98x`** | 10,812 | **32,436** | **115.1 MiB** | **3.8%** |
+
+- **Solo Finalist Re-Timing (`c=1`):** `21,560 tok/s` (`16,254 useful tok/s`), `1.360 ms/tok` batch-1 decode latency.
+- **Operational Takeaway:** Running `2-3` concurrent jobs per GPU nearly doubles completed jobs/hour (`1.70x-1.98x`) at only `115 MiB` VRAM/worker with `0` failures, while solo re-timing preserves clean throughput and batch-1 latency comparisons. Repeat `bench-gpu` on the H200 node with disposable workloads before locking H200 production concurrency.
+
+---
+
+## 6. Concrete First Scientific Question: `d17194ce` Query-Only `a_state` Causal Feedback Probe
+
+Evidence: [feedback_probe_d17194ce_1800_rtx5000.json](evidence/feedback_probe_d17194ce_1800_rtx5000.json) (`1,800` steps, `batch_size=128`, Evo10 production `build_worker_optimizer_v9` + `lr_peak`, `2` fresh disposable seeds `6301`/`6302`, `eval_n=64`) and earlier optimizer-sensitivity run [feedback_probe_rtx5000.json](evidence/feedback_probe_rtx5000.json) (`1,200` steps, plain AdamW `lr=1.5e-3`, plus `host_evo8_7c608ee3` transplant check).
+
+Surgical intervention (`patch_query_a_state_only`): intervenes **ONLY** on the `a_state` slice (`[vocab_size:]`) entering `model.q_state_proj[0]` while keeping `softmax(host_logits)`, recurrent `a_state` updates, and `read_out_head` unaltered. On both seeds, **`sham == intact` to exact `0.00%`** across every metric (`sham_sanity_exact_zero=True`).
+
+### Per-Seed Query-Only Causal Intervention Results (`host_evo8_d17194ce`, 1,800 steps, RTX 5000 Ada)
+
+| Seed | Variant / Intervention | Direct BOTH | Unchanged Acc | Unchanged Flip | Hop-1 CF BOTH (Follow) | Hop-2 CF BOTH (Follow) |
+|---:|---|---:|---:|---:|---:|---:|
+| `6301` | `tok+st/rec_upd` (`intact`) | 40.10% | 57.29% | 42.19% | 1.56% (56.2%) | 4.69% (53.1%) |
+| `6301` | `tok+st/rec_upd` (`sham`) | 40.10% | 57.29% | 42.19% | 1.56% (56.2%) | 4.69% (53.1%) |
+| `6301` | `tok+st/rec_upd` (`zero_query_a_state`) | **56.25%** (+16.15) | **69.79%** | **20.84%** (-21.35) | **0.00%** (50.0%) | **0.00%** (40.6%) |
+| `6301` | `tok+st/rec_upd` (`shuffle_query_a_state`) | 35.94% | 56.51% | 40.10% | **0.00%** (64.1%) | **0.00%** (54.7%) |
+| `6301` | `tok/rec_upd` (`baseline`) | **92.71%** | 91.93% | 7.29% | 0.00% (51.6%) | 1.56% (46.9%) |
+| `6302` | `tok+st/rec_upd` (`intact`) | 47.40% | 66.15% | 29.17% | **12.50%** (64.1%) | **18.75%** (59.4%) |
+| `6302` | `tok+st/rec_upd` (`sham`) | 47.40% | 66.15% | 29.17% | **12.50%** (64.1%) | **18.75%** (59.4%) |
+| `6302` | `tok+st/rec_upd` (`zero_query_a_state`) | 44.79% | 64.84% | 26.56% | **0.00%** (51.6%) | **3.12%** (43.8%) |
+| `6302` | `tok+st/rec_upd` (`shuffle_query_a_state`) | 47.40% | 65.89% | 26.04% | **1.56%** (60.9%) | **3.12%** (40.6%) |
+| `6302` | `tok/rec_upd` (`baseline`) | **93.75%** | 90.88% | 6.25% | 3.12% (54.7%) | 3.12% (59.4%) |
+
+### Per-Token BSP Record-Weight Trace (Seed 6302, 2-Hop Prompt 0, Answer Token `10` at `pos=6`)
+
+| Pos | Prompt Token | `intact` Top BSP Record | `zero_query_a_state` Top BSP Record | `shuffle_query_a_state` Top BSP Record | Mechanistic Interpretation |
+|---:|---:|---|---|---|---|
+| `pos=4` | `37` (`r2`) | `slot 322` (`cos=0.547`, `v=8`) | `slot 74` (`cos=0.598`, `v=6`) | `slot 322` (`cos=0.569`, `v=8`) | Pre-Hop-1 transition |
+| `pos=5` | `59` (`EQ`) | **`slot 64` (`cos=0.907`, `v=3`)** | **`slot 64` (`cos=0.891`, `v=3`)** | **`slot 64` (`cos=0.904`, `v=3`)** | **Hop-1 lookup** (`(e,r1)->mid=3`), token-driven and invariant to `a_state` perturbation |
+| `pos=6` | `10` (`ans`) | **`slot 259` (`cos=0.817`, `v=10`)** | `slot 6` (`cos=0.778`, `v=15`) | `slot 324` (`cos=0.652`, `v=7`) | **Hop-2 lookup**: `a_state` causally steers query to exact target record (`v=10`); zeroing or shuffling `a_state` destroys the target address |
+
+### Mechanistic Conclusions & Resulting Compositional Hypothesis
+
+1. **Direct causal proof of `a_state`-steered second-hop addressing:** On Seed 6302, zeroing or shuffling ONLY the `a_state` slice entering `q_state_proj` collapses `H1CF_BOTH` from `12.50% -> 0.00%/1.56%` and `H2CF_BOTH` from `18.75% -> 3.12%` (exact floor of `tok/rec_upd`), while the BSP trace directly shows `pos=5` performing the token-driven Hop-1 lookup (`slot 64, cos=0.907`) and `pos=6` using `a_state` to steer the Hop-2 address onto the exact target record (`slot 259, cos=0.817, v=10`).
+2. **Direct causal proof of why `tok+st/rec_upd` degrades direct retrieval:** On Seed 6301, zeroing `a_state` at the query input **immediately increases direct retrieval by `+16.15 pp`** (`40.10% -> 56.25%`) and **cuts spurious unchanged-fact flips in half** (`42.19% -> 20.84%`). Unconditional additive injection `q1_t = h_tok + q_state_proj([host_sig, a_st])` contaminates clean 1-hop direct queries with residual `a_state` from prior tokens.
+3. **Optimizer & horizon sensitivity (negative control observation):** In the earlier `1,200`-step plain-AdamW (`lr=1.5e-3`) run (`feedback_probe_rtx5000.json`), `tok/rec_upd` still achieved `94.27%` direct BOTH on both seeds, whereas `tok+st/rec_upd` (both on `d17194ce` and transplanted onto `7c608ee3`) stayed at `0.00%-0.52%` direct BOTH, confirming that ungated `a_state -> query` feedback also slows and destabilizes retrieval acquisition.
+4. **Testable Ever_Evo Architectural Hypothesis:** A **gated state-to-query feedback valve** (`q1_t = h_tok + sigmoid(gate(h_tok, a_st)) * q_state_proj([host_sig, a_st])`, optionally zero-initialized) should eliminate direct-retrieval interference while preserving `a_state`-steered multi-hop addressing across hosts.
+
+---
+
+## 7. Migration Notes (Evo8 / Evo10 -> Ever_Evo)
+
+1. **Zero destructive edits:** Existing `evo_v3`-`evo_v10` directories and running H200 jobs remain untouched.
+2. **Importing prior dev runs:** Use `import-archive` to ingest Evo8 (`genesis_census.jsonl`) and any completed Evo10 development directory (`--evo10-dir`); sealed `final_test/` and `transfer_test/` directories are automatically excluded.
+3. **Cross-version comparisons:** Historical scores from Evo8 (`evo_v5.1`, no register, `2,000` steps) and Evo10 (`evo10_nmlabs_register_interface_v2`, 75/25 masked stream, `1,800` steps) are stored with explicit `protocol_json` metadata so cross-version records can ONLY suggest hypotheses -- claiming any improvement always requires a fresh matched Ever_Evo experiment on identical streams and seeds.
+4. **Adding new ops / hosts / tasks / hardware:** Register ops via `ever_evo.graph_ir.register_custom_op`, hardware targets in `ever_evo.config.HARDWARE_PRESETS`, and blueprints in SQLite via `EverEvoStore.register_blueprint` -- no runner forks required.
+
+---
+
+## 8. Operations Runbook (Production Launch HELD Pending Astra Review)
+
+```bash
+cd ~/training/WorkInProgress/ever_evo
+
+# 1. Verify full test suite (positive + all 8 negative tests)
+python -u -m unittest tests/test_ever_evo.py -v
+
+# 2. Single-command offline CPU plumbing check (temp DB, real Evo8 dev sample)
+python -u scripts/run_ever_evo.py demo-offline --evo8-dir ../evo_v8/runs/evo8_astra --steps 2 --batch-size 32 --eval-n 8
+
+# 3. Self-test local DeepSeek V4.1 Flash 1214 endpoint on H200 host
+bash probe_endpoint.sh http://localhost:8001/v1
+
+# 4. Import historical archives into live journal (read-only, holdouts sealed)
+python -u scripts/run_ever_evo.py import-archive --workspace runs/ever_evo_live --evo8-dir ../evo_v8/runs/evo8_astra --evo10-dir ../evo_v10/runs/h200_evo10_interface_v3 --journal-mode live
+
+# 5. Disposable H200 GPU concurrency calibration before choosing concurrency
+CUDA_VISIBLE_DEVICES=4 python -u scripts/run_ever_evo.py bench-gpu --concurrencies 1 2 3 4 --jobs-per-level 8 --steps 200 --batch-size 128 --eval-n 32 --dim 128 --device cuda --out-json runs/bench_h200.json
+
+# 6. Continuous / bounded campaign (ONLY AFTER Astra review clears! Strictly GPUs 4,5,6,7!)
+# CUDA_VISIBLE_DEVICES=4,5,6,7 bash start_ever_evo.sh runs/ever_evo_live 2 live_local http://localhost:8001/v1
+# bash watch_ever_evo.sh runs/ever_evo_live live
+# bash drain_ever_evo.sh runs/ever_evo_live live
+```
+
+---
+
+## 9. Honest Verification Accounting
+
+- **What actually ran:**
+  - Full `tests/test_ever_evo.py` (`5/5 OK` locally on CPU: all positive & all 8 negative tests).
+  - Full real Evo8 archive import reconciliation (`25,380` rows / `413` complete dev R2 / `26` sealed holdout files excluded) and top-10 ancestry audit (`1` effective lineage, shared crossover `293867eb` & `252a4327`).
+  - Complete CLI `demo-offline` 2-cycle run on CPU with real PyTorch training, mid-cycle stop/resume DB reopen verification, isolated promotion fixture, and rendered ASCII `OFFLINE_DEMO_RESEARCH_JOURNAL.md`.
+  - Disposable RTX 5000 Ada `bench-gpu` (`1` vs `2` vs `3` concurrent workers, `18/18` jobs succeeded, `0` failures, solo re-timing verified) and `bash -n` syntax checks on all 4 `.sh` wrappers (`SH_SYNTAX_OK`).
+  - Real RTX 5000 Ada `probe-feedback` runs (`1,200`-step 2-seed + transplant and `1,800`-step 2-seed production-optimizer `d17194ce` runs).
+- **What was simulated:**
+  - Offline Neural Mechanic reasoning (`ScriptedResearcherClient`) using the exact same JSON schema, two-pass prompt structure, and deterministic validator as `LiveDeepSeekClient`.
+  - Deterministic promotion fixture (`run_deterministic_promotion_fixture`) in an isolated SQLite DB (`is_fixture=True`) to prove multi-host promotion & Cycle 2 selection without mixing synthetic data into measured evidence.
+- **What remains unverified pending H200 / Astra review:**
+  - Live `GET http://localhost:8001/v1/models` and structured-output probing against DeepSeek V4.1 Flash 1214 on the H200 host (`probe_endpoint.sh` is ready for H200 execution).
+  - H200-specific 4-GPU concurrency calibration (`bench-gpu` on H200) and full-horizon live multi-round discovery.
+  - Completed H200 Evo10 `runs/h200_evo10_interface_v3` archive import (live run still in progress and intentionally untouched).

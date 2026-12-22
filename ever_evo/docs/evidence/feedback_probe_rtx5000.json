@@ -1,0 +1,2655 @@
+{
+  "experiment_kind": "evo10_adapter_state_query_feedback_probe_v1",
+  "distinct_from_evo8_mining": true,
+  "device": "NVIDIA RTX 5000 Ada Generation Laptop GPU",
+  "split": "smoke",
+  "steps": 1200,
+  "batch_size": 128,
+  "eval_n": 64,
+  "seeds": [
+    6301,
+    6302
+  ],
+  "per_seed": [
+    {
+      "seed": 6301,
+      "world_seed_offset": 77000,
+      "d17194ce_tokst_rec_upd_interventions": {
+        "intact": {
+          "intervention": "intact",
+          "direct_both_3pair": 0.0,
+          "direct_unchanged_acc_3pair": 0.0781,
+          "direct_unchanged_flip_rate_3pair": 0.2084,
+          "hop1_cf_both": 0.0,
+          "hop1_cf_follow_swap": 0.5312,
+          "hop2_cf_both": 0.0,
+          "hop2_cf_follow_swap": 0.2344,
+          "hop2_token_weight_trace": [
+            {
+              "pos": 0,
+              "prompt0_tok": 62,
+              "mean_read_prob": 0.8638,
+              "top_records_prompt0": [
+                {
+                  "slot": 133,
+                  "cosine": 0.7327,
+                  "decoded_val": 6,
+                  "decode_score": 0.852
+                },
+                {
+                  "slot": 135,
+                  "cosine": 0.6292,
+                  "decoded_val": 12,
+                  "decode_score": 1.114
+                },
+                {
+                  "slot": 134,
+                  "cosine": 0.5937,
+                  "decoded_val": 15,
+                  "decode_score": 1.14
+                }
+              ]
+            },
+            {
+              "pos": 1,
+              "prompt0_tok": 50,
+              "mean_read_prob": 0.9193,
+              "top_records_prompt0": [
+                {
+                  "slot": 163,
+                  "cosine": 0.565,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                },
+                {
+                  "slot": 230,
+                  "cosine": 0.5428,
+                  "decoded_val": 4,
+                  "decode_score": 0.956
+                },
+                {
+                  "slot": 288,
+                  "cosine": 0.485,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                }
+              ]
+            },
+            {
+              "pos": 2,
+              "prompt0_tok": 3,
+              "mean_read_prob": 0.945,
+              "top_records_prompt0": [
+                {
+                  "slot": 288,
+                  "cosine": 0.7417,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 35,
+                  "cosine": 0.7129,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 163,
+                  "cosine": 0.6833,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                }
+              ]
+            },
+            {
+              "pos": 3,
+              "prompt0_tok": 33,
+              "mean_read_prob": 0.9792,
+              "top_records_prompt0": [
+                {
+                  "slot": 288,
+                  "cosine": 0.6575,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 353,
+                  "cosine": 0.632,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                },
+                {
+                  "slot": 97,
+                  "cosine": 0.562,
+                  "decoded_val": 15,
+                  "decode_score": 1.14
+                }
+              ]
+            },
+            {
+              "pos": 4,
+              "prompt0_tok": 37,
+              "mean_read_prob": 0.9747,
+              "top_records_prompt0": [
+                {
+                  "slot": 353,
+                  "cosine": 0.6591,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                },
+                {
+                  "slot": 288,
+                  "cosine": 0.6454,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 259,
+                  "cosine": 0.5802,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                }
+              ]
+            },
+            {
+              "pos": 5,
+              "prompt0_tok": 59,
+              "mean_read_prob": 0.9557,
+              "top_records_prompt0": [
+                {
+                  "slot": 163,
+                  "cosine": 0.6569,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                },
+                {
+                  "slot": 35,
+                  "cosine": 0.61,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 137,
+                  "cosine": 0.588,
+                  "decoded_val": 14,
+                  "decode_score": 0.97
+                }
+              ]
+            },
+            {
+              "pos": 6,
+              "prompt0_tok": 5,
+              "mean_read_prob": 0.9871,
+              "top_records_prompt0": [
+                {
+                  "slot": 288,
+                  "cosine": 0.5917,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 259,
+                  "cosine": 0.5751,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                },
+                {
+                  "slot": 335,
+                  "cosine": 0.5713,
+                  "decoded_val": 15,
+                  "decode_score": 1.14
+                }
+              ]
+            }
+          ]
+        },
+        "sham": {
+          "intervention": "sham",
+          "direct_both_3pair": 0.0,
+          "direct_unchanged_acc_3pair": 0.0781,
+          "direct_unchanged_flip_rate_3pair": 0.2084,
+          "hop1_cf_both": 0.0,
+          "hop1_cf_follow_swap": 0.5312,
+          "hop2_cf_both": 0.0,
+          "hop2_cf_follow_swap": 0.2344,
+          "hop2_token_weight_trace": [
+            {
+              "pos": 0,
+              "prompt0_tok": 62,
+              "mean_read_prob": 0.8638,
+              "top_records_prompt0": [
+                {
+                  "slot": 133,
+                  "cosine": 0.7327,
+                  "decoded_val": 6,
+                  "decode_score": 0.852
+                },
+                {
+                  "slot": 135,
+                  "cosine": 0.6292,
+                  "decoded_val": 12,
+                  "decode_score": 1.114
+                },
+                {
+                  "slot": 134,
+                  "cosine": 0.5937,
+                  "decoded_val": 15,
+                  "decode_score": 1.14
+                }
+              ]
+            },
+            {
+              "pos": 1,
+              "prompt0_tok": 50,
+              "mean_read_prob": 0.9193,
+              "top_records_prompt0": [
+                {
+                  "slot": 163,
+                  "cosine": 0.565,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                },
+                {
+                  "slot": 230,
+                  "cosine": 0.5428,
+                  "decoded_val": 4,
+                  "decode_score": 0.956
+                },
+                {
+                  "slot": 288,
+                  "cosine": 0.485,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                }
+              ]
+            },
+            {
+              "pos": 2,
+              "prompt0_tok": 3,
+              "mean_read_prob": 0.945,
+              "top_records_prompt0": [
+                {
+                  "slot": 288,
+                  "cosine": 0.7417,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 35,
+                  "cosine": 0.7129,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 163,
+                  "cosine": 0.6833,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                }
+              ]
+            },
+            {
+              "pos": 3,
+              "prompt0_tok": 33,
+              "mean_read_prob": 0.9792,
+              "top_records_prompt0": [
+                {
+                  "slot": 288,
+                  "cosine": 0.6575,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 353,
+                  "cosine": 0.632,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                },
+                {
+                  "slot": 97,
+                  "cosine": 0.562,
+                  "decoded_val": 15,
+                  "decode_score": 1.14
+                }
+              ]
+            },
+            {
+              "pos": 4,
+              "prompt0_tok": 37,
+              "mean_read_prob": 0.9747,
+              "top_records_prompt0": [
+                {
+                  "slot": 353,
+                  "cosine": 0.6591,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                },
+                {
+                  "slot": 288,
+                  "cosine": 0.6454,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 259,
+                  "cosine": 0.5802,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                }
+              ]
+            },
+            {
+              "pos": 5,
+              "prompt0_tok": 59,
+              "mean_read_prob": 0.9557,
+              "top_records_prompt0": [
+                {
+                  "slot": 163,
+                  "cosine": 0.6569,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                },
+                {
+                  "slot": 35,
+                  "cosine": 0.61,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 137,
+                  "cosine": 0.588,
+                  "decoded_val": 14,
+                  "decode_score": 0.97
+                }
+              ]
+            },
+            {
+              "pos": 6,
+              "prompt0_tok": 5,
+              "mean_read_prob": 0.9871,
+              "top_records_prompt0": [
+                {
+                  "slot": 288,
+                  "cosine": 0.5917,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 259,
+                  "cosine": 0.5751,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                },
+                {
+                  "slot": 335,
+                  "cosine": 0.5713,
+                  "decoded_val": 15,
+                  "decode_score": 1.14
+                }
+              ]
+            }
+          ]
+        },
+        "zero_query_a_state": {
+          "intervention": "zero_query_a_state",
+          "direct_both_3pair": 0.0,
+          "direct_unchanged_acc_3pair": 0.0703,
+          "direct_unchanged_flip_rate_3pair": 0.2188,
+          "hop1_cf_both": 0.0,
+          "hop1_cf_follow_swap": 0.7656,
+          "hop2_cf_both": 0.0,
+          "hop2_cf_follow_swap": 0.1719,
+          "hop2_token_weight_trace": [
+            {
+              "pos": 0,
+              "prompt0_tok": 62,
+              "mean_read_prob": 0.8638,
+              "top_records_prompt0": [
+                {
+                  "slot": 133,
+                  "cosine": 0.7327,
+                  "decoded_val": 6,
+                  "decode_score": 0.852
+                },
+                {
+                  "slot": 135,
+                  "cosine": 0.6292,
+                  "decoded_val": 12,
+                  "decode_score": 1.114
+                },
+                {
+                  "slot": 134,
+                  "cosine": 0.5937,
+                  "decoded_val": 15,
+                  "decode_score": 1.14
+                }
+              ]
+            },
+            {
+              "pos": 1,
+              "prompt0_tok": 50,
+              "mean_read_prob": 0.8559,
+              "top_records_prompt0": [
+                {
+                  "slot": 232,
+                  "cosine": 0.5224,
+                  "decoded_val": 4,
+                  "decode_score": 0.507
+                },
+                {
+                  "slot": 230,
+                  "cosine": 0.4982,
+                  "decoded_val": 4,
+                  "decode_score": 0.956
+                },
+                {
+                  "slot": 163,
+                  "cosine": 0.4774,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                }
+              ]
+            },
+            {
+              "pos": 2,
+              "prompt0_tok": 3,
+              "mean_read_prob": 0.8051,
+              "top_records_prompt0": [
+                {
+                  "slot": 35,
+                  "cosine": 0.5896,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 165,
+                  "cosine": 0.563,
+                  "decoded_val": 4,
+                  "decode_score": 0.507
+                },
+                {
+                  "slot": 163,
+                  "cosine": 0.5441,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                }
+              ]
+            },
+            {
+              "pos": 3,
+              "prompt0_tok": 33,
+              "mean_read_prob": 0.9115,
+              "top_records_prompt0": [
+                {
+                  "slot": 165,
+                  "cosine": 0.5779,
+                  "decoded_val": 4,
+                  "decode_score": 0.507
+                },
+                {
+                  "slot": 291,
+                  "cosine": 0.5205,
+                  "decoded_val": 8,
+                  "decode_score": 1.076
+                },
+                {
+                  "slot": 354,
+                  "cosine": 0.4906,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                }
+              ]
+            },
+            {
+              "pos": 4,
+              "prompt0_tok": 37,
+              "mean_read_prob": 0.9033,
+              "top_records_prompt0": [
+                {
+                  "slot": 354,
+                  "cosine": 0.5594,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 353,
+                  "cosine": 0.5271,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                },
+                {
+                  "slot": 291,
+                  "cosine": 0.5108,
+                  "decoded_val": 8,
+                  "decode_score": 1.076
+                }
+              ]
+            },
+            {
+              "pos": 5,
+              "prompt0_tok": 59,
+              "mean_read_prob": 0.8455,
+              "top_records_prompt0": [
+                {
+                  "slot": 137,
+                  "cosine": 0.5407,
+                  "decoded_val": 14,
+                  "decode_score": 0.97
+                },
+                {
+                  "slot": 101,
+                  "cosine": 0.5023,
+                  "decoded_val": 0,
+                  "decode_score": 1.084
+                },
+                {
+                  "slot": 163,
+                  "cosine": 0.4965,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                }
+              ]
+            },
+            {
+              "pos": 6,
+              "prompt0_tok": 5,
+              "mean_read_prob": 0.9515,
+              "top_records_prompt0": [
+                {
+                  "slot": 325,
+                  "cosine": 0.4949,
+                  "decoded_val": 5,
+                  "decode_score": 0.983
+                },
+                {
+                  "slot": 259,
+                  "cosine": 0.4913,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                },
+                {
+                  "slot": 138,
+                  "cosine": 0.4663,
+                  "decoded_val": 1,
+                  "decode_score": 1.123
+                }
+              ]
+            }
+          ]
+        },
+        "shuffle_query_a_state": {
+          "intervention": "shuffle_query_a_state",
+          "direct_both_3pair": 0.0,
+          "direct_unchanged_acc_3pair": 0.0781,
+          "direct_unchanged_flip_rate_3pair": 0.2083,
+          "hop1_cf_both": 0.0,
+          "hop1_cf_follow_swap": 0.5156,
+          "hop2_cf_both": 0.0,
+          "hop2_cf_follow_swap": 0.25,
+          "hop2_token_weight_trace": [
+            {
+              "pos": 0,
+              "prompt0_tok": 62,
+              "mean_read_prob": 0.8638,
+              "top_records_prompt0": [
+                {
+                  "slot": 133,
+                  "cosine": 0.7327,
+                  "decoded_val": 6,
+                  "decode_score": 0.852
+                },
+                {
+                  "slot": 135,
+                  "cosine": 0.6292,
+                  "decoded_val": 12,
+                  "decode_score": 1.114
+                },
+                {
+                  "slot": 134,
+                  "cosine": 0.5937,
+                  "decoded_val": 15,
+                  "decode_score": 1.14
+                }
+              ]
+            },
+            {
+              "pos": 1,
+              "prompt0_tok": 50,
+              "mean_read_prob": 0.9193,
+              "top_records_prompt0": [
+                {
+                  "slot": 163,
+                  "cosine": 0.565,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                },
+                {
+                  "slot": 230,
+                  "cosine": 0.5428,
+                  "decoded_val": 4,
+                  "decode_score": 0.956
+                },
+                {
+                  "slot": 288,
+                  "cosine": 0.485,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                }
+              ]
+            },
+            {
+              "pos": 2,
+              "prompt0_tok": 3,
+              "mean_read_prob": 0.945,
+              "top_records_prompt0": [
+                {
+                  "slot": 288,
+                  "cosine": 0.7417,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 35,
+                  "cosine": 0.7129,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 163,
+                  "cosine": 0.6833,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                }
+              ]
+            },
+            {
+              "pos": 3,
+              "prompt0_tok": 33,
+              "mean_read_prob": 0.9792,
+              "top_records_prompt0": [
+                {
+                  "slot": 288,
+                  "cosine": 0.6575,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 353,
+                  "cosine": 0.632,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                },
+                {
+                  "slot": 97,
+                  "cosine": 0.562,
+                  "decoded_val": 15,
+                  "decode_score": 1.14
+                }
+              ]
+            },
+            {
+              "pos": 4,
+              "prompt0_tok": 37,
+              "mean_read_prob": 0.9745,
+              "top_records_prompt0": [
+                {
+                  "slot": 353,
+                  "cosine": 0.6593,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                },
+                {
+                  "slot": 288,
+                  "cosine": 0.6512,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 259,
+                  "cosine": 0.5796,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                }
+              ]
+            },
+            {
+              "pos": 5,
+              "prompt0_tok": 59,
+              "mean_read_prob": 0.9553,
+              "top_records_prompt0": [
+                {
+                  "slot": 163,
+                  "cosine": 0.6581,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                },
+                {
+                  "slot": 35,
+                  "cosine": 0.61,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 137,
+                  "cosine": 0.5895,
+                  "decoded_val": 14,
+                  "decode_score": 0.97
+                }
+              ]
+            },
+            {
+              "pos": 6,
+              "prompt0_tok": 5,
+              "mean_read_prob": 0.9872,
+              "top_records_prompt0": [
+                {
+                  "slot": 288,
+                  "cosine": 0.5901,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 259,
+                  "cosine": 0.5753,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                },
+                {
+                  "slot": 335,
+                  "cosine": 0.5723,
+                  "decoded_val": 15,
+                  "decode_score": 1.14
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "sham_sanity_exact_zero": true,
+      "d17194ce_tok_rec_upd_baseline": {
+        "intervention": "intact",
+        "direct_both_3pair": 0.9427,
+        "direct_unchanged_acc_3pair": 0.9375,
+        "direct_unchanged_flip_rate_3pair": 0.0469,
+        "hop1_cf_both": 0.0,
+        "hop1_cf_follow_swap": 0.5781,
+        "hop2_cf_both": 0.0156,
+        "hop2_cf_follow_swap": 0.3906,
+        "hop2_token_weight_trace": [
+          {
+            "pos": 0,
+            "prompt0_tok": 62,
+            "mean_read_prob": 0.8014,
+            "top_records_prompt0": [
+              {
+                "slot": 418,
+                "cosine": 0.5942,
+                "decoded_val": 15,
+                "decode_score": 0.563
+              },
+              {
+                "slot": 268,
+                "cosine": 0.5238,
+                "decoded_val": 3,
+                "decode_score": 1.054
+              },
+              {
+                "slot": 390,
+                "cosine": 0.4893,
+                "decoded_val": 11,
+                "decode_score": 1.112
+              }
+            ]
+          },
+          {
+            "pos": 1,
+            "prompt0_tok": 50,
+            "mean_read_prob": 0.9949,
+            "top_records_prompt0": [
+              {
+                "slot": 265,
+                "cosine": 0.7768,
+                "decoded_val": 0,
+                "decode_score": 1.084
+              },
+              {
+                "slot": 132,
+                "cosine": 0.7563,
+                "decoded_val": 13,
+                "decode_score": 0.887
+              },
+              {
+                "slot": 13,
+                "cosine": 0.6778,
+                "decoded_val": 12,
+                "decode_score": 1.114
+              }
+            ]
+          },
+          {
+            "pos": 2,
+            "prompt0_tok": 3,
+            "mean_read_prob": 0.9639,
+            "top_records_prompt0": [
+              {
+                "slot": 99,
+                "cosine": 0.6991,
+                "decoded_val": 13,
+                "decode_score": 0.887
+              },
+              {
+                "slot": 7,
+                "cosine": 0.6684,
+                "decoded_val": 13,
+                "decode_score": 0.887
+              },
+              {
+                "slot": 8,
+                "cosine": 0.6619,
+                "decoded_val": 12,
+                "decode_score": 1.114
+              }
+            ]
+          },
+          {
+            "pos": 3,
+            "prompt0_tok": 33,
+            "mean_read_prob": 0.986,
+            "top_records_prompt0": [
+              {
+                "slot": 72,
+                "cosine": 0.6085,
+                "decoded_val": 7,
+                "decode_score": 0.848
+              },
+              {
+                "slot": 102,
+                "cosine": 0.5955,
+                "decoded_val": 0,
+                "decode_score": 1.084
+              },
+              {
+                "slot": 74,
+                "cosine": 0.5451,
+                "decoded_val": 2,
+                "decode_score": 0.934
+              }
+            ]
+          },
+          {
+            "pos": 4,
+            "prompt0_tok": 37,
+            "mean_read_prob": 0.3123,
+            "top_records_prompt0": [
+              {
+                "slot": 332,
+                "cosine": 0.7745,
+                "decoded_val": 1,
+                "decode_score": 1.123
+              },
+              {
+                "slot": 259,
+                "cosine": 0.6511,
+                "decoded_val": 7,
+                "decode_score": 0.848
+              },
+              {
+                "slot": 68,
+                "cosine": 0.6466,
+                "decoded_val": 11,
+                "decode_score": 1.112
+              }
+            ]
+          },
+          {
+            "pos": 5,
+            "prompt0_tok": 59,
+            "mean_read_prob": 0.9885,
+            "top_records_prompt0": [
+              {
+                "slot": 258,
+                "cosine": 0.8524,
+                "decoded_val": 13,
+                "decode_score": 0.887
+              },
+              {
+                "slot": 11,
+                "cosine": 0.6448,
+                "decoded_val": 15,
+                "decode_score": 1.14
+              },
+              {
+                "slot": 265,
+                "cosine": 0.6093,
+                "decoded_val": 0,
+                "decode_score": 1.084
+              }
+            ]
+          },
+          {
+            "pos": 6,
+            "prompt0_tok": 5,
+            "mean_read_prob": 0.9587,
+            "top_records_prompt0": [
+              {
+                "slot": 70,
+                "cosine": 0.6664,
+                "decoded_val": 15,
+                "decode_score": 1.14
+              },
+              {
+                "slot": 326,
+                "cosine": 0.6634,
+                "decoded_val": 5,
+                "decode_score": 0.983
+              },
+              {
+                "slot": 136,
+                "cosine": 0.6307,
+                "decoded_val": 13,
+                "decode_score": 0.887
+              }
+            ]
+          }
+        ]
+      },
+      "transplant_feedback_check": {
+        "host_id": "host_evo8_7c608ee3",
+        "intact": {
+          "intervention": "intact",
+          "direct_both_3pair": 0.0,
+          "direct_unchanged_acc_3pair": 0.1146,
+          "direct_unchanged_flip_rate_3pair": 0.3594,
+          "hop1_cf_both": 0.0156,
+          "hop1_cf_follow_swap": 0.8125,
+          "hop2_cf_both": 0.0,
+          "hop2_cf_follow_swap": 0.3281,
+          "hop2_token_weight_trace": [
+            {
+              "pos": 0,
+              "prompt0_tok": 62,
+              "mean_read_prob": 0.9504,
+              "top_records_prompt0": [
+                {
+                  "slot": 137,
+                  "cosine": 0.6905,
+                  "decoded_val": 14,
+                  "decode_score": 0.97
+                },
+                {
+                  "slot": 144,
+                  "cosine": 0.6796,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 161,
+                  "cosine": 0.5999,
+                  "decoded_val": 14,
+                  "decode_score": 0.97
+                }
+              ]
+            },
+            {
+              "pos": 1,
+              "prompt0_tok": 50,
+              "mean_read_prob": 0.9522,
+              "top_records_prompt0": [
+                {
+                  "slot": 263,
+                  "cosine": 0.6406,
+                  "decoded_val": 5,
+                  "decode_score": 0.983
+                },
+                {
+                  "slot": 8,
+                  "cosine": 0.5842,
+                  "decoded_val": 12,
+                  "decode_score": 1.114
+                },
+                {
+                  "slot": 357,
+                  "cosine": 0.5346,
+                  "decoded_val": 4,
+                  "decode_score": 0.956
+                }
+              ]
+            },
+            {
+              "pos": 2,
+              "prompt0_tok": 3,
+              "mean_read_prob": 0.9597,
+              "top_records_prompt0": [
+                {
+                  "slot": 8,
+                  "cosine": 0.7829,
+                  "decoded_val": 12,
+                  "decode_score": 1.114
+                },
+                {
+                  "slot": 130,
+                  "cosine": 0.6229,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                },
+                {
+                  "slot": 227,
+                  "cosine": 0.5971,
+                  "decoded_val": 5,
+                  "decode_score": 0.983
+                }
+              ]
+            },
+            {
+              "pos": 3,
+              "prompt0_tok": 33,
+              "mean_read_prob": 0.9666,
+              "top_records_prompt0": [
+                {
+                  "slot": 64,
+                  "cosine": 0.6128,
+                  "decoded_val": 0,
+                  "decode_score": 1.084
+                },
+                {
+                  "slot": 228,
+                  "cosine": 0.5623,
+                  "decoded_val": 13,
+                  "decode_score": 0.887
+                },
+                {
+                  "slot": 353,
+                  "cosine": 0.5226,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                }
+              ]
+            },
+            {
+              "pos": 4,
+              "prompt0_tok": 37,
+              "mean_read_prob": 0.89,
+              "top_records_prompt0": [
+                {
+                  "slot": 263,
+                  "cosine": 0.6949,
+                  "decoded_val": 5,
+                  "decode_score": 0.983
+                },
+                {
+                  "slot": 328,
+                  "cosine": 0.693,
+                  "decoded_val": 8,
+                  "decode_score": 1.076
+                },
+                {
+                  "slot": 64,
+                  "cosine": 0.6836,
+                  "decoded_val": 0,
+                  "decode_score": 1.084
+                }
+              ]
+            },
+            {
+              "pos": 5,
+              "prompt0_tok": 59,
+              "mean_read_prob": 0.9435,
+              "top_records_prompt0": [
+                {
+                  "slot": 142,
+                  "cosine": 0.7061,
+                  "decoded_val": 14,
+                  "decode_score": 0.97
+                },
+                {
+                  "slot": 68,
+                  "cosine": 0.6307,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                },
+                {
+                  "slot": 326,
+                  "cosine": 0.5809,
+                  "decoded_val": 5,
+                  "decode_score": 0.983
+                }
+              ]
+            },
+            {
+              "pos": 6,
+              "prompt0_tok": 5,
+              "mean_read_prob": 0.9713,
+              "top_records_prompt0": [
+                {
+                  "slot": 5,
+                  "cosine": 0.6505,
+                  "decoded_val": 6,
+                  "decode_score": 0.852
+                },
+                {
+                  "slot": 138,
+                  "cosine": 0.6407,
+                  "decoded_val": 1,
+                  "decode_score": 1.123
+                },
+                {
+                  "slot": 326,
+                  "cosine": 0.6373,
+                  "decoded_val": 5,
+                  "decode_score": 0.983
+                }
+              ]
+            }
+          ]
+        },
+        "zero_query_a_state": {
+          "intervention": "zero_query_a_state",
+          "direct_both_3pair": 0.0,
+          "direct_unchanged_acc_3pair": 0.1146,
+          "direct_unchanged_flip_rate_3pair": 0.3542,
+          "hop1_cf_both": 0.0,
+          "hop1_cf_follow_swap": 0.625,
+          "hop2_cf_both": 0.0,
+          "hop2_cf_follow_swap": 0.2969,
+          "hop2_token_weight_trace": [
+            {
+              "pos": 0,
+              "prompt0_tok": 62,
+              "mean_read_prob": 0.9504,
+              "top_records_prompt0": [
+                {
+                  "slot": 137,
+                  "cosine": 0.6905,
+                  "decoded_val": 14,
+                  "decode_score": 0.97
+                },
+                {
+                  "slot": 144,
+                  "cosine": 0.6796,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 161,
+                  "cosine": 0.5999,
+                  "decoded_val": 14,
+                  "decode_score": 0.97
+                }
+              ]
+            },
+            {
+              "pos": 1,
+              "prompt0_tok": 50,
+              "mean_read_prob": 0.9633,
+              "top_records_prompt0": [
+                {
+                  "slot": 292,
+                  "cosine": 0.6668,
+                  "decoded_val": 3,
+                  "decode_score": 1.054
+                },
+                {
+                  "slot": 357,
+                  "cosine": 0.6459,
+                  "decoded_val": 4,
+                  "decode_score": 0.956
+                },
+                {
+                  "slot": 263,
+                  "cosine": 0.6356,
+                  "decoded_val": 5,
+                  "decode_score": 0.983
+                }
+              ]
+            },
+            {
+              "pos": 2,
+              "prompt0_tok": 3,
+              "mean_read_prob": 0.9743,
+              "top_records_prompt0": [
+                {
+                  "slot": 8,
+                  "cosine": 0.7928,
+                  "decoded_val": 12,
+                  "decode_score": 1.114
+                },
+                {
+                  "slot": 130,
+                  "cosine": 0.7381,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                },
+                {
+                  "slot": 99,
+                  "cosine": 0.6572,
+                  "decoded_val": 13,
+                  "decode_score": 0.887
+                }
+              ]
+            },
+            {
+              "pos": 3,
+              "prompt0_tok": 33,
+              "mean_read_prob": 0.9796,
+              "top_records_prompt0": [
+                {
+                  "slot": 64,
+                  "cosine": 0.6425,
+                  "decoded_val": 0,
+                  "decode_score": 1.084
+                },
+                {
+                  "slot": 192,
+                  "cosine": 0.6214,
+                  "decoded_val": 8,
+                  "decode_score": 1.076
+                },
+                {
+                  "slot": 228,
+                  "cosine": 0.5437,
+                  "decoded_val": 13,
+                  "decode_score": 0.887
+                }
+              ]
+            },
+            {
+              "pos": 4,
+              "prompt0_tok": 37,
+              "mean_read_prob": 0.933,
+              "top_records_prompt0": [
+                {
+                  "slot": 64,
+                  "cosine": 0.6561,
+                  "decoded_val": 0,
+                  "decode_score": 1.084
+                },
+                {
+                  "slot": 459,
+                  "cosine": 0.6437,
+                  "decoded_val": 0,
+                  "decode_score": 1.084
+                },
+                {
+                  "slot": 263,
+                  "cosine": 0.6376,
+                  "decoded_val": 5,
+                  "decode_score": 0.983
+                }
+              ]
+            },
+            {
+              "pos": 5,
+              "prompt0_tok": 59,
+              "mean_read_prob": 0.9627,
+              "top_records_prompt0": [
+                {
+                  "slot": 142,
+                  "cosine": 0.7183,
+                  "decoded_val": 14,
+                  "decode_score": 0.97
+                },
+                {
+                  "slot": 68,
+                  "cosine": 0.6804,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                },
+                {
+                  "slot": 261,
+                  "cosine": 0.6348,
+                  "decoded_val": 8,
+                  "decode_score": 1.076
+                }
+              ]
+            },
+            {
+              "pos": 6,
+              "prompt0_tok": 5,
+              "mean_read_prob": 0.9815,
+              "top_records_prompt0": [
+                {
+                  "slot": 326,
+                  "cosine": 0.6907,
+                  "decoded_val": 5,
+                  "decode_score": 0.983
+                },
+                {
+                  "slot": 138,
+                  "cosine": 0.6861,
+                  "decoded_val": 1,
+                  "decode_score": 1.123
+                },
+                {
+                  "slot": 5,
+                  "cosine": 0.6802,
+                  "decoded_val": 6,
+                  "decode_score": 0.852
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "seed": 6302,
+      "world_seed_offset": 77101,
+      "d17194ce_tokst_rec_upd_interventions": {
+        "intact": {
+          "intervention": "intact",
+          "direct_both_3pair": 0.0052,
+          "direct_unchanged_acc_3pair": 0.0443,
+          "direct_unchanged_flip_rate_3pair": 0.5104,
+          "hop1_cf_both": 0.0,
+          "hop1_cf_follow_swap": 0.7969,
+          "hop2_cf_both": 0.0,
+          "hop2_cf_follow_swap": 0.3438,
+          "hop2_token_weight_trace": [
+            {
+              "pos": 0,
+              "prompt0_tok": 62,
+              "mean_read_prob": 0.8896,
+              "top_records_prompt0": [
+                {
+                  "slot": 199,
+                  "cosine": 0.7374,
+                  "decoded_val": 13,
+                  "decode_score": 0.887
+                },
+                {
+                  "slot": 454,
+                  "cosine": 0.594,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 72,
+                  "cosine": 0.5575,
+                  "decoded_val": 12,
+                  "decode_score": 1.114
+                }
+              ]
+            },
+            {
+              "pos": 1,
+              "prompt0_tok": 50,
+              "mean_read_prob": 0.9545,
+              "top_records_prompt0": [
+                {
+                  "slot": 262,
+                  "cosine": 0.6186,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 73,
+                  "cosine": 0.5706,
+                  "decoded_val": 13,
+                  "decode_score": 0.887
+                },
+                {
+                  "slot": 136,
+                  "cosine": 0.5673,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                }
+              ]
+            },
+            {
+              "pos": 2,
+              "prompt0_tok": 11,
+              "mean_read_prob": 0.9422,
+              "top_records_prompt0": [
+                {
+                  "slot": 322,
+                  "cosine": 0.6117,
+                  "decoded_val": 8,
+                  "decode_score": 1.076
+                },
+                {
+                  "slot": 262,
+                  "cosine": 0.5673,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 99,
+                  "cosine": 0.5607,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                }
+              ]
+            },
+            {
+              "pos": 3,
+              "prompt0_tok": 36,
+              "mean_read_prob": 0.9809,
+              "top_records_prompt0": [
+                {
+                  "slot": 135,
+                  "cosine": 0.5724,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 260,
+                  "cosine": 0.4456,
+                  "decoded_val": 3,
+                  "decode_score": 1.054
+                },
+                {
+                  "slot": 99,
+                  "cosine": 0.4149,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                }
+              ]
+            },
+            {
+              "pos": 4,
+              "prompt0_tok": 37,
+              "mean_read_prob": 0.9551,
+              "top_records_prompt0": [
+                {
+                  "slot": 292,
+                  "cosine": 0.587,
+                  "decoded_val": 6,
+                  "decode_score": 0.852
+                },
+                {
+                  "slot": 261,
+                  "cosine": 0.5358,
+                  "decoded_val": 6,
+                  "decode_score": 0.852
+                },
+                {
+                  "slot": 291,
+                  "cosine": 0.5168,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                }
+              ]
+            },
+            {
+              "pos": 5,
+              "prompt0_tok": 59,
+              "mean_read_prob": 0.9772,
+              "top_records_prompt0": [
+                {
+                  "slot": 99,
+                  "cosine": 0.531,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                },
+                {
+                  "slot": 135,
+                  "cosine": 0.5053,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 200,
+                  "cosine": 0.4989,
+                  "decoded_val": 11,
+                  "decode_score": 0.546
+                }
+              ]
+            },
+            {
+              "pos": 6,
+              "prompt0_tok": 10,
+              "mean_read_prob": 0.9697,
+              "top_records_prompt0": [
+                {
+                  "slot": 136,
+                  "cosine": 0.6905,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                },
+                {
+                  "slot": 72,
+                  "cosine": 0.6278,
+                  "decoded_val": 12,
+                  "decode_score": 1.114
+                },
+                {
+                  "slot": 69,
+                  "cosine": 0.592,
+                  "decoded_val": 0,
+                  "decode_score": 1.084
+                }
+              ]
+            }
+          ]
+        },
+        "sham": {
+          "intervention": "sham",
+          "direct_both_3pair": 0.0052,
+          "direct_unchanged_acc_3pair": 0.0443,
+          "direct_unchanged_flip_rate_3pair": 0.5104,
+          "hop1_cf_both": 0.0,
+          "hop1_cf_follow_swap": 0.7969,
+          "hop2_cf_both": 0.0,
+          "hop2_cf_follow_swap": 0.3438,
+          "hop2_token_weight_trace": [
+            {
+              "pos": 0,
+              "prompt0_tok": 62,
+              "mean_read_prob": 0.8896,
+              "top_records_prompt0": [
+                {
+                  "slot": 199,
+                  "cosine": 0.7374,
+                  "decoded_val": 13,
+                  "decode_score": 0.887
+                },
+                {
+                  "slot": 454,
+                  "cosine": 0.594,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 72,
+                  "cosine": 0.5575,
+                  "decoded_val": 12,
+                  "decode_score": 1.114
+                }
+              ]
+            },
+            {
+              "pos": 1,
+              "prompt0_tok": 50,
+              "mean_read_prob": 0.9545,
+              "top_records_prompt0": [
+                {
+                  "slot": 262,
+                  "cosine": 0.6186,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 73,
+                  "cosine": 0.5706,
+                  "decoded_val": 13,
+                  "decode_score": 0.887
+                },
+                {
+                  "slot": 136,
+                  "cosine": 0.5673,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                }
+              ]
+            },
+            {
+              "pos": 2,
+              "prompt0_tok": 11,
+              "mean_read_prob": 0.9422,
+              "top_records_prompt0": [
+                {
+                  "slot": 322,
+                  "cosine": 0.6117,
+                  "decoded_val": 8,
+                  "decode_score": 1.076
+                },
+                {
+                  "slot": 262,
+                  "cosine": 0.5673,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 99,
+                  "cosine": 0.5607,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                }
+              ]
+            },
+            {
+              "pos": 3,
+              "prompt0_tok": 36,
+              "mean_read_prob": 0.9809,
+              "top_records_prompt0": [
+                {
+                  "slot": 135,
+                  "cosine": 0.5724,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 260,
+                  "cosine": 0.4456,
+                  "decoded_val": 3,
+                  "decode_score": 1.054
+                },
+                {
+                  "slot": 99,
+                  "cosine": 0.4149,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                }
+              ]
+            },
+            {
+              "pos": 4,
+              "prompt0_tok": 37,
+              "mean_read_prob": 0.9551,
+              "top_records_prompt0": [
+                {
+                  "slot": 292,
+                  "cosine": 0.587,
+                  "decoded_val": 6,
+                  "decode_score": 0.852
+                },
+                {
+                  "slot": 261,
+                  "cosine": 0.5358,
+                  "decoded_val": 6,
+                  "decode_score": 0.852
+                },
+                {
+                  "slot": 291,
+                  "cosine": 0.5168,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                }
+              ]
+            },
+            {
+              "pos": 5,
+              "prompt0_tok": 59,
+              "mean_read_prob": 0.9772,
+              "top_records_prompt0": [
+                {
+                  "slot": 99,
+                  "cosine": 0.531,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                },
+                {
+                  "slot": 135,
+                  "cosine": 0.5053,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 200,
+                  "cosine": 0.4989,
+                  "decoded_val": 11,
+                  "decode_score": 0.546
+                }
+              ]
+            },
+            {
+              "pos": 6,
+              "prompt0_tok": 10,
+              "mean_read_prob": 0.9697,
+              "top_records_prompt0": [
+                {
+                  "slot": 136,
+                  "cosine": 0.6905,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                },
+                {
+                  "slot": 72,
+                  "cosine": 0.6278,
+                  "decoded_val": 12,
+                  "decode_score": 1.114
+                },
+                {
+                  "slot": 69,
+                  "cosine": 0.592,
+                  "decoded_val": 0,
+                  "decode_score": 1.084
+                }
+              ]
+            }
+          ]
+        },
+        "zero_query_a_state": {
+          "intervention": "zero_query_a_state",
+          "direct_both_3pair": 0.0,
+          "direct_unchanged_acc_3pair": 0.0703,
+          "direct_unchanged_flip_rate_3pair": 0.4791,
+          "hop1_cf_both": 0.0,
+          "hop1_cf_follow_swap": 0.6562,
+          "hop2_cf_both": 0.0156,
+          "hop2_cf_follow_swap": 0.4531,
+          "hop2_token_weight_trace": [
+            {
+              "pos": 0,
+              "prompt0_tok": 62,
+              "mean_read_prob": 0.8896,
+              "top_records_prompt0": [
+                {
+                  "slot": 199,
+                  "cosine": 0.7374,
+                  "decoded_val": 13,
+                  "decode_score": 0.887
+                },
+                {
+                  "slot": 454,
+                  "cosine": 0.594,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 72,
+                  "cosine": 0.5575,
+                  "decoded_val": 12,
+                  "decode_score": 1.114
+                }
+              ]
+            },
+            {
+              "pos": 1,
+              "prompt0_tok": 50,
+              "mean_read_prob": 0.9407,
+              "top_records_prompt0": [
+                {
+                  "slot": 262,
+                  "cosine": 0.591,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 135,
+                  "cosine": 0.5619,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 202,
+                  "cosine": 0.5017,
+                  "decoded_val": 9,
+                  "decode_score": 0.526
+                }
+              ]
+            },
+            {
+              "pos": 2,
+              "prompt0_tok": 11,
+              "mean_read_prob": 0.9019,
+              "top_records_prompt0": [
+                {
+                  "slot": 322,
+                  "cosine": 0.7376,
+                  "decoded_val": 8,
+                  "decode_score": 1.076
+                },
+                {
+                  "slot": 37,
+                  "cosine": 0.6064,
+                  "decoded_val": 4,
+                  "decode_score": 0.507
+                },
+                {
+                  "slot": 35,
+                  "cosine": 0.6023,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                }
+              ]
+            },
+            {
+              "pos": 3,
+              "prompt0_tok": 36,
+              "mean_read_prob": 0.9673,
+              "top_records_prompt0": [
+                {
+                  "slot": 150,
+                  "cosine": 0.6521,
+                  "decoded_val": 14,
+                  "decode_score": 0.449
+                },
+                {
+                  "slot": 135,
+                  "cosine": 0.6212,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 35,
+                  "cosine": 0.5134,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                }
+              ]
+            },
+            {
+              "pos": 4,
+              "prompt0_tok": 37,
+              "mean_read_prob": 0.9293,
+              "top_records_prompt0": [
+                {
+                  "slot": 291,
+                  "cosine": 0.6273,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 322,
+                  "cosine": 0.4885,
+                  "decoded_val": 8,
+                  "decode_score": 1.076
+                },
+                {
+                  "slot": 292,
+                  "cosine": 0.4801,
+                  "decoded_val": 6,
+                  "decode_score": 0.852
+                }
+              ]
+            },
+            {
+              "pos": 5,
+              "prompt0_tok": 59,
+              "mean_read_prob": 0.9621,
+              "top_records_prompt0": [
+                {
+                  "slot": 99,
+                  "cosine": 0.5978,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                },
+                {
+                  "slot": 135,
+                  "cosine": 0.5846,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 150,
+                  "cosine": 0.4726,
+                  "decoded_val": 14,
+                  "decode_score": 0.449
+                }
+              ]
+            },
+            {
+              "pos": 6,
+              "prompt0_tok": 10,
+              "mean_read_prob": 0.9486,
+              "top_records_prompt0": [
+                {
+                  "slot": 324,
+                  "cosine": 0.7405,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                },
+                {
+                  "slot": 136,
+                  "cosine": 0.6166,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                },
+                {
+                  "slot": 72,
+                  "cosine": 0.5657,
+                  "decoded_val": 12,
+                  "decode_score": 1.114
+                }
+              ]
+            }
+          ]
+        },
+        "shuffle_query_a_state": {
+          "intervention": "shuffle_query_a_state",
+          "direct_both_3pair": 0.0052,
+          "direct_unchanged_acc_3pair": 0.0469,
+          "direct_unchanged_flip_rate_3pair": 0.5365,
+          "hop1_cf_both": 0.0,
+          "hop1_cf_follow_swap": 0.7188,
+          "hop2_cf_both": 0.0,
+          "hop2_cf_follow_swap": 0.5,
+          "hop2_token_weight_trace": [
+            {
+              "pos": 0,
+              "prompt0_tok": 62,
+              "mean_read_prob": 0.8896,
+              "top_records_prompt0": [
+                {
+                  "slot": 199,
+                  "cosine": 0.7374,
+                  "decoded_val": 13,
+                  "decode_score": 0.887
+                },
+                {
+                  "slot": 454,
+                  "cosine": 0.594,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 72,
+                  "cosine": 0.5575,
+                  "decoded_val": 12,
+                  "decode_score": 1.114
+                }
+              ]
+            },
+            {
+              "pos": 1,
+              "prompt0_tok": 50,
+              "mean_read_prob": 0.9545,
+              "top_records_prompt0": [
+                {
+                  "slot": 262,
+                  "cosine": 0.6186,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 73,
+                  "cosine": 0.5706,
+                  "decoded_val": 13,
+                  "decode_score": 0.887
+                },
+                {
+                  "slot": 136,
+                  "cosine": 0.5673,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                }
+              ]
+            },
+            {
+              "pos": 2,
+              "prompt0_tok": 11,
+              "mean_read_prob": 0.9422,
+              "top_records_prompt0": [
+                {
+                  "slot": 322,
+                  "cosine": 0.6117,
+                  "decoded_val": 8,
+                  "decode_score": 1.076
+                },
+                {
+                  "slot": 262,
+                  "cosine": 0.5673,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 99,
+                  "cosine": 0.5607,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                }
+              ]
+            },
+            {
+              "pos": 3,
+              "prompt0_tok": 36,
+              "mean_read_prob": 0.9809,
+              "top_records_prompt0": [
+                {
+                  "slot": 135,
+                  "cosine": 0.5724,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 260,
+                  "cosine": 0.4456,
+                  "decoded_val": 3,
+                  "decode_score": 1.054
+                },
+                {
+                  "slot": 99,
+                  "cosine": 0.4149,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                }
+              ]
+            },
+            {
+              "pos": 4,
+              "prompt0_tok": 37,
+              "mean_read_prob": 0.9552,
+              "top_records_prompt0": [
+                {
+                  "slot": 292,
+                  "cosine": 0.6435,
+                  "decoded_val": 6,
+                  "decode_score": 0.852
+                },
+                {
+                  "slot": 291,
+                  "cosine": 0.5854,
+                  "decoded_val": 2,
+                  "decode_score": 0.934
+                },
+                {
+                  "slot": 261,
+                  "cosine": 0.5083,
+                  "decoded_val": 6,
+                  "decode_score": 0.852
+                }
+              ]
+            },
+            {
+              "pos": 5,
+              "prompt0_tok": 59,
+              "mean_read_prob": 0.9771,
+              "top_records_prompt0": [
+                {
+                  "slot": 99,
+                  "cosine": 0.5248,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                },
+                {
+                  "slot": 200,
+                  "cosine": 0.5017,
+                  "decoded_val": 11,
+                  "decode_score": 0.546
+                },
+                {
+                  "slot": 135,
+                  "cosine": 0.4988,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                }
+              ]
+            },
+            {
+              "pos": 6,
+              "prompt0_tok": 10,
+              "mean_read_prob": 0.9698,
+              "top_records_prompt0": [
+                {
+                  "slot": 136,
+                  "cosine": 0.7021,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                },
+                {
+                  "slot": 72,
+                  "cosine": 0.5999,
+                  "decoded_val": 12,
+                  "decode_score": 1.114
+                },
+                {
+                  "slot": 267,
+                  "cosine": 0.5665,
+                  "decoded_val": 14,
+                  "decode_score": 0.97
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "sham_sanity_exact_zero": true,
+      "d17194ce_tok_rec_upd_baseline": {
+        "intervention": "intact",
+        "direct_both_3pair": 0.9427,
+        "direct_unchanged_acc_3pair": 0.974,
+        "direct_unchanged_flip_rate_3pair": 0.026,
+        "hop1_cf_both": 0.0156,
+        "hop1_cf_follow_swap": 0.4844,
+        "hop2_cf_both": 0.0156,
+        "hop2_cf_follow_swap": 0.4688,
+        "hop2_token_weight_trace": [
+          {
+            "pos": 0,
+            "prompt0_tok": 62,
+            "mean_read_prob": 0.2483,
+            "top_records_prompt0": [
+              {
+                "slot": 67,
+                "cosine": 0.5671,
+                "decoded_val": 12,
+                "decode_score": 1.114
+              },
+              {
+                "slot": 324,
+                "cosine": 0.5631,
+                "decoded_val": 7,
+                "decode_score": 0.848
+              },
+              {
+                "slot": 448,
+                "cosine": 0.5539,
+                "decoded_val": 11,
+                "decode_score": 1.112
+              }
+            ]
+          },
+          {
+            "pos": 1,
+            "prompt0_tok": 50,
+            "mean_read_prob": 0.6657,
+            "top_records_prompt0": [
+              {
+                "slot": 325,
+                "cosine": 0.5019,
+                "decoded_val": 9,
+                "decode_score": 0.932
+              },
+              {
+                "slot": 324,
+                "cosine": 0.476,
+                "decoded_val": 7,
+                "decode_score": 0.848
+              },
+              {
+                "slot": 292,
+                "cosine": 0.4419,
+                "decoded_val": 6,
+                "decode_score": 0.852
+              }
+            ]
+          },
+          {
+            "pos": 2,
+            "prompt0_tok": 11,
+            "mean_read_prob": 0.9382,
+            "top_records_prompt0": [
+              {
+                "slot": 3,
+                "cosine": 0.7469,
+                "decoded_val": 9,
+                "decode_score": 0.932
+              },
+              {
+                "slot": 33,
+                "cosine": 0.6196,
+                "decoded_val": 4,
+                "decode_score": 0.956
+              },
+              {
+                "slot": 131,
+                "cosine": 0.6038,
+                "decoded_val": 0,
+                "decode_score": 1.084
+              }
+            ]
+          },
+          {
+            "pos": 3,
+            "prompt0_tok": 36,
+            "mean_read_prob": 0.8818,
+            "top_records_prompt0": [
+              {
+                "slot": 9,
+                "cosine": 0.6239,
+                "decoded_val": 4,
+                "decode_score": 0.956
+              },
+              {
+                "slot": 18,
+                "cosine": 0.6203,
+                "decoded_val": 6,
+                "decode_score": 0.479
+              },
+              {
+                "slot": 329,
+                "cosine": 0.5353,
+                "decoded_val": 4,
+                "decode_score": 0.956
+              }
+            ]
+          },
+          {
+            "pos": 4,
+            "prompt0_tok": 37,
+            "mean_read_prob": 0.4849,
+            "top_records_prompt0": [
+              {
+                "slot": 321,
+                "cosine": 0.6045,
+                "decoded_val": 15,
+                "decode_score": 1.14
+              },
+              {
+                "slot": 257,
+                "cosine": 0.5362,
+                "decoded_val": 3,
+                "decode_score": 1.054
+              },
+              {
+                "slot": 333,
+                "cosine": 0.5358,
+                "decoded_val": 0,
+                "decode_score": 1.084
+              }
+            ]
+          },
+          {
+            "pos": 5,
+            "prompt0_tok": 59,
+            "mean_read_prob": 0.9109,
+            "top_records_prompt0": [
+              {
+                "slot": 64,
+                "cosine": 0.8515,
+                "decoded_val": 3,
+                "decode_score": 1.054
+              },
+              {
+                "slot": 326,
+                "cosine": 0.7065,
+                "decoded_val": 12,
+                "decode_score": 1.114
+              },
+              {
+                "slot": 354,
+                "cosine": 0.6141,
+                "decoded_val": 13,
+                "decode_score": 0.887
+              }
+            ]
+          },
+          {
+            "pos": 6,
+            "prompt0_tok": 10,
+            "mean_read_prob": 0.9165,
+            "top_records_prompt0": [
+              {
+                "slot": 6,
+                "cosine": 0.6759,
+                "decoded_val": 15,
+                "decode_score": 1.14
+              },
+              {
+                "slot": 259,
+                "cosine": 0.6461,
+                "decoded_val": 10,
+                "decode_score": 1.059
+              },
+              {
+                "slot": 322,
+                "cosine": 0.5535,
+                "decoded_val": 8,
+                "decode_score": 1.076
+              }
+            ]
+          }
+        ]
+      },
+      "transplant_feedback_check": {
+        "host_id": "host_evo8_7c608ee3",
+        "intact": {
+          "intervention": "intact",
+          "direct_both_3pair": 0.0052,
+          "direct_unchanged_acc_3pair": 0.0651,
+          "direct_unchanged_flip_rate_3pair": 0.5156,
+          "hop1_cf_both": 0.0,
+          "hop1_cf_follow_swap": 0.6406,
+          "hop2_cf_both": 0.0,
+          "hop2_cf_follow_swap": 0.4375,
+          "hop2_token_weight_trace": [
+            {
+              "pos": 0,
+              "prompt0_tok": 62,
+              "mean_read_prob": 0.9213,
+              "top_records_prompt0": [
+                {
+                  "slot": 18,
+                  "cosine": 0.5661,
+                  "decoded_val": 6,
+                  "decode_score": 0.479
+                },
+                {
+                  "slot": 167,
+                  "cosine": 0.5089,
+                  "decoded_val": 10,
+                  "decode_score": 0.501
+                },
+                {
+                  "slot": 3,
+                  "cosine": 0.5024,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                }
+              ]
+            },
+            {
+              "pos": 1,
+              "prompt0_tok": 50,
+              "mean_read_prob": 0.9629,
+              "top_records_prompt0": [
+                {
+                  "slot": 3,
+                  "cosine": 0.5916,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                },
+                {
+                  "slot": 33,
+                  "cosine": 0.5274,
+                  "decoded_val": 4,
+                  "decode_score": 0.956
+                },
+                {
+                  "slot": 71,
+                  "cosine": 0.4897,
+                  "decoded_val": 3,
+                  "decode_score": 1.054
+                }
+              ]
+            },
+            {
+              "pos": 2,
+              "prompt0_tok": 11,
+              "mean_read_prob": 0.9741,
+              "top_records_prompt0": [
+                {
+                  "slot": 3,
+                  "cosine": 0.6743,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                },
+                {
+                  "slot": 33,
+                  "cosine": 0.5948,
+                  "decoded_val": 4,
+                  "decode_score": 0.956
+                },
+                {
+                  "slot": 99,
+                  "cosine": 0.5711,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                }
+              ]
+            },
+            {
+              "pos": 3,
+              "prompt0_tok": 36,
+              "mean_read_prob": 0.9787,
+              "top_records_prompt0": [
+                {
+                  "slot": 3,
+                  "cosine": 0.6309,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                },
+                {
+                  "slot": 5,
+                  "cosine": 0.4659,
+                  "decoded_val": 13,
+                  "decode_score": 0.887
+                },
+                {
+                  "slot": 33,
+                  "cosine": 0.4658,
+                  "decoded_val": 4,
+                  "decode_score": 0.956
+                }
+              ]
+            },
+            {
+              "pos": 4,
+              "prompt0_tok": 37,
+              "mean_read_prob": 0.9767,
+              "top_records_prompt0": [
+                {
+                  "slot": 96,
+                  "cosine": 0.5792,
+                  "decoded_val": 8,
+                  "decode_score": 1.076
+                },
+                {
+                  "slot": 3,
+                  "cosine": 0.5619,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                },
+                {
+                  "slot": 99,
+                  "cosine": 0.5406,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                }
+              ]
+            },
+            {
+              "pos": 5,
+              "prompt0_tok": 59,
+              "mean_read_prob": 0.9759,
+              "top_records_prompt0": [
+                {
+                  "slot": 3,
+                  "cosine": 0.658,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                },
+                {
+                  "slot": 2,
+                  "cosine": 0.517,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                },
+                {
+                  "slot": 5,
+                  "cosine": 0.4857,
+                  "decoded_val": 13,
+                  "decode_score": 0.887
+                }
+              ]
+            },
+            {
+              "pos": 6,
+              "prompt0_tok": 10,
+              "mean_read_prob": 0.9879,
+              "top_records_prompt0": [
+                {
+                  "slot": 3,
+                  "cosine": 0.6791,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                },
+                {
+                  "slot": 33,
+                  "cosine": 0.4768,
+                  "decoded_val": 4,
+                  "decode_score": 0.956
+                },
+                {
+                  "slot": 99,
+                  "cosine": 0.4637,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                }
+              ]
+            }
+          ]
+        },
+        "zero_query_a_state": {
+          "intervention": "zero_query_a_state",
+          "direct_both_3pair": 0.0052,
+          "direct_unchanged_acc_3pair": 0.0677,
+          "direct_unchanged_flip_rate_3pair": 0.5365,
+          "hop1_cf_both": 0.0,
+          "hop1_cf_follow_swap": 0.7188,
+          "hop2_cf_both": 0.0,
+          "hop2_cf_follow_swap": 0.625,
+          "hop2_token_weight_trace": [
+            {
+              "pos": 0,
+              "prompt0_tok": 62,
+              "mean_read_prob": 0.9213,
+              "top_records_prompt0": [
+                {
+                  "slot": 18,
+                  "cosine": 0.5661,
+                  "decoded_val": 6,
+                  "decode_score": 0.479
+                },
+                {
+                  "slot": 167,
+                  "cosine": 0.5089,
+                  "decoded_val": 10,
+                  "decode_score": 0.501
+                },
+                {
+                  "slot": 3,
+                  "cosine": 0.5024,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                }
+              ]
+            },
+            {
+              "pos": 1,
+              "prompt0_tok": 50,
+              "mean_read_prob": 0.946,
+              "top_records_prompt0": [
+                {
+                  "slot": 74,
+                  "cosine": 0.5459,
+                  "decoded_val": 6,
+                  "decode_score": 0.479
+                },
+                {
+                  "slot": 3,
+                  "cosine": 0.5381,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                },
+                {
+                  "slot": 322,
+                  "cosine": 0.4985,
+                  "decoded_val": 8,
+                  "decode_score": 1.076
+                }
+              ]
+            },
+            {
+              "pos": 2,
+              "prompt0_tok": 11,
+              "mean_read_prob": 0.9608,
+              "top_records_prompt0": [
+                {
+                  "slot": 3,
+                  "cosine": 0.6861,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                },
+                {
+                  "slot": 33,
+                  "cosine": 0.6691,
+                  "decoded_val": 4,
+                  "decode_score": 0.956
+                },
+                {
+                  "slot": 35,
+                  "cosine": 0.6489,
+                  "decoded_val": 7,
+                  "decode_score": 0.848
+                }
+              ]
+            },
+            {
+              "pos": 3,
+              "prompt0_tok": 36,
+              "mean_read_prob": 0.968,
+              "top_records_prompt0": [
+                {
+                  "slot": 3,
+                  "cosine": 0.6559,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                },
+                {
+                  "slot": 33,
+                  "cosine": 0.5369,
+                  "decoded_val": 4,
+                  "decode_score": 0.956
+                },
+                {
+                  "slot": 5,
+                  "cosine": 0.5149,
+                  "decoded_val": 13,
+                  "decode_score": 0.887
+                }
+              ]
+            },
+            {
+              "pos": 4,
+              "prompt0_tok": 37,
+              "mean_read_prob": 0.9683,
+              "top_records_prompt0": [
+                {
+                  "slot": 96,
+                  "cosine": 0.6301,
+                  "decoded_val": 8,
+                  "decode_score": 1.076
+                },
+                {
+                  "slot": 3,
+                  "cosine": 0.5604,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                },
+                {
+                  "slot": 99,
+                  "cosine": 0.5037,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                }
+              ]
+            },
+            {
+              "pos": 5,
+              "prompt0_tok": 59,
+              "mean_read_prob": 0.9667,
+              "top_records_prompt0": [
+                {
+                  "slot": 3,
+                  "cosine": 0.6689,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                },
+                {
+                  "slot": 5,
+                  "cosine": 0.5002,
+                  "decoded_val": 13,
+                  "decode_score": 0.887
+                },
+                {
+                  "slot": 2,
+                  "cosine": 0.4882,
+                  "decoded_val": 10,
+                  "decode_score": 1.059
+                }
+              ]
+            },
+            {
+              "pos": 6,
+              "prompt0_tok": 10,
+              "mean_read_prob": 0.9839,
+              "top_records_prompt0": [
+                {
+                  "slot": 3,
+                  "cosine": 0.6931,
+                  "decoded_val": 9,
+                  "decode_score": 0.932
+                },
+                {
+                  "slot": 33,
+                  "cosine": 0.5183,
+                  "decoded_val": 4,
+                  "decode_score": 0.956
+                },
+                {
+                  "slot": 1,
+                  "cosine": 0.4783,
+                  "decoded_val": 11,
+                  "decode_score": 1.112
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "seconds": 1429.906,
+  "created_utc": "2026-12-22 19:48:44Z"
+}

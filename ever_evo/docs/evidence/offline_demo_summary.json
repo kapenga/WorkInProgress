@@ -1,0 +1,152 @@
+{
+  "demo_kind": "offline_plumbing_check_cpu",
+  "workspace_dir": "C:\\Code\\Multi\\igma\\docs\\ever_evo\\offline_demo_run",
+  "journal_path": "C:\\Code\\Multi\\igma\\docs\\ever_evo\\offline_demo_run\\RESEARCH_JOURNAL.md",
+  "import_evo8": {
+    "available": true,
+    "batch_id": "import_evo8_evo8_astra_21343e9d",
+    "source_dir": "C:\\Code\\Multi\\WorkInProgress\\evo_v8\\runs\\evo8_astra",
+    "raw_rows_total": 25380,
+    "raw_rows_by_rung": {
+      "r0": 18768,
+      "r1": 5722,
+      "r2": 890
+    },
+    "selected_rows_by_rung": {
+      "r0": 500,
+      "r1": 200,
+      "r2": 890
+    },
+    "inserted": 1590,
+    "skipped_already_imported": 0,
+    "duplicate_keys_in_file": 0,
+    "unique_r2_arch_ids": 445,
+    "r2_complete_both_2201_2202_stable": 413,
+    "r2_incomplete_or_failed_archs": 32,
+    "unstable_rows_by_rung": {
+      "r0": 10,
+      "r1": 1,
+      "r2": 49
+    },
+    "quarantined_rows_by_rung": {},
+    "sealed_rows_in_census": 0,
+    "sealed_final_test_files_excluded": 26,
+    "reconciliation_note": "Reconciled 25380 raw census rows (R0=18768, R1=5722, R2=890); 413/445 unique R2 arch IDs have stable results on BOTH dev seeds [2201, 2202] (32 incomplete/failed preserved for reliability analysis). 26 final_test holdout files strictly sealed and excluded."
+  },
+  "import_evo10": {
+    "available": false,
+    "inserted": 0,
+    "reason": "no_evo10_dir_provided"
+  },
+  "cycle_1": {
+    "cycle_id": "cycle_001",
+    "status": "completed",
+    "proposal_name": "Mined abs+min Motif (c311e2)",
+    "cited_exp_ids": [
+      "evo8:G8_multi_v_N15_E33_S4096_ffeca2a8:r2:s2201",
+      "evo8:G8_multi_v_N15_E33_S4096_ffeca2a8:r2:s2202",
+      "evo8:G8_multi_v_N15_E33_S4096_59d7c1d2:r2:s2201",
+      "evo8:G8_multi_v_N15_E33_S4096_59d7c1d2:r2:s2202",
+      "evo8:G8_multi_v_N14_E32_S4096_252a4327:r2:s2201"
+    ],
+    "target_host": "gru_internal_reg",
+    "decision": {
+      "contract_sha256": "ff9f22d6beaabe2447c62958b2c2734d4197f373a246f24ead4fc3fdbb9b2cf9",
+      "decided_utc": "2026-12-22 19:39:40Z",
+      "library_revision_applied": true,
+      "missing_or_failed_runs": [],
+      "per_host": {
+        "gru_internal_reg": {
+          "cand_unchanged_flip_mean": 0.0,
+          "complete": true,
+          "n_paired_seeds": 2,
+          "paired_delta_legacy_mean": 0.00272,
+          "paired_delta_q_mean": 0.00014,
+          "paired_delta_q_stderr": 0.00508,
+          "paired_delta_swap_both_mean": 0.0,
+          "passed_host_threshold": false
+        }
+      },
+      "qualifying_hosts": [],
+      "recommended_blueprint_status": "dormant",
+      "verdict": "negative_or_inconclusive"
+    },
+    "resume_idempotency_verified": true
+  },
+  "cycle_2": {
+    "cycle_id": "cycle_002",
+    "status": "completed",
+    "proposal_name": "Mined gated_add+rmsnorm Motif (01c59d)",
+    "target_host": "hilbert_internal_reg",
+    "decision": {
+      "contract_sha256": "e6ab227e40a60a7b6d119b271c145de0a8fe72e7de646dd64494f58423c11a77",
+      "decided_utc": "2026-12-22 19:43:12Z",
+      "library_revision_applied": true,
+      "missing_or_failed_runs": [],
+      "per_host": {
+        "hilbert_internal_reg": {
+          "cand_unchanged_flip_mean": 0.4375,
+          "complete": true,
+          "n_paired_seeds": 2,
+          "paired_delta_legacy_mean": -0.02405,
+          "paired_delta_q_mean": -0.0158,
+          "paired_delta_q_stderr": 0.00161,
+          "paired_delta_swap_both_mean": 0.0,
+          "passed_host_threshold": false
+        }
+      },
+      "qualifying_hosts": [],
+      "recommended_blueprint_status": "dormant",
+      "verdict": "negative_or_inconclusive"
+    }
+  },
+  "budget_ledger": {
+    "ai_trial": {
+      "n_charges": 8,
+      "reserved_gpu_s": 40.0,
+      "actual_gpu_s": 438.571,
+      "committed_gpu_s": 438.571
+    }
+  },
+  "promotion_fixture": {
+    "fixture_isolated": true,
+    "decision": {
+      "verdict": "validated_general",
+      "recommended_blueprint_status": "validated",
+      "qualifying_hosts": [
+        "gru_internal_reg",
+        "hilbert_internal_reg"
+      ],
+      "missing_or_failed_runs": [],
+      "per_host": {
+        "gru_internal_reg": {
+          "complete": true,
+          "n_paired_seeds": 2,
+          "paired_delta_q_mean": 0.042,
+          "paired_delta_q_stderr": 0.0,
+          "paired_delta_legacy_mean": 0.005,
+          "paired_delta_swap_both_mean": 0.1,
+          "cand_unchanged_flip_mean": 0.08,
+          "passed_host_threshold": true
+        },
+        "hilbert_internal_reg": {
+          "complete": true,
+          "n_paired_seeds": 2,
+          "paired_delta_q_mean": 0.042,
+          "paired_delta_q_stderr": 0.0,
+          "paired_delta_legacy_mean": 0.005,
+          "paired_delta_swap_both_mean": 0.1,
+          "cand_unchanged_flip_mean": 0.08,
+          "passed_host_threshold": true
+        }
+      },
+      "contract_sha256": "440536af65b11b4187985622773b2f46f96037d9dbc76d97d17304f25aad736e",
+      "decided_utc": "2026-12-22 19:43:12Z"
+    },
+    "selectable_in_next_cycle": [
+      "bp_fixture_qualifying_v1"
+    ],
+    "measured_blueprints_untouched": true,
+    "measured_experiments_untouched": true
+  }
+}

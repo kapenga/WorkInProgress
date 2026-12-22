@@ -1,0 +1,237 @@
+"""Unified CLI for NM Labs Ever_Evo Permanent Evolutionary Research Infrastructure.
+
+Commands:
+  - `import-archive` : Read-only verified import of Evo8 census (+ optional Evo10 dev records)
+  - `mine`           : Mine recurring connected motifs, ancestry, and confounders
+  - `demo-offline`   : Single-command offline CPU plumbing check (temp DB, real sample, 2 cycles + resume + fixture)
+  - `probe-feedback` : Concrete first scientific test on Evo10 `d17194ce` a_state-to-query feedback
+  - `probe-endpoint` : Self-test local DeepSeek endpoint (`GET /v1/models` + structured JSON probe)
+  - `bench-gpu`      : Disposable 1-vs-N concurrent jobs/GPU throughput & memory benchmark
+  - `run`            : Bounded / continuous asynchronous evolution & Neural Mechanic loop
+  - `status`         : Inspect DB counts, queue, budget ledger, and control flags
+  - `drain`          : Request graceful worker drain (finish in-flight, lease no new jobs)
+  - `pause` / `resume`: Pause or resume worker leasing safely
+  - `journal`        : Render ASCII Markdown `RESEARCH_JOURNAL.md`
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import tempfile
+
+from ever_evo.config import EverEvoConfig, HARDWARE_PRESETS, ResearcherConfig
+from ever_evo.db import EverEvoStore
+from ever_evo.executor import benchmark_gpu_concurrency
+from ever_evo.feedback_probe import run_d17194ce_feedback_probe
+from ever_evo.importers import import_evo8_archive, import_evo10_dev_archive
+from ever_evo.miner import mine_recurring_subgraphs
+from ever_evo.orchestrator import (
+    render_research_journal,
+    run_continuous_campaign,
+    run_offline_plumbing_demo,
+    seed_initial_library,
+)
+from ever_evo.researcher import LiveDeepSeekClient
+
+
+def _open_store(workspace: Path, journal_mode: str = "live") -> EverEvoStore:
+    db_name = "ever_evo_offline_demo.sqlite" if journal_mode == "offline_demo" else "ever_evo_live.sqlite"
+    return EverEvoStore(workspace / db_name, journal_mode=journal_mode)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="ever_evo", description="NM Labs Ever_Evo Research Infrastructure CLI")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    # 1. import-archive
+    p_imp = sub.add_parser("import-archive", help="Import historical Evo8 (+ optional Evo10 dev) archive records")
+    p_imp.add_argument("--workspace", type=Path, required=True)
+    p_imp.add_argument("--evo8-dir", type=Path, required=True)
+    p_imp.add_argument("--evo10-dir", type=Path, default=None)
+    p_imp.add_argument("--journal-mode", choices=("offline_demo", "live"), default="live")
+
+    # 2. mine
+    p_mine = sub.add_parser("mine", help="Mine recurring connected subgraphs, ancestry, and confounders")
+    p_mine.add_argument("--workspace", type=Path, required=True)
+    p_mine.add_argument("--source-version", default="evo8")
+    p_mine.add_argument("--top-k", type=int, default=8)
+    p_mine.add_argument("--journal-mode", choices=("offline_demo", "live"), default="live")
+
+    # 3. demo-offline (Single-command CPU plumbing check!)
+    p_demo = sub.add_parser("demo-offline", help="Single-command offline CPU plumbing check (temp DB, real Evo8 dev sample, 2 cycles + resume + fixture)")
+    p_demo.add_argument("--evo8-dir", type=Path, required=True)
+    p_demo.add_argument("--evo10-dir", type=Path, default=None)
+    p_demo.add_argument("--workspace", type=Path, default=None, help="Optional persistent output directory (defaults to temporary directory)")
+    p_demo.add_argument("--steps", type=int, default=4)
+    p_demo.add_argument("--batch-size", type=int, default=32)
+    p_demo.add_argument("--eval-n", type=int, default=8)
+    p_demo.add_argument("--seeds", type=int, nargs="+", default=[6101, 6102])
+    p_demo.add_argument("--dim", type=int, default=64)
+
+    # 4. probe-feedback
+    p_fb = sub.add_parser("probe-feedback", help="Run concrete Evo10 d17194ce query-a_state causal intervention & record-weight trace")
+    p_fb.add_argument("--seeds", type=int, nargs="+", default=[6301])
+    p_fb.add_argument("--steps", type=int, default=120)
+    p_fb.add_argument("--batch-size", type=int, default=32)
+    p_fb.add_argument("--eval-n", type=int, default=32)
+    p_fb.add_argument("--split", choices=("smoke", "dev"), default="smoke")
+    p_fb.add_argument("--device", default="cpu")
+    p_fb.add_argument("--no-transplant", action="store_true")
+    p_fb.add_argument("--out-json", type=Path, default=None)
+
+    # 5. probe-endpoint
+    p_ep = sub.add_parser("probe-endpoint", help="Self-test local DeepSeek endpoint (GET /v1/models + structured JSON check)")
+    p_ep.add_argument("--base-url", default="http://localhost:8001/v1")
+    p_ep.add_argument("--model-id", default=None)
+    p_ep.add_argument("--timeout", type=float, default=20.0)
+
+    # 6. bench-gpu
+    p_bg = sub.add_parser("bench-gpu", help="Benchmark 1 vs N concurrent jobs/GPU on disposable workloads")
+    p_bg.add_argument("--concurrencies", type=int, nargs="+", default=[1, 2])
+    p_bg.add_argument("--jobs-per-level", type=int, default=4)
+    p_bg.add_argument("--steps", type=int, default=120)
+    p_bg.add_argument("--batch-size", type=int, default=64)
+    p_bg.add_argument("--eval-n", type=int, default=16)
+    p_bg.add_argument("--dim", type=int, default=64)
+    p_bg.add_argument("--device", default="cuda")
+    p_bg.add_argument("--out-json", type=Path, default=None)
+
+    # 7. run
+    p_run = sub.add_parser("run", help="Run bounded or continuous Ever_Evo campaign rounds")
+    p_run.add_argument("--workspace", type=Path, required=True)
+    p_run.add_argument("--journal-mode", choices=("offline_demo", "live"), default="live")
+    p_run.add_argument("--researcher-mode", choices=("scripted", "live_local"), default="live_local")
+    p_run.add_argument("--base-url", default="http://localhost:8001/v1")
+    p_run.add_argument("--model-id", default=None)
+    p_run.add_argument("--hardware", choices=tuple(HARDWARE_PRESETS.keys()), default="cpu_dev")
+    p_run.add_argument("--rounds", type=int, default=1)
+    p_run.add_argument("--steps", type=int, default=1800)
+    p_run.add_argument("--batch-size", type=int, default=128)
+    p_run.add_argument("--eval-n", type=int, default=32)
+    p_run.add_argument("--dim", type=int, default=128)
+    p_run.add_argument("--split", choices=("smoke", "dev"), default="smoke")
+    p_run.add_argument("--device", default="cpu")
+
+    # 8. status / drain / pause / resume / journal
+    for cname in ("status", "drain", "pause", "resume", "journal"):
+        pc = sub.add_parser(cname, help=f"Operational command: {cname}")
+        pc.add_argument("--workspace", type=Path, required=True)
+        pc.add_argument("--journal-mode", choices=("offline_demo", "live"), default="live")
+
+    args = ap.parse_args(argv)
+
+    if args.cmd == "import-archive":
+        st = _open_store(args.workspace, args.journal_mode)
+        seed_initial_library(st)
+        r8 = import_evo8_archive(st, args.evo8_dir)
+        r10 = import_evo10_dev_archive(st, args.evo10_dir)
+        print(json.dumps({"evo8": r8, "evo10": r10}, indent=2))
+        return 0
+
+    if args.cmd == "mine":
+        st = _open_store(args.workspace, args.journal_mode)
+        res = mine_recurring_subgraphs(st, source_version=args.source_version, top_k=args.top_k)
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.cmd == "demo-offline":
+        ws = args.workspace if args.workspace is not None else Path(tempfile.mkdtemp(prefix="ever_evo_offline_demo_"))
+        res = run_offline_plumbing_demo(
+            evo8_dir=args.evo8_dir,
+            evo10_dir=args.evo10_dir,
+            workspace_dir=ws,
+            steps=args.steps,
+            batch_size=args.batch_size,
+            eval_n=args.eval_n,
+            seeds=tuple(args.seeds),
+            target_dim=args.dim,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.cmd == "probe-feedback":
+        res = run_d17194ce_feedback_probe(
+            seeds=tuple(args.seeds),
+            steps=args.steps,
+            batch_size=args.batch_size,
+            eval_n=args.eval_n,
+            split=args.split,
+            device_str=args.device,
+            include_transplant_host=None if args.no_transplant else "host_evo8_7c608ee3",
+            out_json=args.out_json,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.cmd == "probe-endpoint":
+        cli = LiveDeepSeekClient(ResearcherConfig(mode="live_local", base_url=args.base_url, model_id=args.model_id, timeout_seconds=args.timeout))
+        res = cli.probe_endpoint()
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("reachable") else 2
+
+    if args.cmd == "bench-gpu":
+        res = benchmark_gpu_concurrency(
+            concurrencies=tuple(args.concurrencies),
+            jobs_per_level=args.jobs_per_level,
+            steps=args.steps,
+            batch_size=args.batch_size,
+            eval_n=args.eval_n,
+            dim=args.dim,
+            device_str=args.device,
+            out_json=args.out_json,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.cmd == "run":
+        st = _open_store(args.workspace, args.journal_mode)
+        cfg = EverEvoConfig(
+            workspace_dir=str(args.workspace),
+            journal_mode=args.journal_mode,
+            researcher=ResearcherConfig(mode=args.researcher_mode, base_url=args.base_url, model_id=args.model_id),
+            hardware=HARDWARE_PRESETS[args.hardware],
+            default_steps=args.steps,
+            default_batch_size=args.batch_size,
+        )
+        cfg.save(args.workspace / "config.json")
+        res = run_continuous_campaign(
+            st, cfg, max_rounds=args.rounds, device_str=args.device,
+            steps=args.steps, batch_size=args.batch_size, eval_n=args.eval_n, dim=args.dim, split=args.split,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    st = _open_store(args.workspace, args.journal_mode)
+    if args.cmd == "drain":
+        st.set_drain(True)
+        print(json.dumps({"drain_requested": True, "queue": st.queue_summary()}, indent=2))
+    elif args.cmd == "pause":
+        st.set_paused(True)
+        print(json.dumps({"paused": True, "queue": st.queue_summary()}, indent=2))
+    elif args.cmd == "resume":
+        st.set_drain(False)
+        st.set_paused(False)
+        print(json.dumps({"paused": False, "drain_requested": False, "queue": st.queue_summary()}, indent=2))
+    elif args.cmd == "status":
+        print(json.dumps({
+            "workspace": str(args.workspace),
+            "journal_mode": st.get_kv("journal_mode"),
+            "paused": st.is_paused(),
+            "drain_requested": st.is_draining(),
+            "experiments": st.count_experiments(),
+            "blueprints": len(st.list_blueprints()),
+            "cycles": len(st.list_cycles()),
+            "queue": st.queue_summary(),
+            "budget": st.budget_summary(),
+        }, indent=2))
+    elif args.cmd == "journal":
+        txt = render_research_journal(st)
+        out_p = args.workspace / "RESEARCH_JOURNAL.md"
+        out_p.write_text(txt, encoding="utf-8")
+        print(txt)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
