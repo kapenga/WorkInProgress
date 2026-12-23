@@ -512,6 +512,20 @@ class EverEvoStore:
                 inserted += int(cur.rowcount > 0)
         return inserted, len(recs) - inserted
 
+    def quarantine_experiment_row(
+        self,
+        row_key: str,
+        *,
+        abort_reason: str = "conflicting_duplicate_seed_rows",
+    ) -> bool:
+        """Mark an existing experiment row as quarantined (e.g. when reimport reveals conflicting duplicate data)."""
+        with self.tx() as conn:
+            cur = conn.execute(
+                "UPDATE experiments SET quarantined = 1, abort_reason = ? WHERE row_key = ?",
+                (str(abort_reason), str(row_key)),
+            )
+            return cur.rowcount > 0
+
     def _row_to_exp(self, row: sqlite3.Row) -> dict[str, Any]:
         return {
             "row_key": row["row_key"],

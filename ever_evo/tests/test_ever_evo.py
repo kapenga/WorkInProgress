@@ -2473,6 +2473,218 @@ class EverEvoTests(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_18_v8_order_independent_import_conflicts_reimport_and_zero_planned_exclusion(self) -> None:
+        """v8 regression for Astra's ever_evo_v7_review.md P2 archive-integrity findings through files -> SQLite -> packet."""
+        from evo_v10_hosts import RegisterInterfaceGeneV10
+
+        td = Path(tempfile.mkdtemp(prefix="ever_evo_v8_reg_"))
+        try:
+            g_a = RegisterInterfaceGeneV10(
+                query_source="recent_tokens_plus_state",
+                return_path="recurrent_update",
+                adapter_dim=192,
+                n_reads=1,
+            )
+            g_b = RegisterInterfaceGeneV10(
+                query_source="recent_tokens",
+                return_path="recurrent_update",
+                adapter_dim=128,
+                n_reads=1,
+            )
+            host_id = "host_evo5_gen27"
+
+            def _make_row(
+                *,
+                gene: RegisterInterfaceGeneV10 = g_a,
+                seed: int = 4201,
+                job_id: str = "j0",
+                quality_q: float = 0.47,
+                swap_both: float = 0.80,
+                h1: float = 0.52,
+                h2: float = 0.58,
+                stable: bool = True,
+                train_precision: str = "bf16",
+                extra: dict[str, Any] | None = None,
+            ) -> dict[str, Any]:
+                r: dict[str, Any] = {
+                    "job_id": job_id,
+                    "host_id": host_id,
+                    "mode": "learned_access",
+                    "interface": gene.to_dict(),
+                    "interface_id": gene.canonical_key,
+                    "split": "dev",
+                    "stable": stable,
+                    "seed": seed,
+                    "steps": 1800,
+                    "train_precision": train_precision,
+                    "eval_precision": "fp32",
+                    "quality_q": quality_q,
+                    "knowledge_mean": 0.58,
+                    "world_swap_probe": {"both_correct_frac": swap_both},
+                    "hop2_cf_probe": {
+                        "hop1_only_cf": {"both_correct_frac": h1},
+                        "hop2_only_cf": {"both_correct_frac": h2},
+                    },
+                }
+                if extra:
+                    r.update(extra)
+                return r
+
+            def _write_dir(name: str, files: list[tuple[str, dict[str, Any]]], *, seeds: list[int] | None = None) -> Path:
+                d = td / name
+                (d / "evolve").mkdir(parents=True, exist_ok=True)
+                (d / "config.json").write_text(json.dumps({"seeds": seeds or [4201, 4202], "steps": 1800}), encoding="utf-8")
+                for fn, payload in files:
+                    (d / "evolve" / fn).write_text(json.dumps(payload), encoding="utf-8")
+                return d
+
+            def _packet_view(st: EverEvoStore) -> dict[str, Any]:
+                evd = ResearchToolbox(st).build_compact_evidence_packet(source_version="auto", include_exposure=False)[
+                    "retrieval_and_specialist_evidence"
+                ]
+                hb = (evd["direct_vs_multihop_tradeoffs"]["evo10_dev_by_host"].get(host_id) or {})
+                rec_if = evd["evo10_dev_recovered_interfaces"] or {}
+                return {
+                    "best_direct": hb.get("best_direct"),
+                    "best_multihop": hb.get("best_multihop"),
+                    "top_direct": rec_if.get("top_direct_specialists", []),
+                    "top_multihop": rec_if.get("top_multihop_specialists", []),
+                    "unexpected": rec_if.get("unexpected_observations", []),
+                    "conflicted": rec_if.get("conflicted_observations", []),
+                    "issues": [x["issue"] for x in evd["seed_integrity_issues"]],
+                }
+
+            # 1) Scientifically equivalent copies (different filenames, job_id, incidental timestamps) collapse idempotently!
+            d_eq = _write_dir("identical", [
+                ("0.json", _make_row(seed=4201, job_id="job_a", extra={"timestamp": "2026-12-23T01:00:00Z"})),
+                ("1.json", _make_row(seed=4201, job_id="job_b", extra={"timestamp": "2026-12-23T02:00:00Z"})),
+                ("2.json", _make_row(seed=4202, job_id="job_c")),
+            ])
+            st_eq = EverEvoStore(td / "eq.sqlite", journal_mode="offline_demo")
+            res_eq = import_evo10_dev_archive(st_eq, d_eq)
+            self.assertEqual((res_eq["dev_rows_found"], res_eq["inserted"], res_eq["collapsed_equivalent_duplicates"], res_eq["conflicting_duplicate_keys"]), (3, 2, 1, 0))
+            v_eq = _packet_view(st_eq)
+            self.assertEqual(v_eq["issues"], [])
+            self.assertTrue(v_eq["best_multihop"]["complete_seeds"])
+            self.assertEqual(v_eq["best_multihop"]["seeds"], [4201, 4202])
+            self.assertEqual(v_eq["best_multihop"]["quality_q"], 0.47)
+
+            # 2) Conflicting duplicate copies in BOTH filename orders produce IDENTICAL excluded, surfaced results!
+            d_hf = _write_dir("high_first", [
+                ("0.json", _make_row(seed=4201, job_id="j_0", quality_q=0.97)),
+                ("1.json", _make_row(seed=4201, job_id="j_1", quality_q=0.47)),
+                ("2.json", _make_row(seed=4202, job_id="j_2", quality_q=0.47)),
+            ])
+            d_hl = _write_dir("high_last", [
+                ("0.json", _make_row(seed=4201, job_id="j_0", quality_q=0.47)),
+                ("1.json", _make_row(seed=4201, job_id="j_1", quality_q=0.97)),
+                ("2.json", _make_row(seed=4202, job_id="j_2", quality_q=0.47)),
+            ])
+            st_hf = EverEvoStore(td / "hf.sqlite", journal_mode="offline_demo")
+            st_hl = EverEvoStore(td / "hl.sqlite", journal_mode="offline_demo")
+            r_hf = import_evo10_dev_archive(st_hf, d_hf)
+            r_hl = import_evo10_dev_archive(st_hl, d_hl)
+            self.assertEqual((r_hf["inserted"], r_hf["conflicting_duplicate_keys"]), (1, 1))
+            self.assertEqual((r_hl["inserted"], r_hl["conflicting_duplicate_keys"]), (1, 1))
+            v_hf, v_hl = _packet_view(st_hf), _packet_view(st_hl)
+            self.assertEqual(v_hf, v_hl)
+            self.assertIsNone(v_hf["best_direct"])
+            self.assertIsNone(v_hf["best_multihop"])
+            self.assertEqual(v_hf["top_direct"], [])
+            self.assertEqual(v_hf["top_multihop"], [])
+            self.assertEqual(v_hf["issues"], ["conflicting_duplicate_seed_rows"])
+            cf_hf = list((st_hf.get_kv("evo10_import_conflicts") or {}).values())[0]
+            cf_hl = list((st_hl.get_kv("evo10_import_conflicts") or {}).values())[0]
+            self.assertEqual(cf_hf["distinct_payload_hashes"], cf_hl["distinct_payload_hashes"])
+            self.assertEqual(cf_hf["quality_q_values"], [0.47, 0.97])
+            self.assertEqual(cf_hl["quality_q_values"], [0.47, 0.97])
+
+            # 3) Reimport conflict in BOTH orders + 3rd idempotent reimport keeps n_distinct_payloads == 2!
+            for tag, q_first, q_second in (("low_then_high", 0.47, 0.97), ("high_then_low", 0.97, 0.47)):
+                d1 = _write_dir(f"re_{tag}_1", [
+                    ("0.json", _make_row(seed=4201, job_id="j_a", quality_q=q_first)),
+                    ("1.json", _make_row(seed=4202, job_id="j_b", quality_q=0.47)),
+                ])
+                d2 = _write_dir(f"re_{tag}_2", [
+                    ("0.json", _make_row(seed=4201, job_id="j_c", quality_q=q_second)),
+                ])
+                st_r = EverEvoStore(td / f"re_{tag}.sqlite", journal_mode="offline_demo")
+                import_evo10_dev_archive(st_r, d1)
+                v1 = _packet_view(st_r)
+                self.assertTrue(v1["best_multihop"]["complete_seeds"])
+                self.assertEqual(v1["issues"], [])
+                r2 = import_evo10_dev_archive(st_r, d2)
+                self.assertEqual(r2["conflicting_duplicate_keys"], 1)
+                self.assertEqual(r2["quarantined_existing_on_conflict"], 1)
+                v2 = _packet_view(st_r)
+                self.assertIsNone(v2["best_direct"])
+                self.assertIsNone(v2["best_multihop"])
+                self.assertEqual(v2["issues"], ["conflicting_duplicate_seed_rows"])
+                # Re-importing the original clean directory must NOT clear the conflict or invent a 3rd hash!
+                import_evo10_dev_archive(st_r, d1)
+                v3 = _packet_view(st_r)
+                self.assertIsNone(v3["best_multihop"])
+                self.assertEqual(v3["issues"], ["conflicting_duplicate_seed_rows"])
+                cf_r = list((st_r.get_kv("evo10_import_conflicts") or {}).values())[0]
+                self.assertEqual(cf_r["n_distinct_payloads"], 2)
+                self.assertEqual(cf_r["quality_q_values"], [0.47, 0.97])
+
+            # 4) Protocol, stability, and non-Q ranking metric conflicts are ALL caught even with identical quality_q!
+            for tag, alt_kw in (
+                ("hop_metric", {"h1": 0.10, "h2": 0.12}),
+                ("swap_metric", {"swap_both": 0.95}),
+                ("stability", {"stable": False}),
+                ("protocol_prec", {"train_precision": "fp32"}),
+            ):
+                d_alt = _write_dir(f"alt_{tag}", [
+                    ("0.json", _make_row(seed=4201, job_id="j_0")),
+                    ("1.json", _make_row(seed=4201, job_id="j_1", **alt_kw)),
+                    ("2.json", _make_row(seed=4202, job_id="j_2")),
+                ])
+                st_alt = EverEvoStore(td / f"alt_{tag}.sqlite", journal_mode="offline_demo")
+                r_alt = import_evo10_dev_archive(st_alt, d_alt)
+                self.assertEqual(r_alt["conflicting_duplicate_keys"], 1, f"Failed to detect conflict for {tag}")
+                v_alt = _packet_view(st_alt)
+                self.assertIsNone(v_alt["best_multihop"], f"Conflicted group leaked into rankings for {tag}")
+                self.assertEqual(v_alt["issues"], ["conflicting_duplicate_seed_rows"])
+
+            # 5) Clean sibling interface on the SAME host still ranks normally while conflicted sibling stays excluded!
+            d_mix = _write_dir("mixed_host", [
+                ("0.json", _make_row(gene=g_a, seed=4201, job_id="a0", quality_q=0.97)),
+                ("1.json", _make_row(gene=g_a, seed=4201, job_id="a1", quality_q=0.47)),
+                ("2.json", _make_row(gene=g_a, seed=4202, job_id="a2", quality_q=0.47)),
+                ("3.json", _make_row(gene=g_b, seed=4201, job_id="b0", quality_q=0.42, swap_both=0.91, h1=0.20, h2=0.25)),
+                ("4.json", _make_row(gene=g_b, seed=4202, job_id="b1", quality_q=0.42, swap_both=0.91, h1=0.20, h2=0.25)),
+            ])
+            st_mix = EverEvoStore(td / "mix.sqlite", journal_mode="offline_demo")
+            import_evo10_dev_archive(st_mix, d_mix)
+            v_mix = _packet_view(st_mix)
+            self.assertEqual(v_mix["issues"], ["conflicting_duplicate_seed_rows"])
+            self.assertTrue(v_mix["best_direct"]["complete_seeds"])
+            self.assertEqual(v_mix["best_direct"]["arch_id"], f"{host_id}__learned_access__{g_b.canonical_key}")
+            self.assertEqual(v_mix["best_multihop"]["arch_id"], f"{host_id}__learned_access__{g_b.canonical_key}")
+
+            # 6) Zero-planned-seed group ([7777, 7778] vs planned [4201, 4202]) stays OUT of primary rankings
+            #    while preserving full diagnostics in unexpected_observations & seed_integrity_issues!
+            d_unexp = _write_dir("unexpected_only", [
+                ("0.json", _make_row(seed=7777, job_id="u0")),
+                ("1.json", _make_row(seed=7778, job_id="u1")),
+            ])
+            st_un = EverEvoStore(td / "unexp.sqlite", journal_mode="offline_demo")
+            r_un = import_evo10_dev_archive(st_un, d_unexp)
+            self.assertEqual((r_un["inserted"], r_un["unexpected_observations"]), (2, 1))
+            v_un = _packet_view(st_un)
+            self.assertIsNone(v_un["best_direct"])
+            self.assertIsNone(v_un["best_multihop"])
+            self.assertEqual(v_un["top_direct"], [])
+            self.assertEqual(v_un["top_multihop"], [])
+            self.assertEqual(v_un["issues"], ["unexpected_seed_outside_plan"])
+            self.assertEqual(len(v_un["unexpected"]), 1)
+            self.assertEqual(v_un["unexpected"][0]["unexpected_seeds"], [7777, 7778])
+            self.assertEqual(v_un["unexpected"][0]["seeds"], [])
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

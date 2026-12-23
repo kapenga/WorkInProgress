@@ -242,9 +242,10 @@ CUDA_VISIBLE_DEVICES=4 python -u scripts/run_ever_evo.py bench-gpu --concurrenci
 ## 9. Honest Verification Accounting
 
 - **What actually ran:**
-  - Full `tests/test_ever_evo.py` (`17/17 OK`: all positive checks, all negative tests, v2-v6 regressions, AND v7 regressions exercising real CLI `import-archive -> run --dim 128 -> reimport -> resume` + intentional width-change rejection before `cfg.save()`, direct-reader query-projection perturbation `0.0` across packed/expanded/2-mutation graphs, exact round-trip of both packaged smoke feedback probe artifacts + empty-artifact rejection, and exact planned seed set membership + complete-over-incomplete ranking + conflicting duplicate seed visibility).
-  - ALL SIX unchanged Astra diagnostics against `WorkInProgress/ever_evo`:
-    - `scripts/check_ever_evo_v6_review.py` (`exit 0`, all probes passing: `import_run` `pool_calls=1`, `simulated_aligned_import` `jobs=21`, `seed_identity` `complete=false`, `replace_direct` `packed=0.0` & `expanded=0.0`, `mutate` `found_counterexample=false`, `causal` `24/24` & `12/12` matched with `0` nulls, `empty_artifact` `rejected`, `ranking` all 3 hosts `[[4201, 4202], true]`).
+  - Full `tests/test_ever_evo.py` (`18/18 OK`: all positive checks, all negative tests, v2-v7 regressions, AND v8 order-independent archive-integrity regressions covering equivalent duplicate collapsing, conflicting duplicate exclusion in both filename orders and across reimports, protocol/stability/non-Q metric conflict detection, clean sibling host ranking preservation, and zero-planned-seed exclusion from primary rankings while preserving diagnostics).
+  - ALL SEVEN unchanged Astra diagnostics against `WorkInProgress/ever_evo`:
+    - `scripts/check_ever_evo_v7_review.py` (`exit 0`, all probes passing: `comparison identical=true`, `identical complete=true q=0.47 issues=[]`, `high_first` & `high_last` identical order-independent `complete=null q=null issues=["conflicting_duplicate_seed_rows"]`, `unexpected_only complete=null q=null issues=["unexpected_seed_outside_plan"]`, `reader_coverage changed_query_key=0 delayed_direct=0`).
+    - `scripts/check_ever_evo_v6_review.py` (`exit 0`, all probes passing).
     - `scripts/check_ever_evo_v5_review.py` (`exit 0`, all probes passing).
     - `scripts/check_ever_evo_v4_review.py` (`exit 0`, all 6/6 probes passing).
     - `scripts/check_ever_evo_v3_review.py` (`exit 0`, all 8/8 probes passing).
@@ -256,8 +257,8 @@ CUDA_VISIBLE_DEVICES=4 python -u scripts/run_ever_evo.py bench-gpu --concurrenci
 - **What was simulated:**
   - Offline Neural Mechanic reasoning (`ScriptedResearcherClient`, strictly blocked from `journal_mode='live'`) and the isolated multi-host promotion fixture (`is_fixture=True`).
   - 4-device multi-GPU work-stealing and integrated fault campaign (`test_07`, `test_12`, `test_14`) using simulated device ordinals on a 1-GPU laptop.
-- **What remains unverified pending H200 / Astra v5 re-review:**
-  - Disposable, supervised 4-GPU H200 calibration (`bench-gpu` & short 2-round disposable campaign on physical H200 slots `4,5,6,7` in a fresh disposable workspace, keeping results out of the production library). Note that default `36,000` worker-lane-seconds covers ~75 minutes at 8 full lanes (`--budget-gpu-seconds` / `BUDGET_LANE_S` should be configured for the intended H200 shift duration or supervised rolling-window restart).
-  - Unattended production launch on 4x H200 (held pending Astra's independent v5 re-review).
-  - Importing the completed H200 Evo10 `runs/h200_evo10_interface_v3` dev run (live run untouched).
+- **What remains unverified pending supervised H200 calibration:**
+  - Disposable, supervised 2-round 4-GPU H200 calibration (`runs/ever_evo_calib_v8`, GPUs `4,5,6,7`, concurrency `2`, `REVIEW_EVALS=8`, fresh workspace, keeping calibration results out of the production library) -- CLEARED by Astra's v7 GO verdict!
+  - Unattended production launch on 4x H200 (held until live calibration telemetry and DeepSeek review output are inspected).
+  - Importing the completed H200 Evo10 `runs/h200_evo10_interface_v3` dev run (read-only; frozen transfer test stays sealed).
   - Optional full 1,800-step v2 in-eval BSP intended-slot counting on H200.

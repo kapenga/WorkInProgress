@@ -452,9 +452,14 @@ class ResearchToolbox:
         from ever_evo.importers import aggregate_evo10_dev_records
 
         evo10_rows = self.store.query_experiments(
-            source_version="evo10", stable_only=True, include_fixtures=False, include_sealed_holdouts=False
+            source_version="evo10",
+            stable_only=True,
+            include_fixtures=False,
+            include_sealed_holdouts=False,
+            include_quarantined=False,
         )
-        evo10_agg = aggregate_evo10_dev_records(evo10_rows)
+        evo10_conflicts = self.store.get_kv("evo10_import_conflicts", {}) or {}
+        evo10_agg = aggregate_evo10_dev_records(evo10_rows, import_conflicts=evo10_conflicts)
         evo10_by_host = evo10_agg["by_host"]
         causal_interventions_summary: list[dict[str, Any]] = []
         for r in evo10_rows:
@@ -526,8 +531,16 @@ class ResearchToolbox:
                 "top_direct_specialists": evo10_agg["top_direct_specialists"][:4],
                 "top_multihop_specialists": evo10_agg["top_multihop_specialists"][:4],
                 "long_retrain_observations": evo10_agg["long_retrain_observations"][:4],
+                "unexpected_observations": evo10_agg["unexpected_observations"][:4],
+                "conflicted_observations": evo10_agg["conflicted_observations"][:4],
                 "seed_integrity_issues": evo10_agg["seed_integrity_issues"][:8],
-            } if (evo10_agg["primary_aggregates"] or evo10_agg["long_retrain_observations"]) else self.store.get_kv("evo10_dev_recovered_interfaces", None),
+            } if (
+                evo10_agg["primary_aggregates"]
+                or evo10_agg["long_retrain_observations"]
+                or evo10_agg["unexpected_observations"]
+                or evo10_agg["conflicted_observations"]
+                or evo10_agg["seed_integrity_issues"]
+            ) else self.store.get_kv("evo10_dev_recovered_interfaces", None),
             "hop2_cf_schema_issues": evo10_agg["hop2_cf_schema_issues"][:8],
             "seed_integrity_issues": evo10_agg["seed_integrity_issues"][:8],
         }
