@@ -42,6 +42,7 @@ from ever_evo.graph_ir import (
     CompiledEverEvoModel,
     EverEvoGraph,
     PortSpec,
+    apply_query_state_ablation,
     blueprint_contains_reg_read,
     bypass_component,
     insert_component,
@@ -66,11 +67,19 @@ SUPPORTED_PROPOSAL_ACTIONS: tuple[str, ...] = (
 SUPPORTED_ABLATION_KINDS: tuple[str, ...] = (
     "disable_reads",
     "bypass_node",
+    "zero_query_state",
+    "shuffle_query_state",
 )
 
 SCHEDULER_EXECUTION_CONTRACT_V2: dict[str, Any] = {
     "trial_format": "2-arm paired matched-capacity transplant on ONE unrelated target_host across planned_seeds (fresh weights, identical balanced masked stream).",
-    "arm_candidate": "insert_component(target_host, blueprint) at attach_src=1 -> attach_dst=4.",
+    "ablation_format": (
+        "For action='request_ablation', candidate runs ablation_kind (disable_reads | bypass_node | zero_query_state | "
+        "shuffle_query_state) on target_host against intact target_host matched_control across planned_seeds; "
+        "zero_query_state and shuffle_query_state also record frozen-weight causal interventions (intact vs zero vs shuffle) "
+        "on the trained intact control."
+    ),
+    "arm_candidate": "insert_component(target_host, blueprint) at attach_src=1 -> attach_dst=4 (or replace_register_adapter for kind='adapter' with reg_read).",
     "arm_control": "build_matched_capacity_control_graph(target_host, neutral silu->linear block matching node count & dim) at identical attach site.",
     "automatically_reported": ["paired_delta_q_mean", "paired_delta_q_stderr", "paired_delta_legacy_mean", "cand_swap_both_mean", "cand_unchanged_flip_mean", "capacity_diff(delta_params, delta_state_floats, delta_tps)"],
     "promotion_path": "Passing host 1 earns specialist validation; a subsequent cycle may reuse the blueprint on a second unrelated host family for general validation.",
@@ -89,6 +98,25 @@ PROPOSAL_SCHEMA_V2: dict[str, Any] = {
     ],
     "actions": list(SUPPORTED_PROPOSAL_ACTIONS),
     "ablation_kinds": list(SUPPORTED_ABLATION_KINDS),
+    "action_specific_requirements": {
+        "propose_blueprint": {
+            "required_extra_keys": ["blueprint"],
+            "notes": "Provide a new executable blueprint dict with unique blueprint_id.",
+        },
+        "request_experiment": {
+            "required_extra_keys": ["reuse_blueprint_id (with reuse_blueprint_version=1) OR blueprint"],
+            "notes": "Reuse an existing library blueprint on an unrelated target_host.",
+        },
+        "request_ablation": {
+            "required_extra_keys": ["ablation_kind"],
+            "allowed_ablation_kinds": list(SUPPORTED_ABLATION_KINDS),
+            "conditional_keys": {"bypass_node": ["bypass_node_idx (int in 1..N-2)"]},
+            "notes": "MUST set ablation_kind to one of disable_reads, bypass_node, zero_query_state, or shuffle_query_state.",
+        },
+        "abstain": {
+            "required_extra_keys": ["abstain_reason"],
+        },
+    },
     "scheduler_execution_contract": SCHEDULER_EXECUTION_CONTRACT_V2,
     "blueprint_fields": {
         "blueprint_id": "str (unique snake_case id, e.g. 'bp_mined_custom_v1', NOT colliding with existing available_blueprints)",
@@ -110,6 +138,7 @@ PROPOSAL_SCHEMA_V2: dict[str, Any] = {
         "Every edge src/dst must be valid 0-based indices into constituent_graph.nodes; zero-delay edges must be acyclic; node 0 must have arity headroom for 1 incoming external edge.",
         "Use port=0 on unary/symmetric ops; only 3-port ops (gated_add, convex_lerp, state_query_gate) accept ports 0..2, and binary ops (sub, mul, div_safe, bilinear) accept ports 0..1.",
         "For action='request_experiment', you may reuse an existing library blueprint via reuse_blueprint_id and reuse_blueprint_version=1 (e.g. bp_adapter_gated_register_reader_v1, bp_adapter_direct_register_reader_v1, bp_adapter_recurrent_register_reader_v1) without repeating the blueprint dict.",
+        "For action='request_ablation', you MUST explicitly set ablation_kind to one of ('disable_reads', 'bypass_node', 'zero_query_state', 'shuffle_query_state'), plus integer bypass_node_idx when ablation_kind='bypass_node'.",
         "Never use 'vreg_read', 'input', or 'output' inside constituent_graph.nodes; obey op_max_arity strictly.",
         "Design strictly for scheduler_execution_contract (do NOT invent unexecuted multi-arm/parameter-deletion protocols); keep prose concise (<500 tokens total).",
     ],
@@ -407,7 +436,7 @@ class ResearchToolbox:
                 "synergy_over_parts": m["synergy_over_parts"],
                 "capacity_ratios": m["capacity_ratios"],
                 "confounder_flags": m["confounder_flags"],
-                "alternative_explanations": list(m.get("alternative_explanations") or [])[:2],
+                "alternative_explanations": list(m.get("alternative_explanations") or [])[:1],
                 "successful_examples": succ,
                 "unsuccessful_examples": unsucc,
             })
@@ -449,26 +478,77 @@ class ResearchToolbox:
         specialist_niches_summary: dict[str, list[dict[str, Any]]] = {}
         overlooked_by_generalist: list[dict[str, Any]] = []
         seen_ov: set[str] = set()
+        niche_arch_ids: set[str] = set()
         for nm in ("direct_retrieval", "multihop_retrieval", "knowledge_generalist", "memory_efficiency"):
             n_entries = ee_niches.get(nm, ())[:2]
             specialist_niches_summary[nm] = [_compact_niche_entry(e) for e in n_entries]
             for e in n_entries:
+                niche_arch_ids.add(str(e["arch_id"]))
                 h = e["canonical_hash"]
                 if h not in seen_ov and (h not in top3_overall_h or (nm == "multihop_retrieval" and h not in top3_direct_h)):
                     seen_ov.add(h)
                     overlooked_by_generalist.append({
+                        "arch_id": e["arch_id"],
+                        "host_id": e["host_id"],
+                        "exp_ids": list(e.get("exp_ids") or [])[:2],
                         "niche": nm,
                         "why_overlooked": (
                             "strong_multihop_behind_direct_leader"
                             if (nm == "multihop_retrieval" and h not in top3_direct_h)
                             else "specialist_outside_top3_overall_q"
                         ),
-                        **_compact_niche_entry(e),
+                        "quality_q": round(float(e.get("quality_q", 0.0)), 4),
+                        "direct_swap_both": round(float(e.get("swap_both", 0.0)), 4),
+                        "hop1_cf_both": round(float(e["hop1_cf_both"]), 4) if e.get("hop1_cf_both") is not None else None,
+                        "hop2_cf_both": round(float(e["hop2_cf_both"]), 4) if e.get("hop2_cf_both") is not None else None,
                     })
 
         # Direct vs multi-hop trade-offs derived from the EXACT SAME protocol-separated, seed-deduplicated
         # Evo10 dev aggregator (`aggregate_evo10_dev_records`) used during archive import!
         from ever_evo.importers import aggregate_evo10_dev_records
+
+        def _compact_evo10_item(it: dict[str, Any] | None) -> dict[str, Any] | None:
+            if not isinstance(it, dict):
+                return None
+            if "issue" in it and "arch_id" not in it:
+                return dict(it)
+            ig = it.get("interface_genes") or {}
+            if isinstance(ig, dict) and ig:
+                qsrc = "tok+st" if ig.get("query_source") == "tokens_plus_state" else str(ig.get("query_source", "?"))[:6]
+                rpath = "rec_upd" if ig.get("return_path") == "recurrent_update" else str(ig.get("return_path", "?"))[:7]
+                iface_str = (
+                    f"{qsrc}/{rpath}/R{ig.get('max_reads', '?')}/W{ig.get('token_window', '?')}/"
+                    f"D{ig.get('adapter_dim', '?')}/T{ig.get('read_threshold', '?')}"
+                )
+            else:
+                iface_str = str(it.get("interface", ""))
+            out_it: dict[str, Any] = {
+                "host_id": it.get("host_id"),
+                "arch_id": it.get("arch_id"),
+                "exp_ids": list(it.get("exp_ids") or [])[:2],
+                "seeds": list(it.get("seeds") or []),
+                "n_seeds": it.get("n_seeds"),
+                "complete_seeds": it.get("complete_seeds"),
+                "steps": it.get("steps"),
+                "quality_q": it.get("quality_q"),
+                "knowledge_mean": it.get("knowledge_mean"),
+                "direct_swap_both": it.get("direct_swap_both"),
+                "hop1_cf_both": it.get("hop1_cf_both"),
+                "hop2_cf_both": it.get("hop2_cf_both"),
+                "hop2_cf_status": it.get("hop2_cf_status"),
+                "multihop_balanced": it.get("multihop_balanced"),
+                "bytes_read_per_tok": it.get("bytes_read_per_tok"),
+                "reads_per_eval_pos": it.get("reads_per_eval_pos"),
+            }
+            if iface_str:
+                out_it["interface"] = iface_str
+            if it.get("unexpected_seeds"):
+                out_it["unexpected_seeds"] = list(it["unexpected_seeds"])
+            if it.get("conflicted_seeds"):
+                out_it["conflicted_seeds"] = list(it["conflicted_seeds"])
+            if it.get("conflicting_duplicate_seeds"):
+                out_it["conflicting_duplicate_seeds"] = True
+            return out_it
 
         evo10_rows = self.store.query_experiments(
             source_version="evo10",
@@ -479,7 +559,14 @@ class ResearchToolbox:
         )
         evo10_conflicts = self.store.get_kv("evo10_import_conflicts", {}) or {}
         evo10_agg = aggregate_evo10_dev_records(evo10_rows, import_conflicts=evo10_conflicts)
-        evo10_by_host = evo10_agg["by_host"]
+        evo10_by_host_raw = evo10_agg["by_host"]
+        evo10_by_host = {
+            hid: {
+                "best_direct": _compact_evo10_item(hb.get("best_direct")),
+                "best_multihop": _compact_evo10_item(hb.get("best_multihop")),
+            }
+            for hid, hb in sorted(evo10_by_host_raw.items())
+        }
         causal_interventions_summary: list[dict[str, Any]] = []
         for r in evo10_rows:
             if r.get("mode") != "learned_access":
@@ -489,7 +576,7 @@ class ResearchToolbox:
             if isinstance(q_iv, dict) and q_iv:
                 causal_interventions_summary.append({"exp_id": r["exp_id"], "host_id": str(r.get("host_id") or ""), "interventions": q_iv})
 
-        for hb in evo10_by_host.values():
+        for hb in evo10_by_host_raw.values():
             for slot_k in ("best_direct", "best_multihop"):
                 it = hb.get(slot_k)
                 if it:
@@ -525,18 +612,39 @@ class ResearchToolbox:
 
         q_iv_status = "measured" if causal_interventions_summary else "unmeasured"
         has_dev_causal = any(str(x.get("split", "")).lower() == "dev" for x in causal_interventions_summary)
+
+        rec_if_pkt: dict[str, Any] | None = None
+        if (
+            evo10_agg["primary_aggregates"]
+            or evo10_agg["long_retrain_observations"]
+            or evo10_agg["unexpected_observations"]
+            or evo10_agg["conflicted_observations"]
+            or evo10_agg["seed_integrity_issues"]
+        ):
+            rec_if_pkt = {
+                "top_direct_specialists": [_compact_evo10_item(x) for x in evo10_agg["top_direct_specialists"][:2]],
+                "top_multihop_specialists": [_compact_evo10_item(x) for x in evo10_agg["top_multihop_specialists"][:2]],
+            }
+            if evo10_agg["unexpected_observations"]:
+                rec_if_pkt["unexpected_observations"] = [_compact_evo10_item(x) for x in evo10_agg["unexpected_observations"][:4]]
+            if evo10_agg["conflicted_observations"]:
+                rec_if_pkt["conflicted_observations"] = [_compact_evo10_item(x) for x in evo10_agg["conflicted_observations"][:4]]
+        else:
+            rec_if_pkt = self.store.get_kv("evo10_dev_recovered_interfaces", None)
+
+        best_dir_ee = specialist_niches_summary.get("direct_retrieval", [])
+        best_mh_ee = specialist_niches_summary.get("multihop_retrieval", [])
         retrieval_and_specialist_evidence = {
             "specialist_niches": specialist_niches_summary,
-            "overlooked_by_generalist": overlooked_by_generalist[:6],
             "direct_vs_multihop_tradeoffs": {
-                "ever_evo_best_direct": specialist_niches_summary.get("direct_retrieval", [])[:1],
-                "ever_evo_best_multihop": specialist_niches_summary.get("multihop_retrieval", [])[:1],
+                "ever_evo_best_direct_arch_id": best_dir_ee[0]["arch_id"] if best_dir_ee else None,
+                "ever_evo_best_multihop_arch_id": best_mh_ee[0]["arch_id"] if best_mh_ee else None,
                 "evo10_dev_by_host": evo10_by_host,
-                "evo10_long_retrain_observations": evo10_agg["long_retrain_observations"][:4],
+                "evo10_long_retrain_observations": [_compact_evo10_item(x) for x in evo10_agg["long_retrain_observations"][:3]],
             },
             "query_state_causal_interventions_status": q_iv_status,
             "query_state_causal_interventions_dev_measured": bool(has_dev_causal),
-            "query_state_causal_interventions": causal_interventions_summary[:6],
+            "query_state_causal_interventions": causal_interventions_summary[:4],
             "query_state_causal_interventions_note": (
                 (
                     "Verified dev-split query-only causal intervention probes attached."
@@ -544,24 +652,11 @@ class ResearchToolbox:
                     else "Smoke-split query-only causal intervention artifact(s) attached (keep distinct from dev claims)."
                 )
                 if q_iv_status == "measured"
-                else "Unmeasured in current workspace; attach a verified probe-feedback artifact before drawing causal query-state conclusions."
+                else "Unmeasured in current workspace; request_ablation with ablation_kind='zero_query_state' or 'shuffle_query_state' (or attach probe-feedback) to collect dev causal measurements."
             ),
-            "evo10_dev_recovered_interfaces": {
-                "top_direct_specialists": evo10_agg["top_direct_specialists"][:4],
-                "top_multihop_specialists": evo10_agg["top_multihop_specialists"][:4],
-                "long_retrain_observations": evo10_agg["long_retrain_observations"][:4],
-                "unexpected_observations": evo10_agg["unexpected_observations"][:4],
-                "conflicted_observations": evo10_agg["conflicted_observations"][:4],
-                "seed_integrity_issues": evo10_agg["seed_integrity_issues"][:8],
-            } if (
-                evo10_agg["primary_aggregates"]
-                or evo10_agg["long_retrain_observations"]
-                or evo10_agg["unexpected_observations"]
-                or evo10_agg["conflicted_observations"]
-                or evo10_agg["seed_integrity_issues"]
-            ) else self.store.get_kv("evo10_dev_recovered_interfaces", None),
-            "hop2_cf_schema_issues": evo10_agg["hop2_cf_schema_issues"][:8],
-            "seed_integrity_issues": evo10_agg["seed_integrity_issues"][:8],
+            "evo10_dev_recovered_interfaces": rec_if_pkt,
+            "hop2_cf_schema_issues": evo10_agg["hop2_cf_schema_issues"][:6],
+            "seed_integrity_issues": evo10_agg["seed_integrity_issues"][:6],
         }
 
         raw_anc = mined.get("top10_ancestry_audit") or {}
@@ -578,11 +673,12 @@ class ResearchToolbox:
             "top10_ancestry_audit": compact_anc,
             "recurring_motifs": compact_motifs,
             "recent_ever_evo_experiments": [
-                {"exp_id": r["exp_id"], "arch_id": r["arch_id"], "primary_score": r["primary_score"], "anatomy_class": r["anatomy_class"]}
+                {"exp_id": r["exp_id"], "arch_id": r["arch_id"], "primary_score": round(float(r["primary_score"]), 4) if r.get("primary_score") is not None else None}
                 for r in recent_ee
-            ],
+                if str(r.get("arch_id", "")) not in niche_arch_ids
+            ][:4],
             "retrieval_and_specialist_evidence": retrieval_and_specialist_evidence,
-            "overlooked_by_generalist": overlooked_by_generalist[:6],
+            "overlooked_by_generalist": overlooked_by_generalist[:4],
             "resolvable_exp_ids": resolvable_ids[:48],
             "previous_hypotheses": [
                 {
@@ -1159,6 +1255,19 @@ def validate_research_proposal(
                 compiled_control_graph = host_g
                 if ab_kind == "disable_reads":
                     compiled_candidate_graph = make_internal_register_recurrent_host(target_host, dim=target_dim, access_disabled=True)
+                elif ab_kind in ("zero_query_state", "shuffle_query_state"):
+                    compiled_control_graph = EverEvoGraph(
+                        nodes=host_g.nodes,
+                        edges=host_g.edges,
+                        schema_version=host_g.schema_version,
+                        name=host_g.name,
+                        parent_ids=host_g.parent_ids,
+                        root_founders=host_g.root_founders,
+                        is_access_disabled_control=host_g.is_access_disabled_control,
+                        is_historical_control=host_g.is_historical_control,
+                        metadata={**host_g.metadata, "run_query_state_causal_eval": True},
+                    )
+                    compiled_candidate_graph = apply_query_state_ablation(host_g, ab_kind)
                 else:
                     raw_bidx = proposal.get("bypass_node_idx", 4)
                     if isinstance(raw_bidx, bool) or not isinstance(raw_bidx, int):

@@ -48,6 +48,7 @@ LOG_FILE="${6:-ever_evo.log}"
 BUDGET_LANE_S="${BUDGET_LANE_S:-36000}"
 REVIEW_EVALS="${REVIEW_EVALS:-24}"
 REVIEW_HOURS="${REVIEW_HOURS:-6.0}"
+MAX_AI_TOKENS="${MAX_AI_TOKENS:-192000}"
 
 if [ "$R_MODE" = "scripted" ]; then
   echo "[ERROR] Refusing scripted researcher mode on live journal workspace!" >&2
@@ -70,6 +71,7 @@ nohup "$PY_BIN" -u scripts/run_ever_evo.py run \
   --budget-gpu-seconds "$BUDGET_LANE_S" \
   --review-every-evals "$REVIEW_EVALS" \
   --review-every-hours "$REVIEW_HOURS" \
+  --max-ai-tokens-per-review "$MAX_AI_TOKENS" \
   --device cuda > "$LOG_FILE" 2>&1 < /dev/null &
 PID=$!
 sleep 1

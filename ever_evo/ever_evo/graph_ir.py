@@ -72,6 +72,7 @@ ORDERED_PORT_OPS_V1: set[str] = set(ORDERED_PORT_OPS_V8) | {"state_query_gate"}
 STATE_QUERY_GATE_MODES_V1: tuple[str, ...] = ("vector", "scalar")
 STATE_QUERY_GATE_SOURCES_V1: tuple[str, ...] = ("both", "token", "state", "external")
 STATE_QUERY_GATE_BIAS_POOL_V1: tuple[float, ...] = (-3.0, -2.0, -1.0, 0.0, 1.0, 2.0)
+QUERY_STATE_INTERVENTIONS_V1: tuple[str, ...] = ("none", "zero_query_state", "shuffle_query_state")
 # Exact maximum incoming-edge arity actually consumed by NodeModuleV8 / StateQueryGateNodeV1
 EXECUTABLE_MAX_ARITY_V1: dict[str, int] = {
     "bilinear": 2,
@@ -146,6 +147,7 @@ class GraphNodeV1:
     component_version: int = 1
     component_spec: dict[str, Any] | None = None   # embedded immutable constituent graph for self-contained replay & expansion!
     use_pub_bus: bool = True                       # for op == "reg_read": include causal public token bus features alongside hidden query
+    query_state_intervention: str = "none"         # for op == "reg_read": "none" | "zero_query_state" | "shuffle_query_state"
     gate_mode: str = "vector"                      # for op == "state_query_gate": "vector" | "scalar"
     gate_source: str = "both"                      # for op == "state_query_gate": "both" | "token" | "state" | "external"
     gate_bias_init: float = -2.0                   # for op == "state_query_gate": evolvable initial gate bias
@@ -163,6 +165,8 @@ class GraphNodeV1:
             d["component_spec"] = self.component_spec
         if self.op in ("reg_read", "vreg_read"):
             d["use_pub_bus"] = bool(self.use_pub_bus)
+            if str(self.query_state_intervention) != "none":
+                d["query_state_intervention"] = str(self.query_state_intervention)
         if self.op == "state_query_gate":
             d["gate_mode"] = str(self.gate_mode)
             d["gate_source"] = str(self.gate_source)
@@ -180,6 +184,7 @@ class GraphNodeV1:
             component_version=int(d.get("component_version", 1)),
             component_spec=d.get("component_spec"),
             use_pub_bus=bool(d.get("use_pub_bus", True)),
+            query_state_intervention=str(d.get("query_state_intervention", "none")),
             gate_mode=str(d.get("gate_mode", "vector")),
             gate_source=str(d.get("gate_source", "both")),
             gate_bias_init=float(d.get("gate_bias_init", -2.0)),
@@ -251,6 +256,8 @@ class BlueprintSpec:
                 "init_mode": str(n.get("init_mode", "zeros")),
                 "use_pub_bus": bool(n.get("use_pub_bus", True)) if n.get("op") in ("reg_read", "vreg_read") else None,
             }
+            if n.get("op") in ("reg_read", "vreg_read") and str(n.get("query_state_intervention", "none")) != "none":
+                nd_core["query_state_intervention"] = str(n.get("query_state_intervention"))
             if n.get("op") == "state_query_gate":
                 nd_core["gate_mode"] = str(n.get("gate_mode", "vector"))
                 nd_core["gate_source"] = str(n.get("gate_source", "both"))
@@ -376,6 +383,8 @@ class EverEvoGraph:
                 "init_mode": str(n.init_mode),
                 "use_pub_bus": bool(n.use_pub_bus) if n.op in ("reg_read", "vreg_read") else None,
             }
+            if n.op in ("reg_read", "vreg_read") and str(n.query_state_intervention) != "none":
+                nd_core["query_state_intervention"] = str(n.query_state_intervention)
             if n.op == "state_query_gate":
                 nd_core["gate_mode"] = str(n.gate_mode)
                 nd_core["gate_source"] = str(n.gate_source)
@@ -822,6 +831,90 @@ def bypass_component(graph: EverEvoGraph, node_idx: int) -> EverEvoGraph:
     )
 
 
+def apply_query_state_ablation(graph: EverEvoGraph, intervention: str) -> EverEvoGraph:
+    """Apply a query-state ablation (`zero_query_state` or `shuffle_query_state`) to every `reg_read` node.
+
+    Preserves the host recurrent architecture, parameter count, and causal W=4 public token bus while
+    either zeroing or deterministically cross-episode shuffling the hidden/recurrent query vector entering
+    each internal `reg_read` node.
+    """
+    iv = str(intervention)
+    if iv not in ("zero_query_state", "shuffle_query_state"):
+        raise ValueError(f"Unsupported query-state ablation '{iv}' (expected 'zero_query_state' or 'shuffle_query_state')")
+
+    patched_count = 0
+
+    def _patch_spec_nodes(spec: dict[str, Any]) -> dict[str, Any]:
+        nonlocal patched_count
+        out_spec = copy.deepcopy(spec)
+        new_sub_nodes: list[dict[str, Any]] = []
+        for sn in (out_spec.get("nodes") or []):
+            sn_c = dict(sn)
+            if str(sn_c.get("op", "")) == "reg_read":
+                sn_c["query_state_intervention"] = iv
+                patched_count += 1
+            elif str(sn_c.get("op", "")) == "component" and isinstance(sn_c.get("component_spec"), dict):
+                sn_c["component_spec"] = _patch_spec_nodes(sn_c["component_spec"])
+            new_sub_nodes.append(sn_c)
+        out_spec["nodes"] = new_sub_nodes
+        return out_spec
+
+    new_nodes: list[GraphNodeV1] = []
+    for nd in graph.nodes:
+        if nd.op == "reg_read":
+            patched_count += 1
+            new_nodes.append(
+                GraphNodeV1(
+                    dim=nd.dim,
+                    op=nd.op,
+                    bound=nd.bound,
+                    init_mode=nd.init_mode,
+                    component_id=nd.component_id,
+                    component_version=nd.component_version,
+                    component_spec=nd.component_spec,
+                    use_pub_bus=nd.use_pub_bus,
+                    query_state_intervention=iv,
+                    gate_mode=nd.gate_mode,
+                    gate_source=nd.gate_source,
+                    gate_bias_init=nd.gate_bias_init,
+                )
+            )
+        elif nd.op == "component" and isinstance(nd.component_spec, dict):
+            new_nodes.append(
+                GraphNodeV1(
+                    dim=nd.dim,
+                    op=nd.op,
+                    bound=nd.bound,
+                    init_mode=nd.init_mode,
+                    component_id=nd.component_id,
+                    component_version=nd.component_version,
+                    component_spec=_patch_spec_nodes(nd.component_spec),
+                    use_pub_bus=nd.use_pub_bus,
+                    query_state_intervention=nd.query_state_intervention,
+                    gate_mode=nd.gate_mode,
+                    gate_source=nd.gate_source,
+                    gate_bias_init=nd.gate_bias_init,
+                )
+            )
+        else:
+            new_nodes.append(nd)
+
+    if patched_count == 0:
+        raise ValueError("Graph contains no reg_read node for query_state ablation")
+
+    return EverEvoGraph(
+        nodes=tuple(new_nodes),
+        edges=graph.edges,
+        schema_version=graph.schema_version,
+        name=f"{graph.name}_qiv({iv})",
+        parent_ids=(graph.canonical_hash,),
+        root_founders=graph.root_founders,
+        is_access_disabled_control=graph.is_access_disabled_control,
+        is_historical_control=graph.is_historical_control,
+        metadata={**graph.metadata, "query_state_intervention": iv},
+    )
+
+
 def rewire_edge(
     graph: EverEvoGraph,
     edge_idx: int,
@@ -915,6 +1008,10 @@ def verify_graph_v1(graph: EverEvoGraph, policy: CampaignPolicy | None = None) -
             errors.append(f"node[{i}]: invalid bound '{nd.bound}'")
         if nd.init_mode not in INIT_MODES_V8:
             errors.append(f"node[{i}]: invalid init_mode '{nd.init_mode}'")
+        if nd.query_state_intervention not in QUERY_STATE_INTERVENTIONS_V1:
+            errors.append(f"node[{i}]: invalid query_state_intervention '{nd.query_state_intervention}'")
+        elif nd.query_state_intervention != "none" and nd.op not in ("reg_read", "vreg_read"):
+            errors.append(f"node[{i}]: query_state_intervention '{nd.query_state_intervention}' only allowed on reg_read")
         if nd.op == "state_query_gate":
             if nd.gate_mode not in STATE_QUERY_GATE_MODES_V1:
                 errors.append(f"node[{i}]: invalid state_query_gate gate_mode '{nd.gate_mode}'")
@@ -976,6 +1073,10 @@ def verify_graph_v1(graph: EverEvoGraph, policy: CampaignPolicy | None = None) -
             errors.append(f"expanded node[{i}]: invalid bound '{nd.bound}'")
         if nd.init_mode not in INIT_MODES_V8:
             errors.append(f"expanded node[{i}]: invalid init_mode '{nd.init_mode}'")
+        if nd.query_state_intervention not in QUERY_STATE_INTERVENTIONS_V1:
+            errors.append(f"expanded node[{i}]: invalid query_state_intervention '{nd.query_state_intervention}'")
+        elif nd.query_state_intervention != "none" and nd.op not in ("reg_read", "vreg_read"):
+            errors.append(f"expanded node[{i}]: query_state_intervention '{nd.query_state_intervention}' only allowed on reg_read")
         if nd.op == "state_query_gate":
             if nd.gate_mode not in STATE_QUERY_GATE_MODES_V1:
                 errors.append(f"expanded node[{i}]: invalid state_query_gate gate_mode '{nd.gate_mode}'")
@@ -1129,11 +1230,22 @@ class InternalRegReadNodeV1(nn.Module):
     recurrent loops, or subsequent queries — NEVER seeing target addresses or oracle answers during training.
     """
 
-    def __init__(self, in_dim: int, out_dim: int, bound: str = "rmsnorm", use_pub_bus: bool = True, bus_window: int = 4):
+    def __init__(
+        self,
+        in_dim: int,
+        out_dim: int,
+        bound: str = "rmsnorm",
+        use_pub_bus: bool = True,
+        bus_window: int = 4,
+        query_state_intervention: str = "none",
+    ):
         super().__init__()
         self.in_dim = int(in_dim)
         self.out_dim = int(out_dim)
         self.use_pub_bus = bool(use_pub_bus)
+        if str(query_state_intervention) not in QUERY_STATE_INTERVENTIONS_V1:
+            raise ValueError(f"Unsupported query_state_intervention '{query_state_intervention}'")
+        self.query_state_intervention = str(query_state_intervention)
         self.bus_window = max(1, int(bus_window)) if self.use_pub_bus else 0
         self.bus_extra = (self.bus_window * REG_KEY_DIM * 2) if self.use_pub_bus else 0
         # Balance hidden-query and causal W=4 public-bus streams at equal unit RMS in FP32, with a
@@ -1218,7 +1330,18 @@ class InternalRegReadNodeV1(nn.Module):
         # so 16-dim unit-sphere cosine addressing never suffers bf16 7-bit mantissa quantization noise!
         with torch.amp.autocast("cuda", enabled=False):
             hf = h_in.float()
-            xh = self.h_norm(self.h_proj(hf))
+            iv = str(self.query_state_intervention)
+            if iv == "zero_query_state":
+                # Zero the hidden/recurrent query branch completely (leaves causal W=4 token bus intact!)
+                xh = torch.zeros((hf.shape[0], self.out_dim), device=hf.device, dtype=torch.float32)
+            else:
+                if iv == "shuffle_query_state":
+                    # Deterministic cross-episode permutation matching feedback_probe.py (or feature roll when B==1)
+                    if hf.shape[0] >= 2:
+                        hf = torch.roll(hf, shifts=1, dims=0)
+                    else:
+                        hf = torch.roll(hf, shifts=max(1, hf.shape[-1] // 2), dims=-1)
+                xh = self.h_norm(self.h_proj(hf))
             if self.use_pub_bus and self.bus_proj is not None and self.bus_norm is not None:
                 if pub_bus_t is None:
                     bus_f = torch.zeros((hf.shape[0], self.bus_extra), device=hf.device, dtype=torch.float32)
@@ -1404,7 +1527,15 @@ class CompiledEverEvoModel(nn.Module):
             elif i == self.N - 1:
                 self.node_mods.append(nn.RMSNorm(nd.dim) if nd.bound == "rmsnorm" else nn.Identity())
             elif nd.op == "reg_read":
-                self.node_mods.append(InternalRegReadNodeV1(nd.dim, nd.dim, bound=nd.bound, use_pub_bus=nd.use_pub_bus))
+                self.node_mods.append(
+                    InternalRegReadNodeV1(
+                        nd.dim,
+                        nd.dim,
+                        bound=nd.bound,
+                        use_pub_bus=nd.use_pub_bus,
+                        query_state_intervention=nd.query_state_intervention,
+                    )
+                )
             elif nd.op == "state_query_gate":
                 self.node_mods.append(
                     StateQueryGateNodeV1(
@@ -1696,18 +1827,24 @@ def verify_compiled_model_v1(
     l_p2 = model.forward_logits(toks[:, 4:9], init_state=st1, world_store=world_store, world_ids=wids, force_fp32=True)
     stream_diff = float((la - torch.cat((l_p1, l_p2), dim=1)).abs().max().item())
 
-    # 3) Episode isolation: mutating batch row 1 MUST give exact 0.0 diff on batch row 0!
+    # 3) Episode isolation: mutating batch row 1 MUST give exact 0.0 diff on batch row 0
+    #    (unless an explicit cross-episode `shuffle_query_state` causal ablation is active!)
+    has_shuffle_iv = any(
+        isinstance(m, InternalRegReadNodeV1) and str(m.query_state_intervention) == "shuffle_query_state"
+        for m in model.node_mods
+    )
     toks_ep = toks.clone()
     toks_ep[1] = (toks_ep[1] + 7) % 64
     lc = model.forward_logits(toks_ep, world_store=world_store, world_ids=wids, force_fp32=True)
     episode_iso_diff = float((la[0] - lc[0]).abs().max().item())
 
-    ok = (causality_diff == 0.0) and (stream_diff < 1e-4) and (episode_iso_diff == 0.0)
+    ok = (causality_diff == 0.0) and (stream_diff < 1e-4) and (has_shuffle_iv or episode_iso_diff == 0.0)
     return {
         "valid": ok,
         "causality_max_diff": causality_diff,
         "streaming_max_diff": stream_diff,
         "episode_isolation_max_diff": episode_iso_diff,
+        "episode_isolation_skipped_for_shuffle_intervention": has_shuffle_iv,
     }
 
 

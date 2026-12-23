@@ -2838,6 +2838,259 @@ class EverEvoTests(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_20_v92_deepseek_token_cap_packet_dedup_and_query_state_ablations(self) -> None:
+        """v9.2 regressions for Astra's live H200 DeepSeek findings:
+
+          1) Review token allowance defaults to 192,000 while keeping the 10% AI experimental compute cap strictly intact;
+             existing workspaces can bump `--max-ai-tokens-per-review` without breaking `immutable_policy_sha256` or `eval_contract`.
+          2) `PROPOSAL_SCHEMA_V2` explicitly documents required `ablation_kind` for `action='request_ablation'` across all 4
+             supported kinds (`disable_reads`, `bypass_node`, `zero_query_state`, `shuffle_query_state`).
+          3) `build_compact_evidence_packet` deduplicates repeated Evo10/generalist records (compacting repeated `interface_genes`
+             blobs, dropping duplicate `overlooked_by_generalist` & `long_retrains`) while preserving all integrity fields and
+             resolvable IDs.
+          4) `zero_query_state` and `shuffle_query_state` are real executable ablations via `apply_query_state_ablation` and
+             `validate_research_proposal`:
+             - `zero_query_state` yields EXACT 0.0 host-state sensitivity on `reg_read.q_proj` while preserving W=4 token-bus reads
+               and intact host canonical hash separation;
+             - `shuffle_query_state` changes `reg_read.q_proj` across distinct batch episodes while preserving exact 0.0 prefix
+               causality and `< 1e-4` chunked streaming parity;
+             - End-to-end 2-step `run_ever_evo_trial` on the ablation `matched_control` (`run_query_state_causal_eval=True`)
+               populates `metrics['query_state_interventions']` (intact + zero + shuffle) and flips `ResearchToolbox`
+               `query_state_causal_interventions_status` to `'measured'` (`dev_measured=True` on dev split!).
+        """
+        from evo_v9_worlds import generate_synthetic_world
+        from evo_v10_worlds import _pack_single_world_compact
+        from ever_evo.config import BudgetPolicy, CampaignPolicy, EverEvoConfig, build_eval_protocol_contract
+        from ever_evo.executor import run_ever_evo_trial
+        from ever_evo.graph_ir import (
+            CompiledEverEvoModel,
+            EverEvoGraph,
+            InternalRegReadNodeV1,
+            apply_query_state_ablation,
+            make_internal_register_recurrent_host,
+            verify_compiled_model_v1,
+            verify_graph_v1,
+        )
+        from ever_evo.importers import import_evo10_dev_archive
+        from ever_evo.researcher import (
+            PROPOSAL_SCHEMA_V2,
+            SUPPORTED_ABLATION_KINDS,
+            ResearchToolbox,
+            validate_research_proposal,
+        )
+
+        # 1) Policy defaults: 192,000 review tokens, 10% AI compute cap preserved, resume-compatible!
+        bp_def = BudgetPolicy()
+        self.assertEqual(bp_def.max_ai_tokens_per_review, 192_000)
+        self.assertAlmostEqual(bp_def.max_ai_trial_gpu_frac, 0.10, places=6)
+        cfg_old = EverEvoConfig(workspace_dir="tmp_w", journal_mode="live", budget=BudgetPolicy(max_ai_tokens_per_review=96_000))
+        cfg_new = EverEvoConfig(workspace_dir="tmp_w", journal_mode="live", budget=BudgetPolicy(max_ai_tokens_per_review=192_000))
+        self.assertEqual(cfg_old.immutable_policy_sha256(), cfg_new.immutable_policy_sha256())
+
+        # 2) Explicit ablation_kind schema requirements
+        self.assertEqual(
+            set(SUPPORTED_ABLATION_KINDS),
+            {"disable_reads", "bypass_node", "zero_query_state", "shuffle_query_state"},
+        )
+        ab_req = PROPOSAL_SCHEMA_V2["action_specific_requirements"]["request_ablation"]
+        self.assertIn("ablation_kind", ab_req["required_extra_keys"])
+        self.assertEqual(set(ab_req["allowed_ablation_kinds"]), set(SUPPORTED_ABLATION_KINDS))
+
+        td = Path(tempfile.mkdtemp(prefix="ee_v92_"))
+        try:
+            # 3) Deduplicated evidence packet compactness & fidelity on realistic multi-host Evo10 + Ever_Evo store
+            st = EverEvoStore(td / "ws.sqlite", journal_mode="offline_demo")
+            e10 = td / "e10"
+            (e10 / "evolve").mkdir(parents=True, exist_ok=True)
+            (e10 / "long_retrain").mkdir(parents=True, exist_ok=True)
+            (e10 / "config.json").write_text(json.dumps({"seeds": [4201, 4202], "steps": 1800}), encoding="utf-8")
+            for h_idx, hid in enumerate(["host_evo5_gen27", "host_evo8_7c608ee3", "host_evo8_d17194ce"]):
+                for sd in (4201, 4202):
+                    for mode_tag, qsrc, adim, sw, h1, h2 in [
+                        ("direct", "tokens_only", 128, 0.90 + 0.01 * h_idx, 0.02, 0.02),
+                        ("multihop", "tokens_plus_state", 192, 0.80 + 0.01 * h_idx, 0.52, 0.58),
+                    ]:
+                        iface = {
+                            "query_source": qsrc,
+                            "return_path": "recurrent_update",
+                            "max_reads": 1,
+                            "token_window": 4,
+                            "adapter_dim": adim,
+                            "read_threshold": 0.0,
+                            "extra_padding_note": f"verbose_gene_{hid}_{mode_tag}",
+                        }
+                        (e10 / "evolve" / f"{hid}_{mode_tag}_s{sd}.json").write_text(
+                            json.dumps({
+                                "job_id": f"{hid}_{mode_tag}_s{sd}",
+                                "host_id": hid,
+                                "interface_id": f"if_{mode_tag}",
+                                "arch_id": f"e10_{hid}_{mode_tag}",
+                                "mode": "learned_access",
+                                "seed": sd,
+                                "split": "dev",
+                                "steps": 1800,
+                                "batch_size": 128,
+                                "stable": True,
+                                "quality_q": 0.45 if mode_tag == "multihop" else 0.41,
+                                "knowledge_mean": 0.55,
+                                "world_swap_probe": {"both_correct_frac": sw},
+                                "hop2_cf_probe": {
+                                    "hop1_only_cf": {"both_correct_frac": h1, "n_pairs": 100},
+                                    "hop2_only_cf": {"both_correct_frac": h2, "n_pairs": 100},
+                                },
+                                "reg_telemetry": {"bytes_read_per_tok": 8832.0, "reads_per_eval_pos": 1.0},
+                                "interface": iface,
+                            }),
+                            encoding="utf-8",
+                        )
+            import_evo10_dev_archive(st, e10)
+            pkt = ResearchToolbox(st).build_compact_evidence_packet(source_version="auto", include_exposure=False)
+            pkt_json = json.dumps(pkt, sort_keys=True)
+            rse = pkt["retrieval_and_specialist_evidence"]
+            self.assertNotIn("overlooked_by_generalist", rse)  # No duplicate copy inside rse; kept once at top level!
+            self.assertIn("overlooked_by_generalist", pkt)
+            self.assertNotIn("interface_genes", pkt_json)      # Compacted to concise `interface` string in prompt!
+            self.assertIn("tok+st/rec_upd/R1/W4/D192/T0.0", pkt_json)
+            for hid in ("host_evo5_gen27", "host_evo8_7c608ee3", "host_evo8_d17194ce"):
+                self.assertNotIn("long_retrains", rse["direct_vs_multihop_tradeoffs"]["evo10_dev_by_host"][hid])
+            self.assertNotIn("long_retrain_observations", rse["evo10_dev_recovered_interfaces"])
+            self.assertNotIn("seed_integrity_issues", rse["evo10_dev_recovered_interfaces"])
+            self.assertLess(len(pkt_json), 12000)
+
+            # 4) Executable zero_query_state & shuffle_query_state ablations + causal invariants
+            host_g = make_internal_register_recurrent_host("evo8_d17194ce_internal_reg", dim=64)
+            g_zero = apply_query_state_ablation(host_g, "zero_query_state")
+            g_shuf = apply_query_state_ablation(host_g, "shuffle_query_state")
+            self.assertEqual(len({host_g.canonical_hash, g_zero.canonical_hash, g_shuf.canonical_hash}), 3)
+            self.assertTrue(verify_graph_v1(g_zero)["valid"])
+            self.assertTrue(verify_graph_v1(g_shuf)["valid"])
+
+            # Verify validator accepts BOTH new ablation kinds and tags matched_control with run_query_state_causal_eval!
+            sample_eid = pkt["resolvable_exp_ids"][0]
+            for ab_kind in ("zero_query_state", "shuffle_query_state"):
+                v_ab = validate_research_proposal(
+                    st,
+                    {
+                        "action": "request_ablation",
+                        "ablation_kind": ab_kind,
+                        "proposal_name": f"Causal {ab_kind} ablation on d17194ce",
+                        "cited_exp_ids": [sample_eid],
+                        "hypothesis_statement": "Query-state carries multi-hop intermediate facts into register queries.",
+                        "strongest_competing_explanation": "Only W=4 causal token bus drives retrieval.",
+                        "what_would_change_mind": "No drop in multi-hop counterfactual accuracy under zero/shuffle.",
+                        "target_host": "evo8_d17194ce_internal_reg",
+                        "failure_criterion": "Delta hop2_cf within noise (+/- 2 pp).",
+                    },
+                    campaign_policy=CampaignPolicy(),
+                    budget_policy=BudgetPolicy(total_search_gpu_seconds=36000.0, max_ai_tokens_per_review=192_000),
+                    estimated_trial_gpu_s=20.0,
+                    token_usage_total=110_400,  # Would fail old 96k cap; cleanly passes 192k cap!
+                    target_dim=64,
+                    evidence_snapshot=pkt,
+                )
+                self.assertTrue(v_ab["valid"], msg=f"ab_kind={ab_kind}: {v_ab['errors']}")
+                self.assertTrue(bool((v_ab["control_graph"].get("metadata") or {}).get("run_query_state_causal_eval")))
+                cand_g_v = EverEvoGraph.from_dict(v_ab["candidate_graph"])
+                self.assertNotEqual(cand_g_v.canonical_hash, host_g.canonical_hash)
+
+            # Verify runtime behavioral effects on CompiledEverEvoModel!
+            ws_cpu = _pack_single_world_compact(generate_synthetic_world(55), 55).to_device(torch.device("cpu"))
+
+            # 4a) zero_query_state: exact 0.0 sensitivity to perturbed host recurrent state on reg_read.q_proj!
+            m_zero = CompiledEverEvoModel(g_zero, seed=17).eval()
+            cv_z = verify_compiled_model_v1(m_zero, world_store=ws_cpu)
+            self.assertTrue(cv_z["valid"], msg=str(cv_z))
+            rd_z = [m for m in m_zero.node_mods if isinstance(m, InternalRegReadNodeV1)][0]
+            qz_cap: list[torch.Tensor] = []
+            rd_z.reader.q_proj.register_forward_hook(
+                lambda _m, _i, y: qz_cap.append(torch.nn.functional.normalize(y.float(), dim=-1, eps=1e-6))
+            )
+            with torch.no_grad():
+                toks_z = torch.tensor([[56, 4, 21, 59, 1], [56, 4, 21, 59, 1]], dtype=torch.long)
+                st_z = torch.zeros((2, m_zero.total_state_floats))
+                torch.manual_seed(99)
+                st_z[1] = torch.randn_like(st_z[1])
+                m_zero.forward_logits(toks_z, init_state=(st_z, None), world_store=ws_cpu, world_ids=torch.zeros(2, dtype=torch.long), force_fp32=True)
+                self.assertEqual(max(float((q[0] - q[1]).abs().max().item()) for q in qz_cap), 0.0)
+
+            # 4b) shuffle_query_state: distinct episodes alter q_proj across batch rows, while causality==0.0 & streaming<1e-4!
+            m_intact = CompiledEverEvoModel(host_g, seed=17).eval()
+            m_shuf = CompiledEverEvoModel(g_shuf, seed=17).eval()
+            cv_s = verify_compiled_model_v1(m_shuf, world_store=ws_cpu)
+            self.assertTrue(cv_s["valid"], msg=str(cv_s))
+            self.assertEqual(cv_s["causality_max_diff"], 0.0)
+            self.assertLess(cv_s["streaming_max_diff"], 1e-4)
+            self.assertTrue(cv_s["episode_isolation_skipped_for_shuffle_intervention"])
+
+            rd_i = [m for m in m_intact.node_mods if isinstance(m, InternalRegReadNodeV1)][0]
+            rd_s = [m for m in m_shuf.node_mods if isinstance(m, InternalRegReadNodeV1)][0]
+            qi_cap, qs_cap = [], []
+            rd_i.reader.q_proj.register_forward_hook(lambda _m, _i, y: qi_cap.append(y.detach().float().clone()))
+            rd_s.reader.q_proj.register_forward_hook(lambda _m, _i, y: qs_cap.append(y.detach().float().clone()))
+            with torch.no_grad():
+                toks_s = torch.tensor([[56, 4, 21, 59, 1], [12, 9, 3, 27, 8]], dtype=torch.long)
+                m_intact.forward_logits(toks_s, world_store=ws_cpu, world_ids=torch.zeros(2, dtype=torch.long), force_fp32=True)
+                m_shuf.forward_logits(toks_s, world_store=ws_cpu, world_ids=torch.zeros(2, dtype=torch.long), force_fp32=True)
+                self.assertGreater(max(float((a - b).abs().max().item()) for a, b in zip(qi_cap, qs_cap)), 1e-4)
+
+            # 4c) End-to-end 2-step trial with `run_query_state_causal_eval=True` records frozen-weight interventions
+            #     and flips `ResearchToolbox` causal status to `measured`!
+            ctrl_g_eval = EverEvoGraph(
+                nodes=host_g.nodes,
+                edges=host_g.edges,
+                schema_version=host_g.schema_version,
+                name=host_g.name,
+                metadata={**host_g.metadata, "run_query_state_causal_eval": True},
+            )
+            tr = run_ever_evo_trial(
+                ctrl_g_eval,
+                seed=6101,
+                steps=1,
+                batch_size=8,
+                eval_n=2,
+                split="smoke",
+                seed_offset=3_100_000,
+                device_str="cpu",
+                exp_id="ee:ablation_ctrl_causal_s6101",
+                stream_cache_dir=td / "cache",
+            )
+            self.assertTrue(tr["stable"], msg=str(tr))
+            qiv = tr["metrics"].get("query_state_interventions")
+            self.assertIsInstance(qiv, dict)
+            self.assertEqual(set(qiv.keys()), {"intact", "zero_query_state", "shuffle_query_state"})
+            for k_iv in ("intact", "zero_query_state", "shuffle_query_state"):
+                self.assertIn("direct_both", qiv[k_iv])
+                self.assertIn("hop1_cf_both", qiv[k_iv])
+                self.assertIn("hop2_cf_both", qiv[k_iv])
+
+            # Record as a dev-split experiment and verify ResearchToolbox flips `query_state_causal_interventions_dev_measured=True`!
+            st.record_experiment({
+                "row_key": f"ever_evo:{tr['exp_id']}",
+                "exp_id": tr["exp_id"],
+                "source_version": "ever_evo",
+                "arch_id": tr["arch_id"],
+                "canonical_hash": tr["canonical_hash"],
+                "host_id": "evo8_d17194ce_internal_reg",
+                "seed": 6101,
+                "rung": 2,
+                "split": "dev",
+                "stage": "ai_trial",
+                "mode": "learned_access",
+                "stable": True,
+                "abort_reason": "",
+                "anatomy_class": "recurrent_external",
+                "genome": ctrl_g_eval.to_dict(),
+                "metrics": tr["metrics"],
+                "cost": tr["cost"],
+                "protocol": tr["protocol"],
+            })
+            pkt_after = ResearchToolbox(st).build_compact_evidence_packet(source_version="auto", include_exposure=False)
+            rse_after = pkt_after["retrieval_and_specialist_evidence"]
+            self.assertEqual(rse_after["query_state_causal_interventions_status"], "measured")
+            self.assertTrue(rse_after["query_state_causal_interventions_dev_measured"])
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

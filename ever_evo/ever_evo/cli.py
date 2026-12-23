@@ -121,6 +121,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--budget-window-seconds", type=float, default=86_400.0, help="Rolling wall-clock window in seconds")
     p_run.add_argument("--review-every-evals", type=int, default=24, help="Trigger automatic Neural Mechanic review every N new evals")
     p_run.add_argument("--review-every-hours", type=float, default=6.0, help="Trigger automatic Neural Mechanic review every H wall hours")
+    p_run.add_argument("--max-ai-tokens-per-review", type=int, default=192_000, help="Cumulative DeepSeek token allowance per review cycle")
     p_run.add_argument("--ai-trial-frac", type=float, default=0.10, help="Max fraction of rolling budget reserved/capped for AI trials")
     p_run.add_argument("--exploration-floor-frac", type=float, default=0.15, help="Protected minimum fraction for independent exploration")
     p_run.add_argument("--no-ai-review", action="store_true")
@@ -215,6 +216,7 @@ def main(argv: list[str] | None = None) -> int:
             reserve_ai_review_room=(not bool(args.no_ai_review)),
             review_trigger_new_evals=max(1, int(args.review_every_evals)),
             review_trigger_hours=max(0.05, float(args.review_every_hours)),
+            max_ai_tokens_per_review=max(1024, int(args.max_ai_tokens_per_review)),
         )
         cfg = EverEvoConfig(
             workspace_dir=str(args.workspace),

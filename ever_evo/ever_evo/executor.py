@@ -61,6 +61,7 @@ from ever_evo.config import (
     allocate_ever_evo_seed_offset,
     build_eval_protocol_contract,
     canonical_sha256,
+    extract_hop2_cf_scores,
     protocol_fingerprint_from_dict,
     validate_derived_seeds_disjoint,
     verify_protocol_consistency,
@@ -72,6 +73,7 @@ from ever_evo.graph_ir import (
     BlueprintSpec,
     CompiledEverEvoModel,
     EverEvoGraph,
+    InternalRegReadNodeV1,
     PortSpec,
     blueprint_contains_reg_read,
     insert_component,
@@ -289,6 +291,60 @@ def _resolve_strict_device(device_str: str) -> torch.device:
             )
         return dev
     return torch.device(ds)
+
+
+@torch.no_grad()
+def _eval_frozen_query_state_interventions(
+    net: CompiledEverEvoModel,
+    eval_bundle: dict[str, Any],
+    device: torch.device,
+    *,
+    intact_swap_probe: dict[str, Any],
+    intact_hop2_probe: dict[str, Any],
+) -> dict[str, Any]:
+    """Run frozen-weight query-state causal interventions (`intact` vs `zero_query_state` vs `shuffle_query_state`).
+
+    Temporarily overrides `InternalRegReadNodeV1.query_state_intervention` on the already-trained model
+    during eval-only passes and guarantees exact restoration before returning.
+    """
+    reg_mods = [m for m in net.node_mods if isinstance(m, InternalRegReadNodeV1)]
+    if not reg_mods:
+        return {}
+    intact_h = extract_hop2_cf_scores(intact_hop2_probe)
+    intact_dir = round(float(intact_swap_probe.get("both_correct_frac", 0.0)), 4)
+    intact_h1 = round(float(intact_h["hop1_cf_both"]), 4) if intact_h["hop1_cf_both"] is not None else None
+    intact_h2 = round(float(intact_h["hop2_cf_both"]), 4) if intact_h["hop2_cf_both"] is not None else None
+    out: dict[str, Any] = {
+        "intact": {
+            "direct_both": intact_dir,
+            "hop1_cf_both": intact_h1,
+            "hop2_cf_both": intact_h2,
+        }
+    }
+    orig_ivs = [str(m.query_state_intervention) for m in reg_mods]
+    try:
+        for iv in ("zero_query_state", "shuffle_query_state"):
+            for m in reg_mods:
+                m.query_state_intervention = iv
+            sw_pairs = [eval_world_swap_extended_v10(net, sp, device) for sp in eval_bundle["swap_bench_pairs"]]
+            sw_iv = canonicalize_world_swap_probe_v10(sw_pairs, expected_n=EXPECTED_SWAP_PAIRS_V10)
+            h2_iv = eval_second_hop_counterfactual_v10(net, eval_bundle["hop2_cf"], device)
+            ex_iv = extract_hop2_cf_scores(h2_iv)
+            iv_dir = round(float(sw_iv.get("both_correct_frac", 0.0)), 4)
+            iv_h1 = round(float(ex_iv["hop1_cf_both"]), 4) if ex_iv["hop1_cf_both"] is not None else None
+            iv_h2 = round(float(ex_iv["hop2_cf_both"]), 4) if ex_iv["hop2_cf_both"] is not None else None
+            out[iv] = {
+                "direct_both": iv_dir,
+                "hop1_cf_both": iv_h1,
+                "hop2_cf_both": iv_h2,
+                "delta_direct_vs_intact": round(iv_dir - intact_dir, 4),
+                "delta_hop1_vs_intact": round(iv_h1 - intact_h1, 4) if (iv_h1 is not None and intact_h1 is not None) else None,
+                "delta_hop2_vs_intact": round(iv_h2 - intact_h2, 4) if (iv_h2 is not None and intact_h2 is not None) else None,
+            }
+    finally:
+        for m, orig in zip(reg_mods, orig_ivs):
+            m.query_state_intervention = orig
+    return out
 
 
 def run_ever_evo_trial(
@@ -524,6 +580,18 @@ def run_ever_evo_trial(
         swap_4mb_probe = eval_world_swap_extended_v10(net, eval_bundle["swap_4mb"], device)
         swap_4mb_probe["store_bytes"] = eval_bundle["swap_4mb"]["store_bytes"]
 
+    query_state_interventions: dict[str, Any] | None = None
+    if bool((graph.metadata or {}).get("run_query_state_causal_eval", False)) and (not net.access_disabled_default):
+        qiv_res = _eval_frozen_query_state_interventions(
+            net,
+            eval_bundle,
+            device,
+            intact_swap_probe=swap_probe,
+            intact_hop2_probe=hop2_probe,
+        )
+        if qiv_res:
+            query_state_interventions = qiv_res
+
     fit = compute_evo9_fitness(leg_axes, k_acc, solo_tps=tps)
     b1_ms = _measure_batch1_decode_ms(net, know_store, device)
     eval_sec = max(0.0, time.monotonic() - t_eval0)
@@ -597,6 +665,11 @@ def run_ever_evo_trial(
                 "bytes_read_per_tok": float(k_tel.get("bytes_read_per_tok", 0.0)),
                 "reads_per_eval_pos": float(k_tel.get("reads_per_eval_pos", 0.0)),
             },
+            **(
+                {"query_state_interventions": query_state_interventions}
+                if query_state_interventions is not None
+                else {}
+            ),
         },
         "cost": {
             "parameters": tot_params,

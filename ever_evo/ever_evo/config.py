@@ -483,7 +483,7 @@ class BudgetPolicy:
     review_trigger_new_evals: int = 24                  # Trigger automatic review after 24 new evals (reachable within budget!)
     review_trigger_hours: float = 6.0
     review_trigger_budget_frac: float = 0.25            # Or once 25% of search budget is consumed
-    max_ai_tokens_per_review: int = 96_000              # Covers 2-pass DeepSeek reasoning + optional revision cleanly
+    max_ai_tokens_per_review: int = 192_000             # Covers 2-pass DeepSeek reasoning + optional revision cleanly
     max_ai_retries: int = 2
     max_ai_revisions: int = 1
     max_trial_jobs_per_proposal: int = 12

@@ -1,14 +1,24 @@
 # NM Labs Ever_Evo -- Architecture, Migration Notes, Evidence Trail & Operations Runbook
 
-**Status:** Seventh-pass launch-hardened permanent evolutionary research infrastructure (`ever_evo_v7`, resolving all 4 P1/P2 findings from Astra's independent v6 launch review `ever_evo_v6_review.md` on top of all v1-v5 fixes and Evo10-discovery additions), built in isolated `ever_evo/` paths inside `igma` and packaged standalone in `WorkInProgress/ever_evo/`. **Bounded, supervised H200 calibration in a fresh disposable workspace is cleared; unattended scientific production on 4x H200 and all reserved holdout evaluations remain strictly on hold pending Astra's independent v7 re-review.** Existing Evo3-Evo10 scripts, live H200 Evo10 discovery, DeepSeek service configuration, and reserved holdouts (`evo8/final_test`, `evo10/transfer_test`, `host_evo6_middle`) were left completely untouched.
+**Status:** Production-deployed permanent evolutionary research infrastructure (`ever_evo_v9.2`, building on v1-v9.1 fixes and Astra's live H200 DeepSeek recommendations), built in isolated `ever_evo/` paths inside `igma` and packaged standalone in `WorkInProgress/ever_evo/`. Existing Evo3-Evo10 scripts, live H200 Evo10 discovery, DeepSeek service configuration, and reserved holdouts (`evo8/final_test`, `evo10/transfer_test`, `host_evo6_middle`) were left completely untouched.
 
 ---
 
 ## 1. Source Revisions & Review Fixes Verified
 
-- `igma`: `neon/hilbert-v28` (v1 `d9c165c` -> v2 `81289cb`/`3c6cba3` -> v3 `1d2f055` -> v4 `2f85295` -> v5 `690663d` -> v6 `b3cbde6` -> v7 hardening commit)
-- `igma-mechanisms`: read-only reviews & unchanged `scripts/check_ever_evo_review.py` through `check_ever_evo_v6_review.py`
-- `WorkInProgress`: `main` (v1 `011ccc0` -> v2 `18c5104`/`1922cc2` -> v3 `2c80b13` -> v4 `5749719` -> v5 `a5dbb09` -> v6 `d7184de` -> v7 standalone package)
+- `igma`: `neon/hilbert-v28` (v1 `d9c165c` -> v7 -> v8 -> v9/v9.1 -> v9.2 DeepSeek allowance, prompt deduplication & executable query-state ablations)
+- `igma-mechanisms`: read-only reviews & unchanged `scripts/check_ever_evo_review.py` through `check_ever_evo_v7_review.py`
+- `WorkInProgress`: `main` (v1 `011ccc0` -> v7 -> v8 -> v9/v9.1 -> v9.2 standalone package)
+
+### Summary of Ever_Evo v9.2 Live-H200 DeepSeek & Ablation Upgrades (Astra Recommendations)
+
+| # | Recommendation | Ever_Evo v9.2 Implementation & Verification |
+|---|---|---|
+| 1 | Increase DeepSeek review allowance to `192,000` tokens for subsequent reviews | Raised `BudgetPolicy.max_ai_tokens_per_review` default from `96,000` to `192,000` (`config.py`), added `--max-ai-tokens-per-review` in `cli.py` and `MAX_AI_TOKENS=192000` in `start_ever_evo.sh` (resume-compatible without changing `immutable_policy_sha256` or `eval_contract`) |
+| 2 | Reduce duplicated evidence in DeepSeek prompts | Deduplicated `build_compact_evidence_packet` (`researcher.py`): replaced verbose repeated `interface_genes` blobs with compact `interface` strings in prompt views (keeping full `interface_genes` in SQLite `kv_state`), removed duplicate `overlooked_by_generalist` inside `retrieval_and_specialist_evidence`, dropped repeated `long_retrains`/`seed_integrity_issues` copies, and replaced duplicate Ever_Evo niche dicts with arch-ID pointers |
+| 3 | Preserve the `10%` AI experimental compute allowance | Kept `BudgetPolicy.max_ai_trial_gpu_frac = 0.10` and `reserve_ai_review_room = True` strictly unchanged |
+| 4 | Add explicit `ablation_kind` requirement to `PROPOSAL_SCHEMA_V2` | Added `action_specific_requirements` and explicit `request_ablation` constraints in `PROPOSAL_SCHEMA_V2` plus `ablation_format` in `SCHEDULER_EXECUTION_CONTRACT_V2` documenting all 4 supported `ablation_kind` values and `bypass_node_idx` |
+| 5 | Support query-state zeroing and shuffling as actual executable ablations | Added `QUERY_STATE_INTERVENTIONS_V1` (`none`, `zero_query_state`, `shuffle_query_state`) to `GraphNodeV1`, `InternalRegReadNodeV1`, `verify_graph_v1`, `verify_compiled_model_v1`, and `apply_query_state_ablation` (`graph_ir.py`); wired both kinds into `SUPPORTED_ABLATION_KINDS` & `validate_research_proposal` (`researcher.py`); added fast frozen-weight causal eval (`_eval_frozen_query_state_interventions` in `executor.py`) on the intact ablation `matched_control` so dev ablations populate `metrics["query_state_interventions"]` and flip `query_state_causal_interventions_dev_measured = True` |
 
 ### Summary of All 4 Astra v6 Launch-Review Fixes (v7)
 
