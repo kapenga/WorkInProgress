@@ -73,6 +73,7 @@ from ever_evo.graph_ir import (
     CompiledEverEvoModel,
     EverEvoGraph,
     PortSpec,
+    blueprint_contains_reg_read,
     insert_component,
     make_internal_register_recurrent_host,
     verify_graph_v1,
@@ -127,9 +128,27 @@ def build_matched_capacity_control_graph(
     blueprint: BlueprintSpec,
 ) -> EverEvoGraph:
     """Build a matched-capacity neutral control inserting a simple `silu -> linear` block of matching
-    node count/dim into the exact same host & attachment site as `candidate_graph`."""
+    node count/dim into the exact same host & attachment site as `candidate_graph`.
+
+    When `blueprint` is a register-reader `adapter` (containing `reg_read`), controls the exact
+    number of readers (`1 vs 1`): keeps the host's single baseline `reg_read` and pads only the
+    non-register extra nodes with a neutral capacity block (NEVER adds a second reader!).
+    """
     host_g = make_internal_register_recurrent_host(target_host, dim=dim)
-    n_sub = max(1, len((blueprint.constituent_graph or {}).get("nodes", [])) or 2)
+    is_reg_adapter = (blueprint.kind == "adapter") and blueprint_contains_reg_read(blueprint)
+    raw_n = len((blueprint.constituent_graph or {}).get("nodes", [])) or 2
+    n_sub = max(0, raw_n - 1) if is_reg_adapter else max(1, raw_n)
+    if n_sub == 0:
+        return EverEvoGraph(
+            nodes=host_g.nodes,
+            edges=host_g.edges,
+            name=f"{target_host}_matched_ctrl_1reader",
+            parent_ids=(host_g.canonical_hash,),
+            root_founders=host_g.root_founders,
+            is_access_disabled_control=False,
+            is_historical_control=False,
+            metadata={"role": "matched_control", "matched_to": candidate_graph.canonical_hash, "controlled_readers": 1},
+        )
     ctrl_nodes = [{"dim": int(dim), "op": ("silu" if i % 2 == 0 else "linear"), "bound": "rmsnorm", "init_mode": "zeros"} for i in range(n_sub)]
     ctrl_edges = [{"src": i, "dst": i + 1, "delay": 0, "etype": "linear", "port": 0} for i in range(n_sub - 1)]
     neutral_bp = BlueprintSpec(
@@ -159,7 +178,11 @@ def build_matched_capacity_control_graph(
         root_founders=host_g.root_founders,
         is_access_disabled_control=False,
         is_historical_control=False,
-        metadata={"role": "matched_control", "matched_to": candidate_graph.canonical_hash},
+        metadata={
+            "role": "matched_control",
+            "matched_to": candidate_graph.canonical_hash,
+            "controlled_readers": 1 if is_reg_adapter else 0,
+        },
     )
 
 

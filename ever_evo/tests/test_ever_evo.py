@@ -1876,7 +1876,7 @@ class EverEvoTests(unittest.TestCase):
                         "quality_q": 0.42 + 0.01 * idx_d, "evo8_legacy_overall": 0.46, "knowledge_mean": 0.39,
                         "knowledge_task_scores": {"dir": 0.88, "assoc": 0.70, "mh": 0.05, "app": 0.20, "cnf": 0.12},
                         "world_swap_probe": {"both_correct_frac": 0.90 + 0.008 * idx_d},
-                        "hop2_cf_probe": {"hop1_cf_both_correct_frac": 0.02, "hop2_cf_both_correct_frac": 0.02},
+                        "hop2_cf_probe": {"hop1_only_cf": {"both_correct_frac": 0.02, "n_pairs": 100}, "hop2_only_cf": {"both_correct_frac": 0.02, "n_pairs": 100}},
                         "reg_telemetry": {"bytes_read_per_tok": 17664.0, "reads_per_eval_pos": 1.9},
                     },
                     "cost": {"parameters": 200_000, "total_state_floats": 512, "tokens_per_second": 40_000.0, "batch1_decode_ms_per_tok": 5.2},
@@ -1892,7 +1892,7 @@ class EverEvoTests(unittest.TestCase):
                 "metrics": {
                     "quality_q": 0.35, "evo8_legacy_overall": 0.45, "knowledge_mean": 0.16,
                     "world_swap_probe": {"both_correct_frac": 0.01},
-                    "hop2_cf_probe": {"hop1_cf_both_correct_frac": 0.00, "hop2_cf_both_correct_frac": 0.00},
+                    "hop2_cf_probe": {"hop1_only_cf": {"both_correct_frac": 0.0, "n_pairs": 100}, "hop2_only_cf": {"both_correct_frac": 0.0, "n_pairs": 100}},
                     "reg_telemetry": {"bytes_read_per_tok": 0.0, "reads_per_eval_pos": 0.0},
                 },
                 "cost": {"parameters": 90_000, "total_state_floats": 256, "tokens_per_second": 180_000.0, "batch1_decode_ms_per_tok": 0.8},
@@ -1909,7 +1909,7 @@ class EverEvoTests(unittest.TestCase):
                     "quality_q": 0.36, "evo8_legacy_overall": 0.44, "knowledge_mean": 0.60,
                     "knowledge_task_scores": {"dir": 0.78, "assoc": 0.72, "mh": 0.58, "app": 0.50, "cnf": 0.42},
                     "world_swap_probe": {"both_correct_frac": 0.76},
-                    "hop2_cf_probe": {"hop1_cf_both_correct_frac": 0.52, "hop2_cf_both_correct_frac": 0.58},
+                    "hop2_cf_probe": {"hop1_only_cf": {"both_correct_frac": 0.52, "n_pairs": 100}, "hop2_only_cf": {"both_correct_frac": 0.58, "n_pairs": 100}},
                     "reg_telemetry": {"bytes_read_per_tok": 4400.0, "reads_per_eval_pos": 0.5},
                     "query_state_interventions": {
                         "zero_query_a_state": {"direct_both_delta": +0.16, "hop2_cf_delta": -0.55},
@@ -1948,7 +1948,7 @@ class EverEvoTests(unittest.TestCase):
                 "interface_id": "IF10_tokst_rec_R1_W4_D192_test0001", "seed": 4201, "split": "dev",
                 "steps": 1800, "stable": True, "quality_q": 0.4771, "knowledge_mean": 0.593,
                 "world_swap_probe": {"both_correct_frac": 0.802},
-                "hop2_cf_probe": {"hop1_cf_both_correct_frac": 0.52, "hop2_cf_both_correct_frac": 0.58},
+                "hop2_cf_probe": {"hop1_only_cf": {"both_correct_frac": 0.52, "n_pairs": 100}, "hop2_only_cf": {"both_correct_frac": 0.58, "n_pairs": 100}},
                 "reg_telemetry": {"bytes_read_per_tok": 8832.0, "reads_per_eval_pos": 1.0},
                 "interface": d192_gene,
             }), encoding="utf-8")
@@ -1975,6 +1975,280 @@ class EverEvoTests(unittest.TestCase):
             self.assertNotIn("host_evo6_middle", rse["direct_vs_multihop_tradeoffs"]["evo10_dev_by_host"])
             self.assertIn("ee:mh_spec:s6101", pkt["resolvable_exp_ids"])
             self.assertIn("evo10:evo5_d192_s4201", pkt["resolvable_exp_ids"])
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_16_v6_real_evaluator_schema_adapter_lifecycle_cursor_and_efficiency(self) -> None:
+        """v6 regressions for ALL 5 findings from Astra's ever_evo_v5_review.md (3 P1 + 2 P2) + causal probe status."""
+        from ever_evo.config import extract_hop2_cf_scores
+        from ever_evo.evolution import CONFIRMATION_NICHE_RING, mutate_graph_v1
+        from ever_evo.graph_ir import expand_all_components, replace_register_adapter
+        from ever_evo.importers import recompute_evo10_dev_summaries, record_causal_feedback_probe_artifact
+        from evo_v10_hosts import RegisterInterfaceGeneV10
+
+        td = Path(tempfile.mkdtemp(prefix="ever_evo_v6_reg_"))
+        try:
+            # 1) P1-1: Real stock evaluator (`eval_second_hop_counterfactual_v10`) -> exact 0.52 / 0.58
+            #    MUST survive BOTH persistence paths (Evo10 importer + Ever_Evo archive) AND ResearchToolbox packet!
+            class _Pack:
+                def __init__(self, n: int):
+                    self.n = n
+                def to_device(self, dev):
+                    return self.n
+
+            class _StubNet(torch.nn.Module):
+                uses_register = True
+                def forward_logits(self, tokens, world_store, world_ids, disable_reads):
+                    out = torch.zeros((100, 2, 64))
+                    out[:, :, 0] = 1.0
+                    if world_store and not disable_reads:
+                        out[:world_store, :, 1] = 2.0
+                    return out
+
+            sub = dict(n_pairs=100, tokens_a=[[2, 0]] * 100, tokens_b=[[2, 1]] * 100, mask=[[False, True]] * 100, oracle_a_acc=1.0, oracle_b_acc=1.0)
+            cf_bundle = dict(pack_a=_Pack(0), pack_b_hop1=_Pack(52), pack_b_hop2=_Pack(58), hop1_only_cf=sub, hop2_only_cf=sub)
+            real_probe = ex.eval_second_hop_counterfactual_v10(_StubNet(), cf_bundle, torch.device("cpu"))
+            ex_ok = extract_hop2_cf_scores(real_probe)
+            self.assertEqual((ex_ok["status"], ex_ok["hop1_cf_both"], ex_ok["hop2_cf_both"]), ("ok_nested", 0.52, 0.58))
+            # Strictly separates missing, invalid, conflict, and true zero!
+            self.assertEqual(extract_hop2_cf_scores({})["status"], "missing")
+            self.assertIsNone(extract_hop2_cf_scores({})["hop1_cf_both"])
+            self.assertEqual(extract_hop2_cf_scores({"hop1_only_cf": {"both_correct_frac": 1.5}, "hop2_only_cf": {"both_correct_frac": 0.5}})["status"], "invalid")
+            self.assertEqual(extract_hop2_cf_scores({**real_probe, "hop1_cf_both_correct_frac": 0.10, "hop2_cf_both_correct_frac": 0.20})["status"], "conflict")
+            ex_zero = extract_hop2_cf_scores({"hop1_only_cf": {"both_correct_frac": 0.0}, "hop2_only_cf": {"both_correct_frac": 0.0}})
+            self.assertEqual((ex_zero["status"], ex_zero["hop1_cf_both"], ex_zero["hop2_cf_both"]), ("ok_nested", 0.0, 0.0))
+
+            # 2) P1-1 + P2-4: Evo10 import separates 1800-step evolve vs 3600-step long_retrain & deduplicates seeds!
+            e10_d = td / "evo10_v6"
+            (e10_d / "evolve").mkdir(parents=True)
+            (e10_d / "long_retrain").mkdir(parents=True)
+            gene = RegisterInterfaceGeneV10(query_source="recent_tokens_plus_state", return_path="recurrent_update", adapter_dim=192)
+            for phase, sd, q in (("evolve", 4201, 0.47), ("evolve", 4202, 0.47), ("long_retrain", 4201, 0.20)):
+                k = f"{phase}_{sd}"
+                (e10_d / phase / f"{k}.json").write_text(json.dumps({
+                    "host_id": "host_evo5_gen27", "job_id": k, "mode": "learned_access",
+                    "interface": gene.to_dict(), "interface_id": gene.canonical_key,
+                    "stable": True, "steps": 1800 if phase == "evolve" else 3600, "seed": sd, "quality_q": q,
+                    "split": "dev", "knowledge_mean": 0.59, "hop2_cf_probe": real_probe,
+                    "world_swap_probe": {"both_correct_frac": 0.80},
+                    "reg_telemetry": {"bytes_read_per_tok": 8832.0, "reads_per_eval_pos": 1.0},
+                }), encoding="utf-8")
+
+            st_imp = EverEvoStore(td / "imp_v6.sqlite", journal_mode="offline_demo")
+            imp_s = import_evo10_dev_archive(st_imp, e10_d)
+            self.assertEqual(imp_s["recovered_multihop_specialists"], 1)
+            self.assertEqual(imp_s["long_retrain_observations"], 1)
+            rec = st_imp.get_kv("evo10_dev_recovered_interfaces")
+            top_mh = rec["top_multihop_specialists"][0]
+            self.assertEqual((top_mh["hop1_cf_both"], top_mh["hop2_cf_both"], top_mh["n_seeds"], top_mh["quality_q"]), (0.52, 0.58, 2, 0.47))
+            self.assertEqual(rec["long_retrain_observations"][0]["steps"], 3600)
+            self.assertEqual(rec["long_retrain_observations"][0]["quality_q"], 0.20)
+            # Recompute from retained raw rows repairs stale zeroed kv summary!
+            st_imp.set_kv("evo10_dev_recovered_interfaces", {"top_multihop_specialists": []})
+            recomp = recompute_evo10_dev_summaries(st_imp)
+            self.assertEqual(len(recomp["top_multihop_specialists"]), 1)
+            self.assertEqual((recomp["top_multihop_specialists"][0]["hop1_cf_both"], recomp["top_multihop_specialists"][0]["hop2_cf_both"]), (0.52, 0.58))
+            # ResearchToolbox packet uses exact same aggregates & explicitly labels unmeasured causal probes!
+            pkt_unm = ResearchToolbox(st_imp).build_compact_evidence_packet(source_version="auto", include_exposure=False)["retrieval_and_specialist_evidence"]
+            best_mh_pkt = pkt_unm["direct_vs_multihop_tradeoffs"]["evo10_dev_by_host"]["host_evo5_gen27"]["best_multihop"]
+            self.assertEqual((best_mh_pkt["hop1_cf_both"], best_mh_pkt["hop2_cf_both"], best_mh_pkt["n_seeds"], best_mh_pkt["quality_q"]), (0.52, 0.58, 2, 0.47))
+            self.assertEqual(pkt_unm["query_state_causal_interventions_status"], "unmeasured")
+            # Attaching explicit sourced feedback_probe artifact flips status to "measured"!
+            probe_art = td / "fb_probe.json"
+            probe_art.write_text(json.dumps({
+                "host_id": "host_evo8_d17194ce", "steps": 1800,
+                "per_seed": [{"seed": 6302, "sham_sanity_exact_zero": True, "d17194ce_tokst_rec_upd_interventions": {
+                    "intact": {"direct_swap": {"both_correct_frac": 0.474}, "hop2_cf": real_probe},
+                    "zero_query_a_state": {"direct_swap": {"both_correct_frac": 0.448}, "hop2_cf": {"hop1_only_cf": {"both_correct_frac": 0.0}, "hop2_only_cf": {"both_correct_frac": 0.031}}},
+                }}],
+            }), encoding="utf-8")
+            record_causal_feedback_probe_artifact(st_imp, probe_art)
+            pkt_m = ResearchToolbox(st_imp).build_compact_evidence_packet(source_version="auto", include_exposure=False)["retrieval_and_specialist_evidence"]
+            self.assertEqual(pkt_m["query_state_causal_interventions_status"], "measured")
+            self.assertTrue(bool(pkt_m["query_state_causal_interventions"][0].get("artifact_sha256")))
+
+            # 3) P1-1 + P2-5: Native Ever_Evo archive preserves real nested 0.52/0.58 AND blocks 0-read memory_efficiency!
+            st_n = EverEvoStore(td / "niche_v6.sqlite", journal_mode="offline_demo")
+            for mode, q, direct, know, traffic, hop in (
+                ("direct", 0.47, 0.94, 0.39, 8832.0, {}),
+                ("recurrent", 0.36, 0.76, 0.59, 8832.0, real_probe),
+                ("gated", 0.31, 0.0, 0.26, 0.0, {}),
+            ):
+                g = make_internal_register_recurrent_host("gru_internal_reg", dim=64, reader_mode=mode)
+                st_n.record_experiment({
+                    "row_key": mode, "exp_id": mode, "source_version": "ever_evo", "seed": 6101,
+                    "arch_id": mode, "canonical_hash": g.canonical_hash, "split": "dev", "rung": 2, "stable": True,
+                    "stage": "evolution", "mode": "structural_mutation", "host_id": "gru_internal_reg",
+                    "genome": g.to_dict(),
+                    "metrics": {
+                        "quality_q": q, "knowledge_mean": know,
+                        "world_swap_probe": {"both_correct_frac": direct},
+                        "hop2_cf_probe": hop,
+                        "reg_telemetry": {"bytes_read_per_tok": traffic, "reads_per_eval_pos": float(traffic > 0)},
+                    },
+                    "cost": {"batch1_decode_ms_per_tok": 2.0, "tokens_per_second": 50_000.0},
+                })
+            arch_n = build_measured_population_archive(st_n)
+            self.assertEqual([e["arch_id"] for e in arch_n["niches"]["multihop_retrieval"]], ["recurrent"])
+            self.assertEqual((arch_n["niches"]["multihop_retrieval"][0]["hop1_cf_both"], arch_n["niches"]["multihop_retrieval"][0]["hop2_cf_both"]), (0.52, 0.58))
+            eff_ids = [e["arch_id"] for e in arch_n["niches"]["memory_efficiency"]]
+            self.assertEqual(eff_ids, ["recurrent", "direct"])
+            self.assertNotIn("gated", eff_ids)  # 0-read model strictly excluded from memory_efficiency!
+            self.assertIn("gated", [e["arch_id"] for e in arch_n["niches"]["knowledge_generalist"]])  # general knowledge kept separate!
+
+            # 4) P1-2: End-to-end lifecycle of ALL 3 named register readers (request -> 1-vs-1 matched trial ->
+            #    direct zero-recurrent-query purity -> validated -> real bred descendant with 1 reader!)
+            st_lib = EverEvoStore(td / "lib_v6.sqlite", journal_mode="offline_demo")
+            cfg_lib = EverEvoConfig(workspace_dir=str(td / "lib_v6_ws"), journal_mode="offline_demo")
+            seed_initial_library(st_lib, dim=64)
+            import_evo10_dev_archive(st_lib, e10_d)
+            reader_ids = [
+                "bp_adapter_direct_register_reader_v1",
+                "bp_adapter_recurrent_register_reader_v1",
+                "bp_adapter_gated_register_reader_v1",
+            ]
+            # Before validation, ZERO experimental named readers enter ordinary breeding!
+            seen_before: set[str] = set()
+            orig_mut = mutate_graph_v1
+            def _tap_b(*a, **kw):
+                seen_before.update(b.blueprint_id for b in (kw.get("eligible_blueprints") or []))
+                return orig_mut(*a, **kw)
+            with patch("ever_evo.evolution.mutate_graph_v1", _tap_b):
+                build_evolution_proposals(st_lib, random.Random(1), dim=64, n_proposals=8)
+            self.assertEqual(set(reader_ids) & seen_before, set())
+
+            def _has_delayed_path_to_reg_read(graph: EverEvoGraph) -> bool:
+                exp = expand_all_components(graph)
+                reg_nodes = [i for i, n in enumerate(exp.nodes) if n.op == "reg_read"]
+                self.assertEqual(len(reg_nodes), 1, f"Expected exactly 1 reg_read, found {len(reg_nodes)}")
+                # Backward BFS from reg_read: check if ANY edge on ANY backward path to reg_read has delay >= 1!
+                rev_e: dict[int, list[GraphEdgeV1]] = {}
+                for e in exp.edges:
+                    rev_e.setdefault(e.dst, []).append(e)
+                seen = set(reg_nodes)
+                stk = list(reg_nodes)
+                while stk:
+                    u = stk.pop()
+                    for e in rev_e.get(u, ()):
+                        if e.delay >= 1:
+                            return True
+                        if e.src not in seen:
+                            seen.add(e.src)
+                            stk.append(e.src)
+                return False
+
+            def _trial_win(g, **kw):
+                proto = {
+                    "split": kw["split"], "steps": kw["steps"], "batch_size": kw["batch_size"],
+                    "seed_offset": kw["seed_offset"], "arena_mix": kw["arena_mix"], "eval_n": kw["eval_n"],
+                    "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION, "stream_hash": f"sh_{kw['seed']}",
+                }
+                is_c = kw["role"] == "candidate"
+                return {
+                    "exp_id": kw["exp_id"], "canonical_hash": g.canonical_hash, "seed": kw["seed"],
+                    "arch_id": f"EE_{g.canonical_hash[:12]}", "role": kw["role"], "seconds": 2.0, "stable": True,
+                    "protocol": proto,
+                    "metrics": {
+                        "quality_q": 0.45 if is_c else 0.30, "evo8_legacy_overall": 0.40,
+                        "world_swap_probe": {"both_correct_frac": 0.65 if is_c else 0.50, "unchanged_incorrect_flip_rate": 0.08},
+                        "hop2_cf_probe": real_probe if is_c else {},
+                    },
+                    "cost": {"parameters": 95_000, "total_state_floats": 256, "tokens_per_second": 200_000.0},
+                }
+
+            cited_dev = "evo10:evolve_4201"
+            for idx_r, rid in enumerate(reader_ids, 1):
+                prop_r = {
+                    "action": "request_experiment",
+                    "proposal_name": f"Test {rid}",
+                    "hypothesis_statement": f"Evaluate {rid} on GRU host.",
+                    "strongest_competing_explanation": "Capacity alone.",
+                    "what_would_change_mind": "No delta Q gain.",
+                    "failure_criterion": "dQ < 0.015.",
+                    "target_host": "gru_internal_reg",
+                    "cited_exp_ids": [cited_dev],
+                    "reuse_blueprint_id": rid,
+                    "reuse_blueprint_version": 1,
+                }
+                class _AppR:
+                    def __init__(self, p): self._p = p
+                    def chat_json(self, s_p, u_p): return ({"verdict": "approve"} if "proposal_to_critique" in u_p else self._p), {}
+                with patch.object(ResearchToolbox, "build_compact_evidence_packet", return_value={"resolvable_exp_ids": [cited_dev]}), \
+                     patch.object(ex, "run_ever_evo_trial", _trial_win):
+                    cy = run_research_cycle(st_lib, cfg_lib, _AppR(prop_r), cycle_index=idx_r, steps=1800, eval_n=64, split="dev", estimated_job_gpu_s=90.0)
+                self.assertEqual(cy["validation"]["errors"], [])
+                self.assertEqual(cy["decision"]["verdict"], "validated_specialist")
+                # Controlled reader count: candidate == 1 reader AND matched_control == 1 reader!
+                cand_g = EverEvoGraph.from_dict(cy["trial_contract"]["candidate_graph"])
+                ctrl_g = EverEvoGraph.from_dict(cy["trial_contract"]["control_graph"])
+                self.assertEqual(len(verify_graph_v1(cand_g)["live_register_nodes"]), 1)
+                self.assertEqual(len(verify_graph_v1(ctrl_g)["live_register_nodes"]), 1)
+                # Direct mode MUST have ZERO recurrent query input!
+                if rid == "bp_adapter_direct_register_reader_v1":
+                    self.assertFalse(_has_delayed_path_to_reg_read(cand_g))
+                else:
+                    self.assertTrue(_has_delayed_path_to_reg_read(cand_g))
+
+            # After validation, ALL 3 readers enter breeding & produce valid 1-reader descendants!
+            seen_after: set[str] = set()
+            def _tap_a(*a, **kw):
+                seen_after.update(b.blueprint_id for b in (kw.get("eligible_blueprints") or []))
+                return orig_mut(*a, **kw)
+            with patch("ever_evo.evolution.mutate_graph_v1", _tap_a):
+                for s_i in range(5):
+                    build_evolution_proposals(st_lib, random.Random(s_i), dim=64, n_proposals=8)
+            self.assertEqual(sorted(set(reader_ids) & seen_after), sorted(reader_ids))
+            # Direct descendant via replace_register_adapter preserves 1 reader & zero recurrent query input!
+            bp_dir = BlueprintSpec.from_dict(st_lib.get_blueprint("bp_adapter_direct_register_reader_v1", 1)["spec"])
+            desc_dir = replace_register_adapter(make_internal_register_recurrent_host("hilbert_internal_reg", dim=64), bp_dir)
+            self.assertTrue(verify_graph_v1(desc_dir)["valid"])
+            self.assertEqual(len(verify_graph_v1(desc_dir)["live_register_nodes"]), 1)
+            self.assertFalse(_has_delayed_path_to_reg_read(desc_dir))
+
+            # 5) P1-3: Persistent confirmation cursor prevents starvation under continuous overall improvement
+            #    AND reproduces the EXACT same confirmation sequence across restart!
+            self.assertNotIn("retrieval", CONFIRMATION_NICHE_RING)
+            def _run_cursor_campaign(tag: str, *, split_at: int | None = None):
+                cfg_c = EverEvoConfig(workspace_dir=str(td / f"cur_{tag}"), journal_mode="offline_demo", hardware=HARDWARE_PRESETS["h200_4gpu_shared"])
+                st_c = EverEvoStore(cfg_c.db_path(), journal_mode="offline_demo")
+                def _inc_trial(g, **kw):
+                    proto = {
+                        "split": kw["split"], "steps": kw["steps"], "batch_size": kw["batch_size"],
+                        "seed_offset": kw["seed_offset"], "arena_mix": kw["arena_mix"], "eval_n": kw["eval_n"],
+                        "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION, "stream_hash": f"sh_{kw['seed']}",
+                    }
+                    is_mh = "_r001_p00_" in kw["exp_id"]
+                    rd_n = int(kw["exp_id"].split("_r")[1][:3]) if "_r" in kw["exp_id"] else 1
+                    q = 0.36 if is_mh else (0.40 + rd_n * 0.005)
+                    return {
+                        "exp_id": kw["exp_id"], "canonical_hash": g.canonical_hash, "seed": kw["seed"],
+                        "arch_id": f"EE_{g.canonical_hash[:12]}", "role": kw["role"], "seconds": 5.0, "stable": True,
+                        "protocol": proto,
+                        "metrics": {
+                            "quality_q": q, "evo8_legacy_overall": 0.42, "knowledge_mean": 0.59 if is_mh else 0.35,
+                            "world_swap_probe": {"both_correct_frac": 0.76 if is_mh else 0.90},
+                            "hop2_cf_probe": real_probe if is_mh else {},
+                            "reg_telemetry": {"bytes_read_per_tok": 8832.0, "reads_per_eval_pos": 1.0},
+                        },
+                        "cost": {"parameters": 95_000, "total_state_floats": 256, "tokens_per_second": 150_000.0, "batch1_decode_ms_per_tok": 2.0},
+                    }
+                with patch.object(ex, "run_ever_evo_trial", _inc_trial):
+                    if split_at is None:
+                        run_continuous_campaign(st_c, cfg_c, max_rounds=7, steps=1800, batch_size=128, eval_n=64, dim=128, split="dev", device_str="cuda", allow_simulated_devices=True, enable_ai_review=False)
+                    else:
+                        run_continuous_campaign(st_c, cfg_c, max_rounds=split_at, steps=1800, batch_size=128, eval_n=64, dim=128, split="dev", device_str="cuda", allow_simulated_devices=True, enable_ai_review=False)
+                        run_continuous_campaign(st_c, cfg_c, max_rounds=7 - split_at, steps=1800, batch_size=128, eval_n=64, dim=128, split="dev", device_str="cuda", allow_simulated_devices=True, enable_ai_review=False)
+                a_c = build_measured_population_archive(st_c)
+                mh_c = a_c["niches"]["multihop_retrieval"][0]
+                choices = [j["payload"]["origin"] for j in st_c.list_jobs() if j["payload"].get("role") == "multiseed_confirmation"]
+                return mh_c["seeds"], choices, st_c.get_kv("confirm_niche_cursor")
+
+            seeds_clean, choices_clean, cur_clean = _run_cursor_campaign("clean")
+            seeds_res, choices_res, cur_res = _run_cursor_campaign("resumed", split_at=2)
+            self.assertEqual(seeds_clean, [6101, 6102])
+            self.assertEqual(choices_clean[0], "confirm_r2:overall")
+            self.assertEqual(choices_clean[1], "confirm_r3:multihop_retrieval")
+            self.assertEqual((seeds_clean, choices_clean, cur_clean), (seeds_res, choices_res, cur_res))
         finally:
             shutil.rmtree(td, ignore_errors=True)
 

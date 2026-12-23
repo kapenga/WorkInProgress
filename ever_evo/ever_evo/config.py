@@ -186,6 +186,158 @@ def verify_protocol_consistency(
     }
 
 
+def _parse_unit_prob(raw: Any) -> tuple[bool, float | None]:
+    if isinstance(raw, bool) or raw is None:
+        return False, None
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return False, None
+    if not (v == v) or abs(v) == float("inf") or v < 0.0 or v > 1.0:
+        return False, None
+    return True, v
+
+
+def extract_hop2_cf_scores(probe: dict[str, Any] | None) -> dict[str, Any]:
+    """Single validated extractor for Evo10 / Ever_Evo two-hop counterfactual probe results.
+
+    Supports:
+      - Primary stock evaluator nested schema (`evo_v10_worker.eval_second_hop_counterfactual_v10`):
+            `probe["hop1_only_cf"]["both_correct_frac"]` and `probe["hop2_only_cf"]["both_correct_frac"]`
+      - Explicitly identified legacy flat schema:
+            `probe["hop1_cf_both_correct_frac"]` and `probe["hop2_cf_both_correct_frac"]`
+
+    Strictly separates `missing`, `invalid`, and `conflict` from true `0.0`!
+    """
+    if not isinstance(probe, dict) or not probe:
+        return {
+            "valid": False,
+            "status": "missing",
+            "source": "none",
+            "hop1_cf_both": None,
+            "hop2_cf_both": None,
+            "hop1_n_pairs": 0,
+            "hop2_n_pairs": 0,
+            "error": "",
+        }
+
+    h1_nested_obj = probe.get("hop1_only_cf")
+    h2_nested_obj = probe.get("hop2_only_cf")
+    has_nested_any = isinstance(h1_nested_obj, dict) or isinstance(h2_nested_obj, dict)
+    has_flat_any = ("hop1_cf_both_correct_frac" in probe) or ("hop2_cf_both_correct_frac" in probe)
+
+    if not has_nested_any and not has_flat_any:
+        return {
+            "valid": False,
+            "status": "missing",
+            "source": "none",
+            "hop1_cf_both": None,
+            "hop2_cf_both": None,
+            "hop1_n_pairs": 0,
+            "hop2_n_pairs": 0,
+            "error": "",
+        }
+
+    nested_vals: tuple[float, float] | None = None
+    h1_pairs = 0
+    h2_pairs = 0
+    if has_nested_any:
+        if not (isinstance(h1_nested_obj, dict) and isinstance(h2_nested_obj, dict)):
+            return {
+                "valid": False,
+                "status": "invalid",
+                "source": "nested",
+                "hop1_cf_both": None,
+                "hop2_cf_both": None,
+                "hop1_n_pairs": 0,
+                "hop2_n_pairs": 0,
+                "error": "incomplete_nested_hop2_cf_probe",
+            }
+        ok1, v1 = _parse_unit_prob(h1_nested_obj.get("both_correct_frac"))
+        ok2, v2 = _parse_unit_prob(h2_nested_obj.get("both_correct_frac"))
+        if not (ok1 and ok2 and v1 is not None and v2 is not None):
+            return {
+                "valid": False,
+                "status": "invalid",
+                "source": "nested",
+                "hop1_cf_both": None,
+                "hop2_cf_both": None,
+                "hop1_n_pairs": 0,
+                "hop2_n_pairs": 0,
+                "error": "nonfinite_or_out_of_range_nested_hop2_cf",
+            }
+        nested_vals = (v1, v2)
+        try:
+            h1_pairs = int(h1_nested_obj.get("n_pairs", 0) or 0)
+            h2_pairs = int(h2_nested_obj.get("n_pairs", 0) or 0)
+        except (TypeError, ValueError):
+            h1_pairs, h2_pairs = 0, 0
+
+    flat_vals: tuple[float, float] | None = None
+    if has_flat_any:
+        ok1f, v1f = _parse_unit_prob(probe.get("hop1_cf_both_correct_frac"))
+        ok2f, v2f = _parse_unit_prob(probe.get("hop2_cf_both_correct_frac"))
+        if not (ok1f and ok2f and v1f is not None and v2f is not None):
+            return {
+                "valid": False,
+                "status": "invalid",
+                "source": "legacy_flat",
+                "hop1_cf_both": None,
+                "hop2_cf_both": None,
+                "hop1_n_pairs": h1_pairs,
+                "hop2_n_pairs": h2_pairs,
+                "error": "nonfinite_or_out_of_range_legacy_flat_hop2_cf",
+            }
+        flat_vals = (v1f, v2f)
+
+    if nested_vals is not None and flat_vals is not None:
+        if abs(nested_vals[0] - flat_vals[0]) > 1e-6 or abs(nested_vals[1] - flat_vals[1]) > 1e-6:
+            return {
+                "valid": False,
+                "status": "conflict",
+                "source": "nested_and_legacy_flat",
+                "hop1_cf_both": None,
+                "hop2_cf_both": None,
+                "hop1_n_pairs": h1_pairs,
+                "hop2_n_pairs": h2_pairs,
+                "error": f"nested_vs_flat_conflict:nested={nested_vals}!=flat={flat_vals}",
+            }
+        return {
+            "valid": True,
+            "status": "ok_nested",
+            "source": "nested",
+            "hop1_cf_both": round(nested_vals[0], 6),
+            "hop2_cf_both": round(nested_vals[1], 6),
+            "hop1_n_pairs": h1_pairs,
+            "hop2_n_pairs": h2_pairs,
+            "error": "",
+        }
+
+    if nested_vals is not None:
+        return {
+            "valid": True,
+            "status": "ok_nested",
+            "source": "nested",
+            "hop1_cf_both": round(nested_vals[0], 6),
+            "hop2_cf_both": round(nested_vals[1], 6),
+            "hop1_n_pairs": h1_pairs,
+            "hop2_n_pairs": h2_pairs,
+            "error": "",
+        }
+
+    assert flat_vals is not None
+    return {
+        "valid": True,
+        "status": "ok_legacy_flat",
+        "source": "legacy_flat",
+        "hop1_cf_both": round(flat_vals[0], 6),
+        "hop2_cf_both": round(flat_vals[1], 6),
+        "hop1_n_pairs": h1_pairs,
+        "hop2_n_pairs": h2_pairs,
+        "error": "",
+    }
+
+
 def _ranges_overlap(a0: int, a1: int, b0: int, b1: int) -> bool:
     return max(int(a0), int(b0)) < min(int(a1), int(b1))
 

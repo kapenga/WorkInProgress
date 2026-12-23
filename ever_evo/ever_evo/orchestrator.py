@@ -1481,9 +1481,11 @@ def run_continuous_campaign(
         archive = build_measured_population_archive(
             store, policy=eff_cfg.campaign, eligible_for_breeding_only=True, target_protocol_fingerprint=target_pf
         )
+        confirm_cursor = int(store.get_kv("confirm_niche_cursor", 0) or 0)
         confirm_cands = select_multiseed_confirmation_candidates(
             archive, target_seeds=eff_cfg.default_seeds, max_promote=1,
             store=store, arena_mix=eff_cfg.arena_mix, default_seed_offset=seed_off,
+            start_cursor=confirm_cursor,
         )
 
         # 3) Generate genuinely evolving proposals (avoid both stable AND known-unstable hashes!)
@@ -1580,6 +1582,7 @@ def run_continuous_campaign(
                     "eval_contract_sha256": ev_sig,
                     "allow_duplicate_eval": False,
                     "strategy": "multiseed_confirmation",
+                    "next_confirm_cursor": int(cc["next_cursor"]),
                     "payload": {
                         "exp_id": f"ee:{jid}",
                         "host_id": ent["host_id"],
@@ -1642,9 +1645,13 @@ def run_continuous_campaign(
         # Prepare atomic round commit: charges + jobs + optional queued review cycle + review_plan + counts + RNG + manifest!
         src_counts = dict(store.get_kv("proposal_source_counts", {}) or {})
         next_src_counts = dict(src_counts)
+        funded_confirm_cursors: list[int] = []
         for bj in active_jobs:
             st_k = str(bj["strategy"])
             next_src_counts[st_k] = int(next_src_counts.get(st_k, 0)) + 1
+            if st_k == "multiseed_confirmation" and "next_confirm_cursor" in bj:
+                funded_confirm_cursors.append(int(bj["next_confirm_cursor"]))
+        next_confirm_cursor = funded_confirm_cursors[-1] if funded_confirm_cursors else None
         next_rng_blob = {"seed": base_seed, "next_round": rd + 1, "py_state": _serialize_rng_state(rng)}
         round_manifest = {
             "round": rd,
@@ -1652,6 +1659,7 @@ def run_continuous_campaign(
             "job_ids": [bj["job_id"] for bj in active_jobs],
             "canonical_hashes": [bj["payload"]["graph"]["canonical_hash"] for bj in active_jobs],
             "review_plan": round_review_plan,
+            "confirm_niche_cursor_after": next_confirm_cursor if next_confirm_cursor is not None else confirm_cursor,
         }
 
         enqueued_ids: list[str] = []
@@ -1679,6 +1687,8 @@ def run_continuous_campaign(
                         evidence_snapshot=round_review_pkt,
                         _conn=conn,
                     )
+                if next_confirm_cursor is not None:
+                    store.set_kv("confirm_niche_cursor", int(next_confirm_cursor), _conn=conn)
                 store.set_kv(f"round_review_plan_r{rd:03d}", round_review_plan, _conn=conn)
                 store.set_kv("proposal_source_counts", next_src_counts, _conn=conn)
                 store.set_kv("rng_state", next_rng_blob, _conn=conn)

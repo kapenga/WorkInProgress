@@ -622,6 +622,108 @@ def duplicate_component(graph: EverEvoGraph, node_idx: int) -> EverEvoGraph:
     )
 
 
+def blueprint_contains_reg_read(bp: BlueprintSpec | dict[str, Any]) -> bool:
+    """True iff a blueprint's constituent graph contains an executable associative `reg_read` node."""
+    cg = (bp.constituent_graph if isinstance(bp, BlueprintSpec) else (bp.get("constituent_graph") or {})) or {}
+    return any(str(n.get("op", "")) == "reg_read" for n in (cg.get("nodes") or []))
+
+
+def blueprint_contains_vreg_read(bp: BlueprintSpec | dict[str, Any]) -> bool:
+    """True iff a blueprint's constituent graph contains an unwired `vreg_read` backend node."""
+    cg = (bp.constituent_graph if isinstance(bp, BlueprintSpec) else (bp.get("constituent_graph") or {})) or {}
+    return any(str(n.get("op", "")) == "vreg_read" for n in (cg.get("nodes") or []))
+
+
+def replace_register_adapter(
+    graph: EverEvoGraph,
+    adapter_bp: BlueprintSpec,
+    *,
+    as_composite: bool = True,
+) -> EverEvoGraph:
+    """Replace an existing internal register reader node in-place with a compatible reader `adapter_bp`.
+
+    Guarantees:
+      - Controls the exact number of register readers (replaces the existing 1 reader rather than
+        stacking a second reader onto a host that already reads memory!).
+      - Enforces direct-mode purity: when `adapter_bp` specifies `direct_token_only_query=True`
+        (e.g. `DirectRegisterReader`), removes delayed recurrent feedback edges entering the query
+        stem feeding the reader AND any delayed edges directly into the reader so NO delayed state
+        can contaminate token-driven addressing!
+    """
+    nodes = list(graph.nodes)
+    edges = list(graph.edges)
+    out_idx = len(nodes) - 1
+
+    def _node_is_reader(nd: GraphNodeV1) -> bool:
+        if nd.op == "reg_read":
+            return True
+        if nd.op == "component" and isinstance(nd.component_spec, dict):
+            return any(str(sn.get("op", "")) == "reg_read" for sn in (nd.component_spec.get("nodes") or []))
+        return False
+
+    reader_idxs = [i for i in range(1, out_idx) if _node_is_reader(nodes[i])]
+    if not reader_idxs:
+        # No existing reader in graph -> fall back to clean insertion at internal stem -> post-node
+        a_src = 1 if out_idx > 2 else 0
+        a_dst = (out_idx - 1) if out_idx > 2 else out_idx
+        return insert_component(graph, adapter_bp, attach_src=a_src, attach_dst=a_dst, as_composite=as_composite)
+
+    target_idx = reader_idxs[0]
+    out_dim = int(adapter_bp.output_ports[0].dim) if adapter_bp.output_ports else int(nodes[target_idx].dim)
+    nodes[target_idx] = GraphNodeV1(
+        dim=out_dim,
+        op="component",
+        bound="none",
+        init_mode=adapter_bp.init_policy,
+        component_id=adapter_bp.blueprint_id,
+        component_version=adapter_bp.version,
+        component_spec=copy.deepcopy(adapter_bp.constituent_graph),
+    )
+
+    is_direct_only = bool(
+        (adapter_bp.delay_semantics or {}).get("direct_token_only_query", False)
+        or adapter_bp.blueprint_id == "bp_adapter_direct_register_reader_v1"
+    )
+    # Identify zero-delay query stem nodes feeding `target_idx` (excluding input node 0)
+    query_stems = {
+        e.src for e in edges
+        if e.dst == target_idx and e.delay == 0 and 0 < e.src < out_idx and e.src != target_idx
+    }
+
+    fixed_edges: list[GraphEdgeV1] = []
+    for e in edges:
+        if is_direct_only:
+            # Direct mode: strip delayed feedback into the reader OR into its query stem!
+            if e.dst == target_idx and e.delay >= 1:
+                continue
+            if e.dst in query_stems and e.delay >= 1:
+                continue
+        et = e.etype
+        if (e.src == target_idx or e.dst == target_idx) and nodes[e.src].dim != nodes[e.dst].dim:
+            et = "linear"
+        port = 0 if e.dst == target_idx else e.port
+        fixed_edges.append(GraphEdgeV1(e.src, e.dst, e.delay, et, port))
+
+    res = EverEvoGraph(
+        nodes=tuple(nodes),
+        edges=tuple(fixed_edges),
+        schema_version=graph.schema_version,
+        name=f"{graph.name}_radp({adapter_bp.blueprint_id})",
+        parent_ids=(graph.canonical_hash,),
+        root_founders=graph.root_founders,
+        is_access_disabled_control=graph.is_access_disabled_control,
+        is_historical_control=False,
+        metadata={
+            **graph.metadata,
+            "replaced_register_node": target_idx,
+            "reader_blueprint_id": adapter_bp.blueprint_id,
+            "reader_blueprint_version": adapter_bp.version,
+            "direct_token_only_query": is_direct_only,
+        },
+    )
+    return res if as_composite else expand_component(res, target_idx)[0]
+
+
 def replace_component(graph: EverEvoGraph, node_idx: int, new_blueprint: BlueprintSpec) -> EverEvoGraph:
     """Replace an internal node with another blueprint, reconciling shape rules via linear edges where needed."""
     nodes = list(graph.nodes)
@@ -1613,8 +1715,8 @@ def build_seed_blueprint_library(dim: int = 128) -> list[BlueprintSpec]:
                 {"src": 5, "dst": 6, "delay": 0, "etype": "direct", "port": 0},
             ],
         },
-        parentage={"source_arch_ids": ["yardstick_evo5_gen27"], "parent_blueprints": [], "weights_inherited": False},
-        evidence_ids=["yardstick_evo5_gen27"],
+        parentage={"source_arch_ids": ["yardstick_evo5_gen27"], "parent_blueprints": [], "weights_inherited": False, "design_provenance": ["yardstick_evo5_gen27"]},
+        evidence_ids=[],
         cost={"state_floats": d, "register_backend": "none", "bytes_per_read": 0},
         validation_status="established",
         approximation_note=(
@@ -1784,8 +1886,8 @@ def build_seed_blueprint_library(dim: int = 128) -> list[BlueprintSpec]:
                 {"src": 1, "dst": 1, "delay": 1, "etype": "direct", "port": 0},
             ],
         },
-        parentage={"source_arch_ids": ["evo10:tok+st/rec_upd/R1/W4/D128"], "parent_blueprints": [], "weights_inherited": False},
-        evidence_ids=["evo10:gate0_v3_balanced_rtx5000"],
+        parentage={"source_arch_ids": ["evo10:tok+st/rec_upd/R1/W4/D128"], "parent_blueprints": [], "weights_inherited": False, "design_provenance": ["evo10:gate0_v3_balanced_rtx5000"]},
+        evidence_ids=[],
         cost={"state_floats": d, "register_backend": "associative_bsp_4mb", "bytes_per_read": 8832},
         validation_status="experimental",
         approximation_note=(
@@ -1812,8 +1914,8 @@ def build_seed_blueprint_library(dim: int = 128) -> list[BlueprintSpec]:
             "nodes": [{"dim": 256, "op": "vreg_read", "bound": "rmsnorm", "init_mode": "zeros", "use_pub_bus": False}],
             "edges": [],
         },
-        parentage={"source_arch_ids": ["evo10:vreg_decomp_pubkey_page_G1"], "parent_blueprints": [], "weights_inherited": False},
-        evidence_ids=["evo10:vreg_decomp_struct_rtx5000"],
+        parentage={"source_arch_ids": ["evo10:vreg_decomp_pubkey_page_G1"], "parent_blueprints": [], "weights_inherited": False, "design_provenance": ["evo10:vreg_decomp_struct_rtx5000"]},
+        evidence_ids=[],
         cost={
             "state_floats": 0,
             "register_backend": "vector_table_4mb_experimental",
@@ -1839,7 +1941,7 @@ def build_seed_blueprint_library(dim: int = 128) -> list[BlueprintSpec]:
         input_ports=[PortSpec("tok_query_in", d, "query")],
         output_ports=[PortSpec("val_out", d, "value")],
         shape_rules={"conversion": "linear_proj", "supported_dims": [64, 96, 128, 192, 256], "evo10_reference_dim": 128},
-        delay_semantics={"max_internal_delay": 0, "has_internal_feedback_cycle": False, "state_floats": 0},
+        delay_semantics={"max_internal_delay": 0, "has_internal_feedback_cycle": False, "state_floats": 0, "direct_token_only_query": True},
         init_policy="zeros",
         permitted_mutations=["scale_dim", "toggle_pub_bus", "change_bound", "expand_internals"],
         constituent_graph={
@@ -1857,8 +1959,9 @@ def build_seed_blueprint_library(dim: int = 128) -> list[BlueprintSpec]:
             "source_arch_ids": ["evo10:IF10_tok_rec_R1_W4_D128_e5ebac2d", "evo10:IF10_tok_rec_R1_W4_D128_6803ddb1"],
             "parent_blueprints": [],
             "weights_inherited": False,
+            "design_provenance": ["evo10:h200_evo10_interface_v3:direct_specialist"],
         },
-        evidence_ids=["evo10:h200_evo10_interface_v3:direct_specialist"],
+        evidence_ids=[],
         cost={"state_floats": 0, "register_backend": "associative_bsp_4mb", "bytes_per_read": 8824},
         validation_status="experimental",
         approximation_note=(
@@ -1917,8 +2020,9 @@ def build_seed_blueprint_library(dim: int = 128) -> list[BlueprintSpec]:
             "source_arch_ids": ["evo10:host_evo5_gen27:tok+st/rec_upd/R1/W4/D192", "evo10:host_evo8_d17194ce:tok+st/rec_upd/R1/W4/D128"],
             "parent_blueprints": [],
             "weights_inherited": False,
+            "design_provenance": ["evo10:h200_evo10_interface_v3:state_aware_d192"],
         },
-        evidence_ids=["evo10:h200_evo10_interface_v3:state_aware_d192"],
+        evidence_ids=[],
         cost={"state_floats": d, "register_backend": "associative_bsp_4mb", "bytes_per_read": 8832},
         validation_status="experimental",
         approximation_note=(
@@ -1977,8 +2081,9 @@ def build_seed_blueprint_library(dim: int = 128) -> list[BlueprintSpec]:
             "source_arch_ids": ["evo10:d17194ce_causal_feedback_probe", "evo10:host_evo5_gen27:tok+st/rec_upd/R1/W4/D192"],
             "parent_blueprints": ["bp_adapter_direct_register_reader_v1", "bp_adapter_recurrent_register_reader_v1"],
             "weights_inherited": False,
+            "design_provenance": ["docs/ever_evo/evidence/feedback_probe_d17194ce_1800_rtx5000.json"],
         },
-        evidence_ids=["ever_evo:feedback_probe_d17194ce_1800_rtx5000"],
+        evidence_ids=[],
         cost={"state_floats": d, "register_backend": "associative_bsp_4mb", "bytes_per_read": 8832},
         validation_status="experimental",
         approximation_note=(

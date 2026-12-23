@@ -42,9 +42,11 @@ from ever_evo.graph_ir import (
     CompiledEverEvoModel,
     EverEvoGraph,
     PortSpec,
+    blueprint_contains_reg_read,
     bypass_component,
     insert_component,
     make_internal_register_recurrent_host,
+    replace_register_adapter,
     verify_graph_v1,
 )
 from ever_evo.miner import (
@@ -415,8 +417,9 @@ class ResearchToolbox:
                 "quality_q": round(float(e.get("quality_q", 0.0)), 4),
                 "knowledge_mean": round(float(e.get("knowledge_mean", 0.0)), 4),
                 "direct_swap_both": round(float(e.get("swap_both", 0.0)), 4),
-                "hop1_cf_both": round(float(e.get("hop1_cf_both", 0.0)), 4),
-                "hop2_cf_both": round(float(e.get("hop2_cf_both", 0.0)), 4),
+                "hop1_cf_both": round(float(e["hop1_cf_both"]), 4) if e.get("hop1_cf_both") is not None else None,
+                "hop2_cf_both": round(float(e["hop2_cf_both"]), 4) if e.get("hop2_cf_both") is not None else None,
+                "hop2_cf_status": str(e.get("hop2_cf_status", "missing")),
                 "multihop_balanced": round(float(e.get("multihop_balanced", 0.0)), 4),
                 "bytes_read_per_tok": round(float(e.get("bytes_read_per_tok", 0.0)), 1),
                 "reads_per_eval_pos": round(float(e.get("reads_per_eval_pos", 0.0)), 3),
@@ -444,53 +447,33 @@ class ResearchToolbox:
                         **_compact_niche_entry(e),
                     })
 
-        # Direct vs multi-hop trade-offs & causal query-state interventions from Ever_Evo & imported Evo10 dev records
+        # Direct vs multi-hop trade-offs derived from the EXACT SAME protocol-separated, seed-deduplicated
+        # Evo10 dev aggregator (`aggregate_evo10_dev_records`) used during archive import!
+        from ever_evo.importers import aggregate_evo10_dev_records
+
         evo10_rows = self.store.query_experiments(
             source_version="evo10", stable_only=True, include_fixtures=False, include_sealed_holdouts=False
         )
-        evo10_by_host: dict[str, dict[str, Any]] = {}
+        evo10_agg = aggregate_evo10_dev_records(evo10_rows)
+        evo10_by_host = evo10_agg["by_host"]
         causal_interventions_summary: list[dict[str, Any]] = []
         for r in evo10_rows:
             if r.get("mode") != "learned_access":
                 continue
-            hid = str(r.get("host_id") or "")
             m = r.get("metrics") or {}
-            sw = float((m.get("world_swap_probe") or {}).get("both_correct_frac", 0.0))
-            h1 = float((m.get("hop2_cf_probe") or {}).get("hop1_cf_both_correct_frac", 0.0))
-            h2 = float((m.get("hop2_cf_probe") or {}).get("hop2_cf_both_correct_frac", 0.0))
-            b_tok = float((m.get("reg_telemetry") or {}).get("bytes_read_per_tok", 0.0))
-            rfreq = float((m.get("reg_telemetry") or {}).get("reads_per_eval_pos", 0.0))
-            rec_item = {
-                "exp_id": r["exp_id"],
-                "arch_id": r["arch_id"],
-                "quality_q": round(float(m.get("quality_q", 0.0)), 4),
-                "knowledge_mean": round(float(m.get("knowledge_mean", 0.0)), 4),
-                "direct_swap_both": round(sw, 4),
-                "hop1_cf_both": round(h1, 4),
-                "hop2_cf_both": round(h2, 4),
-                "bytes_read_per_tok": round(b_tok, 1),
-                "reads_per_eval_pos": round(rfreq, 3),
-                "interface": (r.get("genome") or {}).get("interface"),
-            }
-            hb = evo10_by_host.setdefault(hid, {"best_direct": None, "best_multihop": None})
-            if hb["best_direct"] is None or sw > hb["best_direct"]["direct_swap_both"]:
-                hb["best_direct"] = rec_item
-            if (h1 + h2) > 0.0 and (
-                hb["best_multihop"] is None
-                or (min(h1, h2) + 0.5 * (h1 + h2)) > (min(hb["best_multihop"]["hop1_cf_both"], hb["best_multihop"]["hop2_cf_both"]) + 0.5 * (hb["best_multihop"]["hop1_cf_both"] + hb["best_multihop"]["hop2_cf_both"]))
-            ):
-                hb["best_multihop"] = rec_item
             q_iv = (m.get("query_state_interventions") or (m.get("memory_probe") or {}).get("query_state_interventions"))
             if isinstance(q_iv, dict) and q_iv:
-                causal_interventions_summary.append({"exp_id": r["exp_id"], "host_id": hid, "interventions": q_iv})
+                causal_interventions_summary.append({"exp_id": r["exp_id"], "host_id": str(r.get("host_id") or ""), "interventions": q_iv})
 
         for hb in evo10_by_host.values():
             for slot_k in ("best_direct", "best_multihop"):
                 it = hb.get(slot_k)
-                if it and it["exp_id"] not in resolvable_ids:
-                    resolvable_ids.append(it["exp_id"])
+                if it:
+                    for eid in (it.get("exp_ids") or [])[:2]:
+                        if eid not in resolvable_ids:
+                            resolvable_ids.append(eid)
 
-        # Also surface any persisted query-state zeroing/shuffling causal probes recorded in DB kv_state or Ever_Evo rows
+        # Also surface any explicitly attached query-state zeroing/shuffling causal probes
         stored_probes = self.store.get_kv("causal_feedback_probes", None)
         if isinstance(stored_probes, list):
             for sp in stored_probes[-4:]:
@@ -503,6 +486,7 @@ class ResearchToolbox:
                 if r["exp_id"] not in resolvable_ids:
                     resolvable_ids.append(r["exp_id"])
 
+        q_iv_status = "measured" if causal_interventions_summary else "unmeasured"
         retrieval_and_specialist_evidence = {
             "specialist_niches": specialist_niches_summary,
             "overlooked_by_generalist": overlooked_by_generalist[:6],
@@ -510,9 +494,21 @@ class ResearchToolbox:
                 "ever_evo_best_direct": specialist_niches_summary.get("direct_retrieval", [])[:1],
                 "ever_evo_best_multihop": specialist_niches_summary.get("multihop_retrieval", [])[:1],
                 "evo10_dev_by_host": evo10_by_host,
+                "evo10_long_retrain_observations": evo10_agg["long_retrain_observations"][:4],
             },
+            "query_state_causal_interventions_status": q_iv_status,
             "query_state_causal_interventions": causal_interventions_summary[:6],
-            "evo10_dev_recovered_interfaces": self.store.get_kv("evo10_dev_recovered_interfaces", None),
+            "query_state_causal_interventions_note": (
+                "Explicitly sourced query-only causal intervention probes attached."
+                if q_iv_status == "measured"
+                else "Unmeasured in current workspace; attach a verified probe-feedback artifact before drawing causal query-state conclusions."
+            ),
+            "evo10_dev_recovered_interfaces": {
+                "top_direct_specialists": evo10_agg["top_direct_specialists"][:4],
+                "top_multihop_specialists": evo10_agg["top_multihop_specialists"][:4],
+                "long_retrain_observations": evo10_agg["long_retrain_observations"][:4],
+            } if (evo10_agg["primary_aggregates"] or evo10_agg["long_retrain_observations"]) else self.store.get_kv("evo10_dev_recovered_interfaces", None),
+            "hop2_cf_schema_issues": evo10_agg["hop2_cf_schema_issues"][:8],
         }
 
         raw_anc = mined.get("top10_ancestry_audit") or {}
@@ -1136,11 +1132,16 @@ def validate_research_proposal(
                 else:
                     errors.append(f"duplicate proposal rejected: canonical_hash={bp_spec.canonical_hash[:12]} already exists in hypotheses")
 
-            # Verify inserting blueprint into target host compiles, passes FULL expanded verification, AND fits max_params!
+            # Verify attaching blueprint into target host compiles, passes FULL expanded verification, AND fits max_params!
+            # Register-reader `adapter` blueprints replace the host's single `reg_read` in-place (controlling exact
+            # 1-vs-1 reader count & enforcing zero recurrent query input on DirectRegisterReader!).
             if not errors:
                 try:
                     host_g = make_internal_register_recurrent_host(target_host, dim=target_dim)
-                    compiled_candidate_graph = insert_component(host_g, bp_spec, attach_src=1, attach_dst=4, as_composite=True)
+                    if bp_spec.kind == "adapter" and blueprint_contains_reg_read(bp_spec):
+                        compiled_candidate_graph = replace_register_adapter(host_g, bp_spec, as_composite=True)
+                    else:
+                        compiled_candidate_graph = insert_component(host_g, bp_spec, attach_src=1, attach_dst=4, as_composite=True)
                     v_rep = verify_graph_v1(compiled_candidate_graph, policy=campaign_policy)
                     if not v_rep["valid"]:
                         errors.append(f"defective candidate graph rejected: {v_rep['errors']}")

@@ -28,6 +28,7 @@ from ever_evo.config import (
     LEGACY_QUARANTINED_PROTOCOL_VERSION,
     CampaignPolicy,
     canonical_sha256,
+    extract_hop2_cf_scores,
     protocol_fingerprint_from_dict,
 )
 from ever_evo.db import EverEvoStore
@@ -42,6 +43,8 @@ from ever_evo.graph_ir import (
     GraphEdgeV1,
     GraphNodeV1,
     PortSpec,
+    blueprint_contains_reg_read,
+    blueprint_contains_vreg_read,
     build_seed_blueprint_library,
     bypass_component,
     duplicate_component,
@@ -50,6 +53,7 @@ from ever_evo.graph_ir import (
     insert_component,
     make_internal_register_recurrent_host,
     max_port_for_op_v1,
+    replace_register_adapter,
     rewire_edge,
     verify_graph_v1,
 )
@@ -185,8 +189,15 @@ def build_measured_population_archive(
         q_vals = [float(r["metrics"].get("quality_q", 0.0)) for r in st]
         leg_vals = [float(r["metrics"].get("evo8_legacy_overall", 0.0)) for r in st]
         swap_vals = [float((r["metrics"].get("world_swap_probe") or {}).get("both_correct_frac", 0.0)) for r in st]
-        hop1_vals = [float((r["metrics"].get("hop2_cf_probe") or {}).get("hop1_cf_both_correct_frac", 0.0)) for r in st]
-        hop2_vals = [float((r["metrics"].get("hop2_cf_probe") or {}).get("hop2_cf_both_correct_frac", 0.0)) for r in st]
+        hop1_valid: list[float] = []
+        hop2_valid: list[float] = []
+        hop_statuses: set[str] = set()
+        for r in st:
+            ex_h = extract_hop2_cf_scores((r.get("metrics") or {}).get("hop2_cf_probe"))
+            hop_statuses.add(ex_h["status"])
+            if ex_h["valid"] and ex_h["hop1_cf_both"] is not None and ex_h["hop2_cf_both"] is not None:
+                hop1_valid.append(float(ex_h["hop1_cf_both"]))
+                hop2_valid.append(float(ex_h["hop2_cf_both"]))
         know_vals = [float(r["metrics"].get("knowledge_mean", 0.0)) for r in st]
         know_min_vals = [
             min((float(v) for v in (r["metrics"].get("knowledge_task_scores") or {}).values()), default=float(r["metrics"].get("knowledge_mean", 0.0)))
@@ -200,21 +211,40 @@ def build_measured_population_archive(
         p_vals = [float(r["cost"].get("parameters", 0.0)) for r in st]
 
         swap_m = float(statistics.mean(swap_vals)) if swap_vals else 0.0
-        h1_m = float(statistics.mean(hop1_vals)) if hop1_vals else 0.0
-        h2_m = float(statistics.mean(hop2_vals)) if hop2_vals else 0.0
-        hm_mh = (2.0 * h1_m * h2_m / (h1_m + h2_m)) if (h1_m + h2_m) > 1e-9 else 0.0
-        mh_bal = 0.7 * hm_mh + 0.3 * (0.5 * (h1_m + h2_m))
+        if hop1_valid and len(hop1_valid) == len(st):
+            h1_m: float | None = float(statistics.mean(hop1_valid))
+            h2_m: float | None = float(statistics.mean(hop2_valid))
+            hm_mh = (2.0 * h1_m * h2_m / (h1_m + h2_m)) if (h1_m + h2_m) > 1e-9 else 0.0
+            mh_bal = 0.7 * hm_mh + 0.3 * (0.5 * (h1_m + h2_m))
+            hop2_cf_status = "measured"
+        elif any(s in ("invalid", "conflict") for s in hop_statuses):
+            h1_m, h2_m, mh_bal, hop2_cf_status = None, None, 0.0, "invalid_or_conflict"
+        elif hop1_valid:
+            h1_m = float(statistics.mean(hop1_valid))
+            h2_m = float(statistics.mean(hop2_valid))
+            hm_mh = (2.0 * h1_m * h2_m / (h1_m + h2_m)) if (h1_m + h2_m) > 1e-9 else 0.0
+            mh_bal = 0.7 * hm_mh + 0.3 * (0.5 * (h1_m + h2_m))
+            hop2_cf_status = "partial"
+        else:
+            h1_m, h2_m, mh_bal, hop2_cf_status = None, None, 0.0, "missing"
+
         know_m = float(statistics.mean(know_vals)) if know_vals else 0.0
         know_min_m = float(statistics.mean(know_min_vals)) if know_min_vals else 0.0
         know_gen = (0.7 * know_m + 0.3 * know_min_m) if know_m > 0.0 else 0.0
         bpt_reg = float(statistics.mean(bytes_vals)) if bytes_vals else 0.0
         rfreq_m = float(statistics.mean(read_freq_vals)) if read_freq_vals else 0.0
         b1_ms_m = float(statistics.mean(b1_ms_vals)) if b1_ms_vals else 0.0
-        # Require meaningful retrieval performance BEFORE rewarding memory efficiency (prevents 0-read gaming!)
-        mem_eff_qualified = bool((swap_m >= 0.20) or (mh_bal >= 0.10) or (know_m >= 0.25))
+        # Memory efficiency STRICTLY requires BOTH positive measured register traffic/reads AND
+        # meaningful world-dependent external retrieval (direct swap BOTH or multi-hop CF BOTH)!
+        # Keeps general knowledge (`knowledge_generalist`) separate and prevents 0-read models from gaming this niche.
+        mem_eff_qualified = bool(
+            (bpt_reg > 0.0)
+            and (rfreq_m > 0.0)
+            and ((swap_m >= 0.20) or (mh_bal >= 0.10))
+        )
         if mem_eff_qualified:
             k_qual = max(know_m, 0.5 * swap_m + 0.5 * mh_bal)
-            traffic_pen = math.log2(1.0 + max(bpt_reg, 64.0) / 1024.0)
+            traffic_pen = math.log2(1.0 + bpt_reg / 1024.0)
             lat_pen = 1.0 + max(b1_ms_m, 0.1) / 5.0
             mem_eff = float(k_qual / max(1e-6, traffic_pen * lat_pen))
         else:
@@ -237,8 +267,9 @@ def build_measured_population_archive(
             "quality_q": float(statistics.mean(q_vals)) if q_vals else 0.0,
             "legacy_overall": float(statistics.mean(leg_vals)) if leg_vals else 0.0,
             "swap_both": swap_m,
-            "hop1_cf_both": h1_m,
-            "hop2_cf_both": h2_m,
+            "hop1_cf_both": round(h1_m, 6) if h1_m is not None else None,
+            "hop2_cf_both": round(h2_m, 6) if h2_m is not None else None,
+            "hop2_cf_status": hop2_cf_status,
             "multihop_balanced": round(mh_bal, 6),
             "knowledge_mean": know_m,
             "knowledge_generalist_score": round(know_gen, 6),
@@ -428,6 +459,17 @@ def select_parents_with_ancestry_cap(
     return selected
 
 
+CONFIRMATION_NICHE_RING: tuple[str, ...] = (
+    "overall",
+    "multihop_retrieval",
+    "direct_retrieval",
+    "knowledge_generalist",
+    "memory_efficiency",
+    "fast",
+    "compact_state",
+)
+
+
 def select_multiseed_confirmation_candidates(
     archive: dict[str, Any],
     *,
@@ -436,45 +478,43 @@ def select_multiseed_confirmation_candidates(
     store: EverEvoStore | None = None,
     arena_mix: str = "v5_reasoning",
     default_seed_offset: int = 0,
+    start_cursor: int = 0,
 ) -> list[dict[str, Any]]:
-    """Select promising stable partial-seed niche leaders needing unattempted seeds for comparable confirmation.
+    """Select promising stable partial-seed niche leaders needing unattempted seeds via a persistent niche ring.
 
-    Fixes v2 blocking bug:
-      - Strictly skips any architecture with ANY failed seed (`has_failed_seed == True`).
-      - Filters already-scheduled/completed/failed `eval_contract_sha256` BEFORE applying `max_promote`,
-        so an attempted or blocked top entry NEVER prevents the next eligible candidate from confirming!
-      - Binds each confirmation to the candidate's OWN discovery protocol dict.
+    Guarantees (v6):
+      - Rotates across `CONFIRMATION_NICHE_RING` (7 distinct niches, NO duplicate `retrieval` alias!)
+        starting from `start_cursor`, so even a 1-slot confirmation budget NEVER starves `multihop_retrieval`
+        or other specialists under continuous `overall` Q improvement!
+      - Skips empty, ineligible, failed-seed, or already-covered niches seamlessly and returns `next_cursor`
+        for atomic persistence with the funded confirmation job.
+      - Strictly filters attempted contracts (`include_failed=True`) BEFORE applying `max_promote`.
+      - Binds each confirmation strictly to the candidate's OWN discovery protocol dict.
     """
     req = [int(s) for s in target_seeds]
     if len(req) < 2:
         return []
+    ring_len = len(CONFIRMATION_NICHE_RING)
+    cur_pos = int(start_cursor) % ring_len
+    rotated_ring = [
+        ( (cur_pos + offset) % ring_len, CONFIRMATION_NICHE_RING[(cur_pos + offset) % ring_len] )
+        for offset in range(ring_len)
+    ]
+
     out: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
-    # Non-lexicographic round-robin across niches: inspect rank 0 of EVERY active niche BEFORE rank 1,
-    # so a strong multi-hop / knowledge-generalist / memory-efficiency specialist is guaranteed confirmation
-    # even when multiple other architectures score higher on overall Q or direct retrieval alone!
-    niche_order = (
-        "overall",
-        "multihop_retrieval",
-        "direct_retrieval",
-        "knowledge_generalist",
-        "memory_efficiency",
-        "fast",
-        "compact_state",
-        "retrieval",
-    )
-    ordered_candidates: list[tuple[str, dict[str, Any]]] = []
+    ordered_candidates: list[tuple[int, str, dict[str, Any]]] = []
     n_dict = archive.get("niches") or {}
-    max_depth = max((len(n_dict.get(nm, ())) for nm in niche_order), default=0)
+    max_depth = max((len(n_dict.get(nm, ())) for _, nm in rotated_ring), default=0)
     for rank_i in range(max_depth):
-        for nname in niche_order:
+        for ridx, nname in rotated_ring:
             nlist = n_dict.get(nname, ())
             if rank_i < len(nlist):
-                ordered_candidates.append((nname, nlist[rank_i]))
+                ordered_candidates.append((ridx, nname, nlist[rank_i]))
     for e in (archive.get("entries") or []):
-        ordered_candidates.append(("overall", e))
+        ordered_candidates.append((0, "overall", e))
 
-    for nname, e in ordered_candidates:
+    for ridx, nname, e in ordered_candidates:
         if e.get("has_failed_seed"):
             continue
         ck = (str(e["canonical_hash"]), str(e.get("protocol_fingerprint", "")))
@@ -508,6 +548,8 @@ def select_multiseed_confirmation_candidates(
                 "entry": e,
                 "missing_seeds": schedulable_missing,
                 "niche": nname,
+                "ring_index": ridx,
+                "next_cursor": (ridx + 1) % ring_len,
                 "protocol": proto,
             })
             if len(out) >= max_promote:
@@ -990,17 +1032,21 @@ def mutate_graph_v1(
 
                 elif mkind == "insert_library_bp" and eligible_blueprints and len(internal_idxs) >= 2:
                     bp = rng.choice(eligible_blueprints)
-                    # Attach between a valid internal source and a variadic target node!
-                    var_dsts = [
-                        d for d in range(2, N)
-                        if nodes[d].op not in ("component", "reg_read")
-                        and (_incoming_count(edges, d) < EXECUTABLE_MAX_ARITY_V1.get(nodes[d].op, 99))
-                    ]
-                    if not var_dsts:
-                        continue
-                    a_dst = rng.choice(var_dsts)
-                    a_src = rng.choice([s for s in range(0, a_dst) if nodes[s].op != "output"])
-                    cand = insert_component(parent, bp, attach_src=a_src, attach_dst=a_dst, as_composite=True)
+                    if bp.kind == "adapter" and blueprint_contains_reg_read(bp):
+                        # Compatible 1-reader adapter replacement (controls reader count & preserves direct-mode purity!)
+                        cand = replace_register_adapter(parent, bp, as_composite=True)
+                    else:
+                        # Attach between a valid internal source and a variadic target node!
+                        var_dsts = [
+                            d for d in range(2, N)
+                            if nodes[d].op not in ("component", "reg_read")
+                            and (_incoming_count(edges, d) < EXECUTABLE_MAX_ARITY_V1.get(nodes[d].op, 99))
+                        ]
+                        if not var_dsts:
+                            continue
+                        a_dst = rng.choice(var_dsts)
+                        a_src = rng.choice([s for s in range(0, a_dst) if nodes[s].op != "output"])
+                        cand = insert_component(parent, bp, attach_src=a_src, attach_dst=a_dst, as_composite=True)
 
                 elif mkind == "bypass_node" and len(prim_idxs) >= 3:
                     idx = rng.choice(prim_idxs)
@@ -1178,17 +1224,20 @@ def build_evolution_proposals(
         archive, rng, k=max(4, n_proposals * 2), max_founder_share=pol.max_founder_share
     )
 
-    # Eligible reusable blueprints: established + validated + observed (strictly excludes unvalidated experimental!)
+    # Eligible reusable blueprints: established + validated + observed (strictly excludes unvalidated experimental
+    # and unwired `vreg_read` backends; includes validated register `adapter` blueprints via 1-reader replacement!)
     lib_rows = store.list_blueprints(statuses=ELIGIBLE_LIBRARY_STATUSES, include_fixtures=False)
     eligible_bps = [
         BlueprintSpec.from_dict(b["spec"])
         for b in lib_rows
-        if b["kind"] in ("subgraph", "cell")
+        if b["kind"] in ("subgraph", "cell", "adapter") and not blueprint_contains_vreg_read(b["spec"])
     ]
     if not eligible_bps:
         eligible_bps = [
             b for b in build_seed_blueprint_library(dim=dim)
-            if b.kind in ("subgraph", "cell") and b.validation_status in ELIGIBLE_LIBRARY_STATUSES
+            if b.kind in ("subgraph", "cell", "adapter")
+            and b.validation_status in ELIGIBLE_LIBRARY_STATUSES
+            and not blueprint_contains_vreg_read(b)
         ]
 
     seen_hashes: set[str] = set(avoid_hashes or ())
@@ -1364,9 +1413,12 @@ def build_evolution_proposals(
 
             if rng.random() < 0.5 and eligible_bps:
                 bp = rng.choice(eligible_bps)
-                a_dst = 4 if len(base_g.nodes) > 4 and base_g.nodes[4].op not in ("component", "reg_read") else (len(base_g.nodes) - 1)
-                a_src = rng.choice([0, 1])
-                cand = insert_component(base_g, bp, attach_src=a_src, attach_dst=a_dst, as_composite=True)
+                if bp.kind == "adapter" and blueprint_contains_reg_read(bp):
+                    cand = replace_register_adapter(base_g, bp, as_composite=True)
+                else:
+                    a_dst = 4 if len(base_g.nodes) > 4 and base_g.nodes[4].op not in ("component", "reg_read") else (len(base_g.nodes) - 1)
+                    a_src = rng.choice([0, 1])
+                    cand = insert_component(base_g, bp, attach_src=a_src, attach_dst=a_dst, as_composite=True)
                 if cand.canonical_hash in seen_hashes:
                     cand, _ = mutate_graph_v1(cand, rng, policy=pol, eligible_blueprints=eligible_bps, dim=dim, markov_prior=markov_prior)
                 _try_add({

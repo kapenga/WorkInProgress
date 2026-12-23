@@ -15,7 +15,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ever_evo.config import canonical_sha256
+from ever_evo.config import canonical_sha256, extract_hop2_cf_scores
 from ever_evo.db import EverEvoStore, utc_now
 
 
@@ -329,54 +329,9 @@ def import_evo10_dev_archive(
             })
 
     inserted, skipped_existing = store.record_experiments_bulk(records)
-    # Recover exact Evo10 development interface genes (direct specialist vs multi-hop state-aware specialist)
-    # strictly from non-sealed dev rows so downstream blueprints & DeepSeek see exact bias/delay/dim genes!
-    by_iface: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for rec in records:
-        if not rec["stable"] or rec["mode"] != "learned_access":
-            continue
-        iface_obj = (rec.get("genome") or {}).get("interface")
-        if not isinstance(iface_obj, dict):
-            continue
-        ik = (str(rec["host_id"]), canonical_sha256(iface_obj))
-        by_iface.setdefault(ik, []).append(rec)
-
-    recovered_specialists: list[dict[str, Any]] = []
-    for (hid, _), grp in sorted(by_iface.items()):
-        iface_obj = dict((grp[0].get("genome") or {}).get("interface") or {})
-        q_m = sum(float(r["metrics"].get("quality_q", 0.0)) for r in grp) / len(grp)
-        know_m = sum(float(r["metrics"].get("knowledge_mean", 0.0)) for r in grp) / len(grp)
-        sw_m = sum(float((r["metrics"].get("world_swap_probe") or {}).get("both_correct_frac", 0.0)) for r in grp) / len(grp)
-        h1_m = sum(float((r["metrics"].get("hop2_cf_probe") or {}).get("hop1_cf_both_correct_frac", 0.0)) for r in grp) / len(grp)
-        h2_m = sum(float((r["metrics"].get("hop2_cf_probe") or {}).get("hop2_cf_both_correct_frac", 0.0)) for r in grp) / len(grp)
-        b_m = sum(float((r["metrics"].get("reg_telemetry") or {}).get("bytes_read_per_tok", 0.0)) for r in grp) / len(grp)
-        recovered_specialists.append({
-            "host_id": hid,
-            "arch_id": grp[0]["arch_id"],
-            "exp_ids": [r["exp_id"] for r in grp],
-            "n_seeds": len(grp),
-            "quality_q": round(q_m, 6),
-            "knowledge_mean": round(know_m, 6),
-            "direct_swap_both": round(sw_m, 6),
-            "hop1_cf_both": round(h1_m, 6),
-            "hop2_cf_both": round(h2_m, 6),
-            "bytes_read_per_tok": round(b_m, 2),
-            "interface_genes": iface_obj,
-        })
-    top_direct_evo10 = sorted(recovered_specialists, key=lambda x: (-x["direct_swap_both"], -x["quality_q"]))[:4]
-    top_multihop_evo10 = sorted(
-        [x for x in recovered_specialists if (x["hop1_cf_both"] + x["hop2_cf_both"]) > 0.0],
-        key=lambda x: (-(min(x["hop1_cf_both"], x["hop2_cf_both"]) + 0.5 * (x["hop1_cf_both"] + x["hop2_cf_both"])), -x["quality_q"]),
-    )[:4]
-    if recovered_specialists:
-        store.set_kv(
-            "evo10_dev_recovered_interfaces",
-            {
-                "batch_id": b_id,
-                "top_direct_specialists": top_direct_evo10,
-                "top_multihop_specialists": top_multihop_evo10,
-            },
-        )
+    # Recompute protocol-separated, seed-deduplicated Evo10 dev summaries directly from ALL retained raw
+    # non-sealed `evo10` rows in SQLite (so re-imports and recomputations stay 100% consistent!).
+    recomp = recompute_evo10_dev_summaries(store, batch_id=b_id)
 
     summary = {
         "available": True,
@@ -389,8 +344,214 @@ def import_evo10_dev_archive(
         "unstable_rows": int(unstable_cnt),
         "sealed_final_rows_skipped": int(skipped_sealed),
         "sealed_transfer_test_files_excluded": int(sealed_transfer_files),
-        "recovered_direct_specialists": len(top_direct_evo10),
-        "recovered_multihop_specialists": len(top_multihop_evo10),
+        "recovered_direct_specialists": len(recomp["top_direct_specialists"]),
+        "recovered_multihop_specialists": len(recomp["top_multihop_specialists"]),
+        "long_retrain_observations": len(recomp["long_retrain_observations"]),
+        "hop2_cf_schema_issues": len(recomp["hop2_cf_schema_issues"]),
     }
     store.record_import_reconciliation(b_id, "evo10", str(run_dir), summary)
     return summary
+
+
+def aggregate_evo10_dev_records(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Single shared protocol-separated, seed-deduplicated aggregator for Evo10 development records.
+
+    Guarantees (v6):
+      - Separates experiment protocols and step horizons (`(host_id, iface_hash, split, steps, batch_size, arena_mix, is_long_retrain)`)
+        so 3,600-step retrains NEVER merge into 1,800-step discovery groups!
+      - Deduplicates seed identities (`by_seed[seed]`) within each protocol group so reused seeds are NEVER double-counted!
+      - Extracts two-hop counterfactual scores exclusively via `extract_hop2_cf_scores` (supporting the real
+        nested `hop1_only_cf.both_correct_frac`/`hop2_only_cf.both_correct_frac` format and flagging missing/invalid/conflict honestly!).
+      - Derives BOTH `evo10_dev_recovered_interfaces` AND `ResearchToolbox` `evo10_dev_by_host` from the EXACT SAME aggregates!
+    """
+    groups: dict[tuple[Any, ...], dict[int, dict[str, Any]]] = {}
+    schema_issues: list[dict[str, Any]] = []
+
+    for rec in rows:
+        if not bool(rec.get("stable", False)):
+            continue
+        if str(rec.get("mode", "")) != "learned_access":
+            continue
+        if bool(rec.get("is_sealed_holdout", False)) or str(rec.get("split", "")).lower() == "test":
+            continue
+        iface_obj = (rec.get("genome") or {}).get("interface")
+        if not isinstance(iface_obj, dict):
+            continue
+        proto = rec.get("protocol") or {}
+        stage = str(rec.get("stage", ""))
+        steps = int(proto.get("steps", 0) or 0)
+        bs = int(proto.get("batch_size", 0) or 0)
+        amix = str(proto.get("arena_mix", "v5_reasoning"))
+        sp = str(rec.get("split", proto.get("split", "dev")))
+        is_long = (stage == "long_retrain")
+        gkey = (str(rec.get("host_id", "")), canonical_sha256(iface_obj), sp, steps, bs, amix, is_long)
+        sd = int(rec.get("seed", 0))
+        groups.setdefault(gkey, {})[sd] = rec
+
+    primary_aggs: list[dict[str, Any]] = []
+    long_retrain_obs: list[dict[str, Any]] = []
+
+    for gkey, by_seed in sorted(groups.items()):
+        hid, _, sp, steps, bs, amix, is_long = gkey
+        grp = [by_seed[sd] for sd in sorted(by_seed.keys())]
+        iface_obj = dict((grp[0].get("genome") or {}).get("interface") or {})
+        planned_seeds = list(((grp[0].get("protocol") or {}).get("planned_dev_seeds")) or [])
+        n_seeds = len(grp)
+        complete_seeds = (n_seeds >= len(set(int(s) for s in planned_seeds))) if planned_seeds else (n_seeds >= 2)
+
+        q_m = sum(float((r.get("metrics") or {}).get("quality_q", 0.0)) for r in grp) / n_seeds
+        know_m = sum(float((r.get("metrics") or {}).get("knowledge_mean", 0.0)) for r in grp) / n_seeds
+        sw_m = sum(float(((r.get("metrics") or {}).get("world_swap_probe") or {}).get("both_correct_frac", 0.0)) for r in grp) / n_seeds
+        b_m = sum(float(((r.get("metrics") or {}).get("reg_telemetry") or {}).get("bytes_read_per_tok", 0.0)) for r in grp) / n_seeds
+        rf_m = sum(float(((r.get("metrics") or {}).get("reg_telemetry") or {}).get("reads_per_eval_pos", 0.0)) for r in grp) / n_seeds
+
+        h1_valid_vals: list[float] = []
+        h2_valid_vals: list[float] = []
+        h_statuses: set[str] = set()
+        for r in grp:
+            ex_h = extract_hop2_cf_scores((r.get("metrics") or {}).get("hop2_cf_probe"))
+            h_statuses.add(ex_h["status"])
+            if ex_h["valid"] and ex_h["hop1_cf_both"] is not None and ex_h["hop2_cf_both"] is not None:
+                h1_valid_vals.append(float(ex_h["hop1_cf_both"]))
+                h2_valid_vals.append(float(ex_h["hop2_cf_both"]))
+            elif ex_h["status"] in ("invalid", "conflict"):
+                schema_issues.append({"exp_id": r.get("exp_id"), "host_id": hid, "status": ex_h["status"], "error": ex_h["error"]})
+
+        if len(h1_valid_vals) == n_seeds and h1_valid_vals:
+            h1_m: float | None = round(sum(h1_valid_vals) / len(h1_valid_vals), 6)
+            h2_m: float | None = round(sum(h2_valid_vals) / len(h2_valid_vals), 6)
+            hm = (2.0 * h1_m * h2_m / (h1_m + h2_m)) if (h1_m + h2_m) > 1e-9 else 0.0
+            mh_bal = round(0.7 * hm + 0.3 * (0.5 * (h1_m + h2_m)), 6)
+            hop_status = "measured"
+        elif any(s in ("invalid", "conflict") for s in h_statuses):
+            h1_m, h2_m, mh_bal, hop_status = None, None, 0.0, "invalid_or_conflict"
+        elif h1_valid_vals:
+            h1_m = round(sum(h1_valid_vals) / len(h1_valid_vals), 6)
+            h2_m = round(sum(h2_valid_vals) / len(h2_valid_vals), 6)
+            hm = (2.0 * h1_m * h2_m / (h1_m + h2_m)) if (h1_m + h2_m) > 1e-9 else 0.0
+            mh_bal = round(0.7 * hm + 0.3 * (0.5 * (h1_m + h2_m)), 6)
+            hop_status = "partial"
+        else:
+            h1_m, h2_m, mh_bal, hop_status = None, None, 0.0, "missing"
+
+        agg_item = {
+            "host_id": hid,
+            "arch_id": grp[0]["arch_id"],
+            "exp_ids": [r["exp_id"] for r in grp],
+            "seeds": sorted(by_seed.keys()),
+            "n_seeds": n_seeds,
+            "complete_seeds": complete_seeds,
+            "split": sp,
+            "steps": steps,
+            "batch_size": bs,
+            "arena_mix": amix,
+            "stage": "long_retrain" if is_long else str(grp[0].get("stage", "evolve")),
+            "quality_q": round(q_m, 6),
+            "knowledge_mean": round(know_m, 6),
+            "direct_swap_both": round(sw_m, 6),
+            "hop1_cf_both": h1_m,
+            "hop2_cf_both": h2_m,
+            "hop2_cf_status": hop_status,
+            "multihop_balanced": mh_bal,
+            "bytes_read_per_tok": round(b_m, 2),
+            "reads_per_eval_pos": round(rf_m, 4),
+            "interface_genes": iface_obj,
+        }
+        if is_long:
+            long_retrain_obs.append(agg_item)
+        else:
+            primary_aggs.append(agg_item)
+
+    top_direct = sorted(
+        primary_aggs,
+        key=lambda x: (-int(x["complete_seeds"]), -x["direct_swap_both"], -x["quality_q"], x["arch_id"]),
+    )[:6]
+    top_multihop = sorted(
+        [x for x in primary_aggs if x["hop1_cf_both"] is not None and x["hop2_cf_both"] is not None and x["multihop_balanced"] > 0.0],
+        key=lambda x: (-int(x["complete_seeds"]), -x["multihop_balanced"], -x["quality_q"], x["arch_id"]),
+    )[:6]
+
+    by_host: dict[str, dict[str, Any]] = {}
+    for item in primary_aggs:
+        hid = item["host_id"]
+        hb = by_host.setdefault(hid, {"best_direct": None, "best_multihop": None, "long_retrains": []})
+        if hb["best_direct"] is None or (
+            (int(item["complete_seeds"]), item["direct_swap_both"], item["quality_q"])
+            > (int(hb["best_direct"]["complete_seeds"]), hb["best_direct"]["direct_swap_both"], hb["best_direct"]["quality_q"])
+        ):
+            hb["best_direct"] = item
+        if item["hop1_cf_both"] is not None and item["hop2_cf_both"] is not None and item["multihop_balanced"] > 0.0:
+            if hb["best_multihop"] is None or (
+                (int(item["complete_seeds"]), item["multihop_balanced"], item["quality_q"])
+                > (int(hb["best_multihop"]["complete_seeds"]), hb["best_multihop"]["multihop_balanced"], hb["best_multihop"]["quality_q"])
+            ):
+                hb["best_multihop"] = item
+    for litem in long_retrain_obs:
+        hb = by_host.setdefault(litem["host_id"], {"best_direct": None, "best_multihop": None, "long_retrains": []})
+        hb["long_retrains"].append(litem)
+
+    return {
+        "primary_aggregates": primary_aggs,
+        "top_direct_specialists": top_direct,
+        "top_multihop_specialists": top_multihop,
+        "long_retrain_observations": long_retrain_obs,
+        "by_host": by_host,
+        "hop2_cf_schema_issues": schema_issues,
+    }
+
+
+def recompute_evo10_dev_summaries(store: EverEvoStore, *, batch_id: str = "recomputed") -> dict[str, Any]:
+    """Recompute derived Evo10 dev summaries directly from retained raw `evo10` SQLite rows."""
+    rows = store.query_experiments(
+        source_version="evo10", stable_only=True, include_fixtures=False, include_sealed_holdouts=False
+    )
+    agg = aggregate_evo10_dev_records(rows)
+    if agg["primary_aggregates"] or agg["long_retrain_observations"]:
+        store.set_kv(
+            "evo10_dev_recovered_interfaces",
+            {
+                "batch_id": batch_id,
+                "top_direct_specialists": agg["top_direct_specialists"][:4],
+                "top_multihop_specialists": agg["top_multihop_specialists"][:4],
+                "long_retrain_observations": agg["long_retrain_observations"][:4],
+                "hop2_cf_schema_issues": agg["hop2_cf_schema_issues"][:8],
+            },
+        )
+    return agg
+
+
+def record_causal_feedback_probe_artifact(store: EverEvoStore, artifact_path: Path | str) -> dict[str, Any]:
+    """Explicitly ingest a verified `probe-feedback` JSON artifact into SQLite for Neural Mechanic evidence."""
+    p = Path(artifact_path).resolve()
+    data = _read_json(p)
+    if not isinstance(data, dict) or not isinstance(data.get("per_seed"), list):
+        raise ValueError(f"Invalid causal feedback probe artifact (missing per_seed list): {p}")
+    entry = {
+        "source_artifact": str(p),
+        "artifact_sha256": canonical_sha256(data),
+        "host_id": str(data.get("host_id", "host_evo8_d17194ce")),
+        "steps": int(data.get("steps", 0) or 0),
+        "n_seeds": len(data["per_seed"]),
+        "per_seed_summary": [
+            {
+                "seed": ps.get("seed"),
+                "sham_sanity_exact_zero": ps.get("sham_sanity_exact_zero"),
+                "interventions": {
+                    k: {
+                        "direct_both": (v.get("direct_swap") or {}).get("both_correct_frac"),
+                        "hop1_cf_both": (v.get("hop2_cf") or {}).get("hop1_only_cf", {}).get("both_correct_frac"),
+                        "hop2_cf_both": (v.get("hop2_cf") or {}).get("hop2_only_cf", {}).get("both_correct_frac"),
+                    }
+                    for k, v in (ps.get("d17194ce_tokst_rec_upd_interventions") or {}).items()
+                    if isinstance(v, dict)
+                },
+            }
+            for ps in data["per_seed"][:4]
+        ],
+        "recorded_utc": utc_now(),
+    }
+    cur = list(store.get_kv("causal_feedback_probes", []) or [])
+    cur = [x for x in cur if x.get("artifact_sha256") != entry["artifact_sha256"]]
+    cur.append(entry)
+    store.set_kv("causal_feedback_probes", cur[-8:])
+    return entry
