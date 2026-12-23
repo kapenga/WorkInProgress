@@ -158,6 +158,43 @@ CREATE TABLE IF NOT EXISTS hypotheses (
 );
 CREATE INDEX IF NOT EXISTS idx_hyp_hash ON hypotheses(canonical_blueprint_hash, is_fixture);
 
+CREATE TABLE IF NOT EXISTS mechanism_vault (
+    vault_id TEXT PRIMARY KEY,
+    round_num INTEGER NOT NULL DEFAULT 0,
+    exp_id TEXT NOT NULL,
+    arch_id TEXT NOT NULL,
+    canonical_hash TEXT NOT NULL UNIQUE,
+    host_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'bookmarked',  -- bookmarked | confirmed | retired (NEVER validated!)
+    novelty_category TEXT NOT NULL DEFAULT 'other',
+    alien_property TEXT NOT NULL,
+    conventional_bias_check TEXT NOT NULL DEFAULT '',
+    recommended_action TEXT NOT NULL DEFAULT 'preserve_as_stepping_stone',
+    is_conventional_family INTEGER NOT NULL DEFAULT 0,
+    extracted_subgraph_json TEXT NOT NULL DEFAULT '{}',
+    scout_model_id TEXT NOT NULL DEFAULT '',
+    scout_tokens INTEGER NOT NULL DEFAULT 0,
+    outcome_json TEXT NOT NULL DEFAULT '{}',
+    created_utc TEXT NOT NULL,
+    updated_utc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vault_status ON mechanism_vault(status, is_conventional_family);
+
+CREATE TABLE IF NOT EXISTS research_lessons (
+    lesson_id TEXT PRIMARY KEY,
+    source_kind TEXT NOT NULL,                  -- cycle_postmortem | vault_confirmation
+    source_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    verdict TEXT NOT NULL DEFAULT '',
+    mechanism_takeaway TEXT NOT NULL,
+    next_experimental_clue TEXT NOT NULL DEFAULT '',
+    cited_exp_ids_json TEXT NOT NULL DEFAULT '[]',
+    model_id TEXT NOT NULL DEFAULT '',
+    tokens_used INTEGER NOT NULL DEFAULT 0,
+    created_utc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_lessons_source ON research_lessons(source_kind, source_id);
+
 CREATE TABLE IF NOT EXISTS jobs (
     job_id TEXT PRIMARY KEY,
     cycle_id TEXT NOT NULL DEFAULT '',
@@ -1986,3 +2023,198 @@ class EverEvoStore:
                 (str(snapshot_id), str(kind), sha, canonical_json(payload), utc_now()),
             )
         return sha
+
+    # ------------------------------------------------------------------
+    # Alien Mechanism Vault & Research Lessons (v9.4 -- Anti-Conventionality Memory)
+    # ------------------------------------------------------------------
+    def upsert_vault_entry(
+        self,
+        *,
+        exp_id: str,
+        arch_id: str,
+        canonical_hash: str,
+        host_id: str,
+        round_num: int,
+        novelty_category: str,
+        alien_property: str,
+        conventional_bias_check: str = "",
+        recommended_action: str = "preserve_as_stepping_stone",
+        is_conventional_family: bool = False,
+        extracted_subgraph: dict[str, Any] | None = None,
+        scout_model_id: str = "",
+        scout_tokens: int = 0,
+        status: str = "bookmarked",
+        outcome: dict[str, Any] | None = None,
+        _conn: sqlite3.Connection | None = None,
+    ) -> tuple[str, bool]:
+        """Idempotently bookmark a verified alien organism into `mechanism_vault` by `canonical_hash`.
+
+        Strictly forbids setting `status='validated'` (validation requires paired GPU trials!).
+        Returns `(vault_id, newly_inserted)`.
+        """
+        st_clean = str(status)
+        if st_clean not in ("bookmarked", "confirmed", "retired"):
+            raise ValueError(f"Invalid mechanism_vault status '{st_clean}' (allowed: bookmarked, confirmed, retired)")
+        ch = str(canonical_hash).strip()
+        vid = f"vault_{ch[:12]}"
+        now = utc_now()
+        with self.tx(_conn) as conn:
+            ex_row = conn.execute(
+                "SELECT vault_id, status, outcome_json FROM mechanism_vault WHERE canonical_hash = ?",
+                (ch,),
+            ).fetchone()
+            if ex_row is not None:
+                if outcome is not None:
+                    merged_out = {**json.loads(ex_row["outcome_json"] or "{}"), **outcome}
+                    conn.execute(
+                        "UPDATE mechanism_vault SET status=?, outcome_json=?, updated_utc=? WHERE canonical_hash=?",
+                        (st_clean if st_clean != "bookmarked" else ex_row["status"], canonical_json(merged_out), now, ch),
+                    )
+                return str(ex_row["vault_id"]), False
+            conn.execute(
+                """
+                INSERT INTO mechanism_vault(
+                    vault_id, round_num, exp_id, arch_id, canonical_hash, host_id, status,
+                    novelty_category, alien_property, conventional_bias_check, recommended_action,
+                    is_conventional_family, extracted_subgraph_json, scout_model_id, scout_tokens,
+                    outcome_json, created_utc, updated_utc
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    vid, int(round_num), str(exp_id), str(arch_id), ch, str(host_id), st_clean,
+                    str(novelty_category), str(alien_property)[:400], str(conventional_bias_check)[:300],
+                    str(recommended_action), 1 if is_conventional_family else 0,
+                    canonical_json(extracted_subgraph or {}), str(scout_model_id), int(scout_tokens),
+                    canonical_json(outcome or {}), now, now,
+                ),
+            )
+            return vid, True
+
+    def list_vault_entries(
+        self,
+        *,
+        status: str | None = None,
+        non_conventional_only: bool = False,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(str(status))
+        if non_conventional_only:
+            clauses.append("is_conventional_family = 0")
+        sql = "SELECT * FROM mechanism_vault"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY round_num DESC, created_utc DESC, vault_id ASC LIMIT ?"
+        params.append(max(1, int(limit)))
+        conn = self._connect()
+        try:
+            out: list[dict[str, Any]] = []
+            for r in conn.execute(sql, params).fetchall():
+                out.append({
+                    "vault_id": r["vault_id"],
+                    "round_num": int(r["round_num"]),
+                    "exp_id": r["exp_id"],
+                    "arch_id": r["arch_id"],
+                    "canonical_hash": r["canonical_hash"],
+                    "host_id": r["host_id"],
+                    "status": r["status"],
+                    "novelty_category": r["novelty_category"],
+                    "alien_property": r["alien_property"],
+                    "conventional_bias_check": r["conventional_bias_check"],
+                    "recommended_action": r["recommended_action"],
+                    "is_conventional_family": bool(r["is_conventional_family"]),
+                    "extracted_subgraph": json.loads(r["extracted_subgraph_json"] or "{}"),
+                    "scout_model_id": r["scout_model_id"],
+                    "scout_tokens": int(r["scout_tokens"]),
+                    "outcome": json.loads(r["outcome_json"] or "{}"),
+                    "created_utc": r["created_utc"],
+                    "updated_utc": r["updated_utc"],
+                })
+            return out
+        finally:
+            conn.close()
+
+    def update_vault_status(
+        self,
+        canonical_hash: str,
+        *,
+        status: str,
+        outcome: dict[str, Any] | None = None,
+        _conn: sqlite3.Connection | None = None,
+    ) -> bool:
+        if status not in ("bookmarked", "confirmed", "retired"):
+            raise ValueError(f"Invalid mechanism_vault status '{status}'")
+        with self.tx(_conn) as conn:
+            row = conn.execute(
+                "SELECT outcome_json FROM mechanism_vault WHERE canonical_hash = ?",
+                (str(canonical_hash),),
+            ).fetchone()
+            if row is None:
+                return False
+            merged = {**json.loads(row["outcome_json"] or "{}"), **(outcome or {})}
+            conn.execute(
+                "UPDATE mechanism_vault SET status=?, outcome_json=?, updated_utc=? WHERE canonical_hash=?",
+                (str(status), canonical_json(merged), utc_now(), str(canonical_hash)),
+            )
+            return True
+
+    def record_research_lesson(
+        self,
+        *,
+        lesson_id: str,
+        source_kind: str,
+        source_id: str,
+        title: str,
+        verdict: str,
+        mechanism_takeaway: str,
+        next_experimental_clue: str = "",
+        cited_exp_ids: list[str] | None = None,
+        model_id: str = "",
+        tokens_used: int = 0,
+        _conn: sqlite3.Connection | None = None,
+    ) -> bool:
+        """Idempotently persist an experimental post-mortem lesson (applied at most once per `lesson_id`)."""
+        with self.tx(_conn) as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO research_lessons(
+                    lesson_id, source_kind, source_id, title, verdict, mechanism_takeaway,
+                    next_experimental_clue, cited_exp_ids_json, model_id, tokens_used, created_utc
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    str(lesson_id), str(source_kind), str(source_id), str(title)[:160],
+                    str(verdict)[:60], str(mechanism_takeaway)[:450], str(next_experimental_clue)[:350],
+                    canonical_json(list(cited_exp_ids or [])), str(model_id), int(tokens_used), utc_now(),
+                ),
+            )
+            return cur.rowcount == 1
+
+    def list_research_lessons(self, *, limit: int = 12) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM research_lessons ORDER BY created_utc DESC, lesson_id DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [
+                {
+                    "lesson_id": r["lesson_id"],
+                    "source_kind": r["source_kind"],
+                    "source_id": r["source_id"],
+                    "title": r["title"],
+                    "verdict": r["verdict"],
+                    "mechanism_takeaway": r["mechanism_takeaway"],
+                    "next_experimental_clue": r["next_experimental_clue"],
+                    "cited_exp_ids": json.loads(r["cited_exp_ids_json"] or "[]"),
+                    "model_id": r["model_id"],
+                    "tokens_used": int(r["tokens_used"]),
+                    "created_utc": r["created_utc"],
+                }
+                for r in rows
+            ]
+        finally:
+            conn.close()

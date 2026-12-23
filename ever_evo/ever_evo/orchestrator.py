@@ -41,8 +41,10 @@ from ever_evo.db import EverEvoStore, utc_now
 from ever_evo.evolution import (
     build_evolution_proposals,
     build_measured_population_archive,
+    build_scout_stepping_stone_proposal,
     compute_eval_contract_sha256,
     select_multiseed_confirmation_candidates,
+    select_scout_confirmation_candidate,
 )
 import ever_evo.executor as ex
 from ever_evo.executor import (
@@ -61,10 +63,15 @@ from ever_evo.researcher import (
     CRITIC_SYSTEM_PROMPT,
     NEURAL_MECHANIC_PROMPT_VERSION,
     NEURAL_MECHANIC_SYSTEM_PROMPT,
+    TOURNAMENT_CRITIC_SCHEMA_V1,
+    TOURNAMENT_CRITIC_SYSTEM_PROMPT,
+    TOURNAMENT_LENSES_V1,
     EndpointUnavailableError,
     LiveDeepSeekClient,
     ResearchToolbox,
     ScriptedResearcherClient,
+    run_alien_mechanism_scout,
+    run_experiment_postmortem,
     validate_research_proposal,
 )
 from ever_evo.scheduler import MultiDeviceWorkerPool, build_device_timeline
@@ -287,9 +294,105 @@ def run_research_cycle(
         last_err = ""
         model_used = str(cyc["model_id"])
 
+        n_tourney = max(1, int(getattr(cfg.researcher, "tournament_candidates", 1) or 1))
         for _attempt in range(max(1, cfg.budget.max_ai_retries + 1)):
             try:
-                while rev_idx <= max_rev:
+                # Optional v9.4 Multi-Candidate CPU-Verified Tournament on Free Local GPUs 0-3!
+                # Active ONLY when `cfg.researcher.tournament_candidates > 1` on initial rev_idx==0 pass.
+                if n_tourney > 1 and rev_idx == 0 and next_role == "proposer" and not proposal:
+                    t_cands: list[dict[str, Any]] = []
+                    t_valid: list[tuple[int, str, dict[str, Any]]] = []
+                    for l_idx in range(min(n_tourney, len(TOURNAMENT_LENSES_V1))):
+                        if total_tokens >= int(cfg.budget.max_ai_tokens_per_review):
+                            break
+                        lens = TOURNAMENT_LENSES_V1[l_idx]
+                        t_payload: dict[str, Any] = {
+                            "evidence_packet": pkt,
+                            "target_dim": int(target_dim),
+                            "cycle_id": cycle_id,
+                            "revision_index": 0,
+                            "tournament_lens": lens,
+                        }
+                        try:
+                            cand_p, u_c = client.chat_json(NEURAL_MECHANIC_SYSTEM_PROMPT, t_payload)
+                        except EndpointUnavailableError:
+                            raise
+                        except Exception as exc_c:
+                            exc_u = getattr(exc_c, "usage", None)
+                            if isinstance(exc_u, dict) and exc_u:
+                                total_tokens += int(exc_u.get("total_tokens", 0) or 0)
+                            pass_logs.append({"role": f"proposer_t{l_idx}", "lens": lens["lens_id"], "rev": 0, "error": str(exc_c)[:180]})
+                            continue
+                        t_c = int((u_c or {}).get("total_tokens", 0))
+                        total_tokens += t_c
+                        model_used = str((u_c or {}).get("model_id") or model_used)
+                        t_cands.append(cand_p)
+                        # Deterministic CPU pre-validation BEFORE Critic tournament!
+                        v_pre = validate_research_proposal(
+                            store,
+                            cand_p,
+                            campaign_policy=cfg.campaign,
+                            budget_policy=cfg.budget,
+                            estimated_trial_gpu_s=0.0,
+                            token_usage_total=total_tokens,
+                            target_dim=target_dim,
+                            evidence_snapshot=pkt,
+                        )
+                        pass_logs.append({
+                            "role": f"proposer_t{l_idx}",
+                            "lens": lens["lens_id"],
+                            "rev": 0,
+                            "usage": u_c,
+                            "pre_valid": bool(v_pre["valid"]),
+                            "pre_errors": list(v_pre.get("errors") or [])[:2],
+                        })
+                        if v_pre["valid"] and not v_pre.get("abstained"):
+                            t_valid.append((len(t_valid), lens["lens_id"], cand_p))
+
+                    if t_valid and total_tokens < int(cfg.budget.max_ai_tokens_per_review):
+                        tc_payload = {
+                            "tournament_critic_schema": TOURNAMENT_CRITIC_SCHEMA_V1,
+                            "evidence_packet": pkt,
+                            "cycle_id": cycle_id,
+                            "revision_index": 0,
+                            "tournament_candidates": [
+                                {"candidate_index": ci, "lens": ln, "proposal": cp}
+                                for ci, ln, cp in t_valid
+                            ],
+                        }
+                        t_crit, u_tc = client.chat_json(TOURNAMENT_CRITIC_SYSTEM_PROMPT, tc_payload)
+                        total_tokens += int((u_tc or {}).get("total_tokens", 0))
+                        raw_sel = t_crit.get("selected_candidate_index", 0) if isinstance(t_crit, dict) else 0
+                        try:
+                            sel_i = max(0, min(len(t_valid) - 1, int(raw_sel)))
+                        except (TypeError, ValueError):
+                            sel_i = 0
+                        proposal = t_valid[sel_i][2]
+                        critique = t_crit if isinstance(t_crit, dict) else {"verdict": "reject"}
+                        pass_logs.append({
+                            "role": "tournament_critic",
+                            "rev": 0,
+                            "n_valid_candidates": len(t_valid),
+                            "selected_index": sel_i,
+                            "selected_lens": t_valid[sel_i][1],
+                            "verdict": critique.get("verdict"),
+                            "usage": u_tc,
+                        })
+                        if critique.get("verdict") == "revise" and rev_idx < max_rev and total_tokens < int(cfg.budget.max_ai_tokens_per_review):
+                            rev_idx += 1
+                            next_role = "proposer"
+                            revision_feedback = critique
+                        else:
+                            next_role = "done"
+                    elif t_cands:
+                        proposal = t_cands[-1]
+                        if proposal.get("action") == "abstain":
+                            critique = {"verdict": "abstain", "identified_confounders": [], "cheaper_falsification_test": "none"}
+                        else:
+                            critique = {"verdict": "reject", "identified_confounders": ["no_prevalidated_tournament_candidate"], "cheaper_falsification_test": "fix_schema_or_wiring"}
+                        next_role = "done"
+
+                while next_role != "done" and rev_idx <= max_rev:
                     if next_role == "proposer":
                         if total_tokens >= int(cfg.budget.max_ai_tokens_per_review):
                             raise ValueError(
@@ -1529,16 +1632,35 @@ def run_continuous_campaign(
         archive = build_measured_population_archive(
             store, policy=eff_cfg.campaign, eligible_for_breeding_only=True, target_protocol_fingerprint=target_pf
         )
+        use_scout = bool(getattr(eff_cfg.researcher, "enable_alien_scout", False))
+        use_postmortem = bool(getattr(eff_cfg.researcher, "enable_postmortem_lessons", False))
+
+        # Bounded Alien Scout Confirmation Slot (at most 1 of eff_max_conf, ONLY when eff_max_conf >= 2
+        # AND strictly restricted to non-conventional vaulted aliens! Remaining >=2 slots stay 100% unbiased!)
+        scout_confirm_cand: dict[str, Any] | None = None
+        if use_scout and eff_max_conf >= 2:
+            scout_confirm_cand = select_scout_confirmation_candidate(
+                store,
+                archive,
+                target_seeds=eff_cfg.default_seeds,
+                arena_mix=eff_cfg.arena_mix,
+                default_seed_offset=seed_off,
+            )
+
         confirm_cursor = int(store.get_kv("confirm_niche_cursor", 0) or 0)
+        n_ring_conf = max(0, eff_max_conf - (1 if scout_confirm_cand is not None else 0))
         confirm_cands = (
             select_multiseed_confirmation_candidates(
-                archive, target_seeds=eff_cfg.default_seeds, max_promote=eff_max_conf,
+                archive, target_seeds=eff_cfg.default_seeds, max_promote=n_ring_conf + (1 if scout_confirm_cand else 0),
                 store=store, arena_mix=eff_cfg.arena_mix, default_seed_offset=seed_off,
                 start_cursor=confirm_cursor,
             )
-            if eff_max_conf > 0
+            if n_ring_conf > 0
             else []
         )
+        if scout_confirm_cand is not None:
+            sc_h = str(scout_confirm_cand["entry"]["canonical_hash"])
+            confirm_cands = [cc for cc in confirm_cands if str(cc["entry"]["canonical_hash"]) != sc_h][:n_ring_conf]
 
         # Build deduplicated confirmation jobs FIRST so lane-aligned rounds size new proposals to
         # `round_target_jobs - len(confirm_jobs)` (e.g. 13 new + 3 confirm = 16 exact jobs on 16 lanes,
@@ -1546,7 +1668,13 @@ def run_continuous_campaign(
         want_ckpt = bool(eff_cfg.hardware.retime_finalists_solo and (ex.run_ever_evo_trial is ex._REAL_TRIAL_FN_EXEC))
         confirm_jobs: list[dict[str, Any]] = []
         confirm_charges: list[dict[str, Any]] = []
-        for c_idx, cc in enumerate(confirm_cands):
+        all_conf_specs: list[tuple[bool, dict[str, Any]]] = []
+        if scout_confirm_cand is not None:
+            all_conf_specs.append((True, scout_confirm_cand))
+        for cc in confirm_cands:
+            all_conf_specs.append((False, cc))
+
+        for c_idx, (is_scout_c, cc) in enumerate(all_conf_specs):
             ent = cc["entry"]
             c_proto = cc.get("protocol") or {}
             c_steps = int(c_proto.get("steps") or eff_steps)
@@ -1569,21 +1697,20 @@ def run_continuous_campaign(
                     "bucket": "validation",
                     "reserved_gpu_s": est_job_s,
                     "job_id": jid,
-                    "note": f"round {rd} multiseed confirm ({cc['niche']}) seed {msd}",
+                    "note": f"round {rd} {'scout_confirm' if is_scout_c else 'multiseed confirm'} ({cc['niche']}) seed {msd}",
                 })
-                confirm_jobs.append({
+                j_dict: dict[str, Any] = {
                     "job_id": jid,
                     "bucket": "validation",
-                    "priority": 25,
+                    "priority": 24 if is_scout_c else 25,
                     "eval_contract_sha256": ev_sig,
                     "allow_duplicate_eval": False,
-                    "strategy": "multiseed_confirmation",
-                    "next_confirm_cursor": int(cc["next_cursor"]),
+                    "strategy": "scout_confirm" if is_scout_c else "multiseed_confirmation",
                     "payload": {
                         "exp_id": f"ee:{jid}",
                         "host_id": ent["host_id"],
-                        "role": "multiseed_confirmation",
-                        "origin": f"confirm_r{rd}:{cc['niche']}",
+                        "role": "scout_confirm" if is_scout_c else "multiseed_confirmation",
+                        "origin": f"scout_confirm_r{rd}:{cc['niche']}" if is_scout_c else f"confirm_r{rd}:{cc['niche']}",
                         "stage": "confirmation",
                         "gen": rd,
                         "seed": int(msd),
@@ -1596,7 +1723,10 @@ def run_continuous_campaign(
                         "save_checkpoint": bool(want_ckpt),
                         "graph": ent["graph"].to_dict(),
                     },
-                })
+                }
+                if not is_scout_c and "next_cursor" in cc:
+                    j_dict["next_confirm_cursor"] = int(cc["next_cursor"])
+                confirm_jobs.append(j_dict)
 
         # 3) Generate genuinely evolving proposals (avoid both stable AND known-unstable hashes!)
         eff_n_props_rd = (
@@ -1608,11 +1738,29 @@ def run_continuous_campaign(
             {e["canonical_hash"] for e in archive["entries"]}
             | {e["canonical_hash"] for e in archive.get("unstable_entries", [])}
         )
+        # Bounded Alien Scout Stepping-Stone Slot (at most 1 slot when eff_n_props_rd >= 6, strictly non-conventional!)
+        scout_ss_prop: dict[str, Any] | None = None
+        if use_scout and eff_n_props_rd >= 6:
+            scout_ss_prop = build_scout_stepping_stone_proposal(
+                store,
+                archive,
+                rng,
+                dim=dim,
+                policy=eff_cfg.campaign,
+                avoid_hashes=existing_hashes,
+                host_offset=(rd - 1),
+            )
+            if scout_ss_prop is not None:
+                existing_hashes.add(scout_ss_prop["graph"].canonical_hash)
+
+        n_unbiased_props = max(1, eff_n_props_rd - (1 if scout_ss_prop is not None else 0))
         props = build_evolution_proposals(
-            store, rng, dim=dim, n_proposals=eff_n_props_rd, policy=eff_cfg.campaign,
+            store, rng, dim=dim, n_proposals=n_unbiased_props, policy=eff_cfg.campaign,
             avoid_hashes=existing_hashes, host_offset=(rd - 1),
             target_protocol_fingerprint=target_pf,
         )
+        if scout_ss_prop is not None:
+            props.append(scout_ss_prop)
 
         # Build candidate round batch
         batch_jobs: list[dict[str, Any]] = []
@@ -1760,12 +1908,43 @@ def run_continuous_campaign(
         except RuntimeError:
             break
 
-        # 4) Execute jobs asynchronously across ALL device workers AND run frozen-snapshot AI Stage 1 concurrently!
-        if round_review_plan["triggered"] and client_rev is not None:
-            with ThreadPoolExecutor(max_workers=1) as rev_ex:
-                rev_fut = rev_ex.submit(
-                    run_research_cycle,
-                    store, eff_cfg, client_rev,
+        # 4) Execute jobs asynchronously across ALL device workers AND run frozen-snapshot AI Stage 1
+        #    (+ optional non-blocking Alien Mechanism Scout & Post-Mortem on free local GPUs 0-3!) concurrently!
+        want_bg_scout = bool(use_scout and archive.get("n_measured_archs", 0) >= 3)
+        want_bg_pm = bool(use_postmortem)
+        want_bg_rev = bool(round_review_plan["triggered"] and client_rev is not None)
+
+        def _run_local_llm_background_tasks() -> None:
+            bg_cli = client_rev if client_rev is not None else _make_researcher_client()
+            if want_bg_scout:
+                try:
+                    sc_res = run_alien_mechanism_scout(
+                        store,
+                        bg_cli,
+                        round_num=max(1, rd - 1),
+                        max_bookmarks=int(eff_cfg.researcher.scout_max_bookmarks_per_round),
+                        dim=dim,
+                        timeout_seconds=float(eff_cfg.researcher.scout_timeout_seconds),
+                    )
+                    store.set_kv("last_alien_scout_status", {**sc_res, "ran_during_round": rd})
+                except Exception:
+                    pass
+            if want_bg_pm:
+                try:
+                    done_cycs = [c for c in store.list_cycles() if c["status"] == "completed"]
+                    recorded_lids = {ls["lesson_id"] for ls in store.list_research_lessons(limit=200)}
+                    for dc in done_cycs:
+                        if f"lesson_{dc['cycle_id']}" not in recorded_lids:
+                            run_experiment_postmortem(
+                                store, bg_cli, dc["cycle_id"],
+                                timeout_seconds=float(eff_cfg.researcher.scout_timeout_seconds),
+                            )
+                            break  # At most 1 post-mortem per round to stay crisp
+                except Exception:
+                    pass
+            if want_bg_rev:
+                run_research_cycle(
+                    store, eff_cfg, bg_cli,
                     cycle_index=int(round_review_plan["cycle_index"]), source_version="auto",
                     steps=eff_steps, batch_size=eff_bs, eval_n=eval_n,
                     seeds=eff_cfg.default_seeds, target_dim=dim, split=split,
@@ -1773,6 +1952,10 @@ def run_continuous_campaign(
                     stop_after_stage="critiqued",
                     allow_simulated_devices=allow_simulated_devices,
                 )
+
+        if want_bg_rev or want_bg_scout or want_bg_pm:
+            with ThreadPoolExecutor(max_workers=1) as rev_ex:
+                rev_fut = rev_ex.submit(_run_local_llm_background_tasks)
                 pool_res = pool.drain_pending(kinds=("train_eval",))
                 _ = rev_fut.result()
         else:

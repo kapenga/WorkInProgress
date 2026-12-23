@@ -1,6 +1,6 @@
-# NM Labs Ever_Evo -- Permanent Compositional Evolutionary Research Infrastructure (v9.3)
+# NM Labs Ever_Evo -- Permanent Compositional Evolutionary Research Infrastructure (v9.4)
 
-Standalone deployment package for **Ever_Evo** (`schema_version = ever_evo_v1`, v9.3 H200-calibrated), built for long-lived, crash-safe, asynchronous neural architecture & mechanism discovery with:
+Standalone deployment package for **Ever_Evo** (`schema_version = ever_evo_v1`, v9.4 H200-calibrated), built for long-lived, crash-safe, asynchronous neural architecture & mechanism discovery with:
 
 - **Unified Versioned Blueprint Graph IR** (`ever_evo/graph_ir.py`): primitives (including experimental evolvable `state_query_gate` with `scalar`/`vector` modes, `both`/`token`/`state`/`external` gate sources, and evolvable `gate_bias_init`), reusable subgraphs, intact recurrent cells (`GRU`, Evo5 Gen27 `HilbertDelta` cell, Evo8 `gated_add+bilinear` & `min/max` branches, Evo8 `d17194ce` cell), three independently identifiable Evo10 register reader blueprints (`DirectRegisterReader`, `RecurrentRegisterReader`, `GatedRegisterReader` -- design provenance cleanly separated from DB trial `evidence_ids`, all kept `experimental` until validated, applied via 1-reader `replace_register_adapter` preserving zero recurrent query input on direct mode), separate experimental grouped vector-register backend, lossless component expansion (`0.0` output/state diff), lowered `executable_hash` canonical identity, compositional edits, and **internal external-register access (`reg_read`) anywhere in the graph**.
 - **Verified Archive Importers & Connected Motif Miner** (`ever_evo/importers.py`, `ever_evo/miner.py`): identity-reconciled import of Evo8 (`25,380` rows / `413` complete dev R2; `final_test/` strictly sealed) and optional Evo10 dev records (`transfer_test/` strictly sealed; pre-insert & reimport scientific-payload conflict detection collapsing equivalent copies idempotently and excluding conflicting duplicates and zero-planned-seed groups order-independently from primary rankings while retaining diagnostics; shared protocol-separated, seed-deduplicated `aggregate_evo10_dev_records` & `recompute_evo10_dev_summaries` using validated `extract_hop2_cf_scores` over the real nested `hop1_only_cf`/`hop2_only_cf` schema while separating `long_retrain_observations`), strict per-protocol grouping, full-hash + `arch_id` ancestry DAG reconstruction, synergy scoring, and automated confounder flagging.
@@ -62,8 +62,11 @@ bash probe_endpoint.sh http://localhost:8001/v1
 ### 8. Continuous Operation, Status, Drain, Pause & Resume (**HOLD Until Astra's Independent Review Clears!**)
 ```bash
 # Persistent multi-GPU launch (ROUNDS=0 runs continuously until drain/pause/budget; GPUs locked to 4,5,6,7):
-# Optional env vars: BUDGET_LANE_S=36000 REVIEW_EVALS=24 REVIEW_HOURS=6.0 MAX_AI_TOKENS=192000 CONFIRMATIONS_PER_ROUND=3
+# Optional env vars: BUDGET_LANE_S=1400000 REVIEW_EVALS=16 MAX_AI_TOKENS=384000 ENABLE_ALIEN_SCOUT=1 AI_TOURNAMENT_CANDIDATES=3 ENABLE_POSTMORTEM=1
 CUDA_VISIBLE_DEVICES=4,5,6,7 bash start_ever_evo.sh runs/ever_evo_live 0 live_local http://localhost:8001/v1 4
+
+# Disposable 2-minute H200 Mayhem speed benchmark (eager vs torch.compile + in-process multi-stream CUDA):
+CUDA_VISIBLE_DEVICES=4 ../.venv/bin/python -u scripts/bench_h200_mayhem.py --out-json runs/bench_h200_mayhem.json
 
 # Bounded multi-GPU run using the exact same worker pool (e.g. 2 rounds):
 CUDA_VISIBLE_DEVICES=4,5,6,7 bash start_ever_evo.sh runs/ever_evo_live 2 live_local http://localhost:8001/v1 2

@@ -1,14 +1,24 @@
 # NM Labs Ever_Evo -- Architecture, Migration Notes, Evidence Trail & Operations Runbook
 
-**Status:** Production-deployed permanent evolutionary research infrastructure (`ever_evo_v9.3`, building on v1-v9.2 fixes and Astra's live H200 Round-12 recommendations), built in isolated `ever_evo/` paths inside `igma` and packaged standalone in `WorkInProgress/ever_evo/`. Existing Evo3-Evo10 scripts, live H200 Evo10 discovery, DeepSeek service configuration, and reserved holdouts (`evo8/final_test`, `evo10/transfer_test`, `host_evo6_middle`) were left completely untouched.
+**Status:** Production-deployed permanent evolutionary research infrastructure (`ever_evo_v9.4`, building on v1-v9.3 fixes with Anti-Conventionality Alien Mechanism Scout, Vault, CPU-Verified Multi-Candidate Tournament, Post-Mortem Autopsy, and H200 Mayhem Speed Benchmark), built in isolated `ever_evo/` paths inside `igma` and packaged standalone in `WorkInProgress/ever_evo/`. Existing Evo3-Evo10 scripts, live H200 Evo10 discovery, DeepSeek service configuration, and reserved holdouts (`evo8/final_test`, `evo10/transfer_test`, `host_evo6_middle`) were left completely untouched.
 
 ---
 
 ## 1. Source Revisions & Review Fixes Verified
 
-- `igma`: `neon/hilbert-v28` (v1 `d9c165c` -> v7 -> v8 -> v9/v9.1 -> v9.2 -> v9.3 lane-aligned 13+3 rounds, pre-answer traffic & diversity telemetry)
+- `igma`: `neon/hilbert-v28` (v1 `d9c165c` -> v7 -> v8 -> v9/v9.1 -> v9.2 -> v9.3 -> v9.4 Alien Scout, Vault, Tournament, Post-Mortem & Mayhem Bench)
 - `igma-mechanisms`: read-only reviews & unchanged `scripts/check_ever_evo_review.py` through `check_ever_evo_v7_review.py`
-- `WorkInProgress`: `main` (v1 `011ccc0` -> v7 -> v8 -> v9/v9.1 -> v9.2 -> v9.3 standalone package)
+- `WorkInProgress`: `main` (v1 `011ccc0` -> v7 -> v8 -> v9/v9.1 -> v9.2 -> v9.3 -> v9.4 standalone package)
+
+### Summary of Ever_Evo v9.4 Anti-Conventionality DeepSeek Leverage & Mayhem Bench
+
+| # | Capability | Ever_Evo v9.4 Implementation & Anti-Conventionality Guardrail |
+|---|---|---|
+| 1 | Per-round Alien Mechanism Scout & persistent `mechanism_vault` (`db.py`, `researcher.py`) | Runs asynchronously on free local GPUs 0-3 while GPUs 4-7 train (`--enable-alien-scout`, `ENABLE_ALIEN_SCOUT=1`); spotlights non-GRU, tiny-state (`<=256`), selective-skipping, scratch, and unusual-op (`complex_mul`, `min`, `max`, `cos`, `einstein`, `state_query_gate`) organisms with exact equations; deterministically verifies every `exp_id` & optional `extracted_subgraph` (`verify_graph_v1`) and strictly forbids `status='validated'` without paired GPU proof |
+| 2 | Bounded anti-conventional Scout slots (`evolution.py`, `orchestrator.py`) | Deterministic `is_conventional_gru_organism` blocks standard GRU+SiLU baselines from stealing Scout slots; caps Scout influence at `<=1` of 3 confirmation slots (`scout_confirm`, preserving 2/3 unbiased `CONFIRMATION_NICHE_RING`) and `<=1` of 13 new proposals (`scout_stepping_stone`, preserving `primitive_scratch`, `markov_guided`, `shuffled_prior_ctrl`, and `>=10` unbiased evolution slots); Mission Control tracks empirical `Strategy A/B` side-by-side |
+| 3 | CPU-verified multi-candidate DeepSeek tournament (`researcher.py`, `orchestrator.py`) | `--ai-tournament-candidates 3` (`AI_TOURNAMENT_CANDIDATES=3`, `max_ai_tokens_per_review=384,000`, `10%` training GPU cap untouched) generates 3 complementary lenses (`alien_vault_mechanism`, `causal_ablation`, `empirical_synthesis`), filters broken proposals on CPU via `validate_research_proposal`, and sends only valid candidates to a Fresh-Context Tournament Critic |
+| 4 | Automatic idempotent post-mortem lessons (`research_lessons`) | `--enable-postmortem` (`ENABLE_POSTMORTEM=1`) dissects completed AI trials into verified `research_lessons` surfaced in `ever_evo_packet_v3` and Mission Control |
+| 5 | Disposable 2-minute H200 Mayhem benchmark (`scripts/bench_h200_mayhem.py`) | Read-only single-GPU benchmark measuring eager vs `torch.compile` (`default`/`reduce-overhead`) parity & speed plus in-process multi-stream CUDA (`1/4/8/12` streams) Rung-0 throughput and watts before building the Rung-0 -> Rung-2 funnel |
 
 ### Summary of Ever_Evo v9.3 Live-H200 Scheduling, Telemetry & Diversity Upgrades (Astra Round-12 Review)
 

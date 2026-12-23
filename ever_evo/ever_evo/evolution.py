@@ -558,6 +558,178 @@ def select_multiseed_confirmation_candidates(
     return out
 
 
+def select_scout_confirmation_candidate(
+    store: EverEvoStore,
+    archive: dict[str, Any],
+    *,
+    target_seeds: tuple[int, ...],
+    arena_mix: str = "v5_reasoning",
+    default_seed_offset: int = 0,
+    exclude_hashes: set[str] | None = None,
+) -> dict[str, Any] | None:
+    """Select at most ONE non-conventional vaulted alien organism needing a missing confirmation seed!
+
+    Anti-conventional-gravity rule: strictly requires `is_conventional_family == False` (conventional GRU
+    variants cannot claim this Scout slot!). Prioritizes `recommended_action == 'confirm_seed2'`, then
+    newest unconfirmed alien bookmark. Returns `None` if no eligible vaulted alien needs confirmation.
+    """
+    req = [int(s) for s in target_seeds]
+    if len(req) < 2:
+        return None
+    excl = set(exclude_hashes or ())
+    vault_entries = store.list_vault_entries(status="bookmarked", non_conventional_only=True, limit=40)
+    if not vault_entries:
+        return None
+    # Prioritize explicit `confirm_seed2` recommendations first, then newest round
+    vault_entries.sort(
+        key=lambda v: (0 if v.get("recommended_action") == "confirm_seed2" else 1, -int(v.get("round_num", 0)), v["vault_id"])
+    )
+    by_h = {str(e["canonical_hash"]): e for e in (archive.get("entries") or []) if not e.get("has_failed_seed")}
+    for v in vault_entries:
+        ch = str(v["canonical_hash"])
+        if ch in excl or ch not in by_h:
+            continue
+        e = by_h[ch]
+        tried = set(e.get("seeds") or []) | set(e.get("failed_seeds") or [])
+        missing = [s for s in req if s not in tried]
+        if not missing:
+            continue
+        proto = dict(e.get("protocol") or {})
+        schedulable_missing: list[int] = []
+        for msd in missing:
+            if proto.get("steps") and proto.get("batch_size") and proto.get("eval_n") and proto.get("split"):
+                ev_sig = compute_eval_contract_sha256(
+                    ch,
+                    seed=int(msd),
+                    steps=int(proto["steps"]),
+                    batch_size=int(proto["batch_size"]),
+                    eval_n=int(proto["eval_n"]),
+                    split=str(proto["split"]),
+                    seed_offset=int(proto.get("seed_offset", default_seed_offset)),
+                    arena_mix=str(proto.get("arena_mix", arena_mix)),
+                    eval_protocol=str(proto.get("eval_protocol_version", EVER_EVO_EVAL_PROTOCOL_VERSION)),
+                )
+                if store.has_eval_signature(ev_sig, include_failed=True):
+                    continue
+            schedulable_missing.append(msd)
+        if schedulable_missing:
+            return {
+                "entry": e,
+                "missing_seeds": schedulable_missing,
+                "niche": f"scout:{v.get('novelty_category', 'alien')}",
+                "vault_id": v["vault_id"],
+                "protocol": proto,
+            }
+    return None
+
+
+def build_scout_stepping_stone_proposal(
+    store: EverEvoStore,
+    archive: dict[str, Any],
+    rng: random.Random,
+    *,
+    dim: int = 128,
+    policy: CampaignPolicy | None = None,
+    avoid_hashes: set[str] | None = None,
+    host_offset: int = 0,
+) -> dict[str, Any] | None:
+    """Build at most ONE explicitly tagged `scout_stepping_stone` proposal from a non-conventional vaulted alien!
+
+    Alternates cleanly between:
+      - Mutating a vaulted alien organism (protecting its non-conventional lineage from GRU extinction), and
+      - Crossing a vaulted alien organism with an unrelated high-Q parent (testing alien mechanism transfer).
+    Strictly rejects conventional GRU vault items and never touches `primitive_scratch` / `markov_guided` / `shuffled_prior_ctrl`!
+    """
+    pol = policy or CampaignPolicy()
+    seen_hashes = set(avoid_hashes or ())
+    vault_entries = [
+        v for v in store.list_vault_entries(non_conventional_only=True, limit=40)
+        if v.get("status") in ("bookmarked", "confirmed")
+    ]
+    if not vault_entries:
+        return None
+    by_h = {str(e["canonical_hash"]): e for e in (archive.get("entries") or []) if not e.get("has_failed_seed")}
+    elig_vault = [
+        (v, by_h[str(v["canonical_hash"])])
+        for v in vault_entries
+        if str(v["canonical_hash"]) in by_h
+    ]
+    if not elig_vault:
+        return None
+
+    v_pick, ent_pick = elig_vault[int(host_offset) % len(elig_vault)]
+    lib_rows = store.list_blueprints(statuses=ELIGIBLE_LIBRARY_STATUSES, include_fixtures=False)
+    eligible_bps = [
+        BlueprintSpec.from_dict(b["spec"])
+        for b in lib_rows
+        if b["kind"] in ("subgraph", "cell", "adapter") and not blueprint_contains_vreg_read(b["spec"])
+    ]
+    markov_prior = fit_markov_op_prior(archive)
+
+    # Alternate between unrelated crossover into a strong parent (even rounds) and protecting via mutation (odd rounds)
+    if (int(host_offset) % 2 == 0) and len(archive.get("entries") or []) >= 2:
+        rf_v = set(ent_pick.get("root_founders") or [str(ent_pick["canonical_hash"])[:12]])
+        partners = [
+            e for e in (archive.get("entries") or [])
+            if (not e.get("has_failed_seed"))
+            and str(e["canonical_hash"]) != str(ent_pick["canonical_hash"])
+            and not (set(e.get("root_founders") or [str(e["canonical_hash"])[:12]]) & rf_v)
+        ]
+        if partners:
+            partner = partners[0]  # highest-Q unrelated partner!
+            xg = crossover_unrelated_parents(partner["graph"], ent_pick["graph"], rng, policy=pol, dim=dim)
+            if xg is not None and xg.canonical_hash not in seen_hashes:
+                vr = verify_graph_v1(xg, policy=pol)
+                if vr["valid"]:
+                    xg_m = EverEvoGraph(
+                        nodes=xg.nodes,
+                        edges=xg.edges,
+                        name=f"{xg.name}_ss",
+                        parent_ids=xg.parent_ids,
+                        root_founders=xg.root_founders,
+                        metadata={
+                            **xg.metadata,
+                            "scout_vault_id": v_pick["vault_id"],
+                            "scout_mode": "vault_crossover",
+                            "recipient_host": str(partner["host_id"]),
+                            "donor_host": str(ent_pick["host_id"]),
+                        },
+                    )
+                    return {
+                        "strategy": "scout_stepping_stone",
+                        "bucket": "evolution",
+                        "host_id": str(partner["host_id"]),
+                        "parent_hashes": [str(partner["canonical_hash"]), str(ent_pick["canonical_hash"])],
+                        "vault_id": v_pick["vault_id"],
+                        "graph": xg_m,
+                    }
+
+    # Protected mutation of the vaulted alien organism itself!
+    for _ in range(6):
+        child_g, mut_op = mutate_graph_v1(
+            ent_pick["graph"], rng, policy=pol, eligible_blueprints=eligible_bps, dim=dim, markov_prior=markov_prior
+        )
+        if child_g.canonical_hash not in seen_hashes and verify_graph_v1(child_g, policy=pol)["valid"]:
+            cg_m = EverEvoGraph(
+                nodes=child_g.nodes,
+                edges=child_g.edges,
+                name=f"{child_g.name}_ss",
+                parent_ids=child_g.parent_ids,
+                root_founders=child_g.root_founders,
+                metadata={**child_g.metadata, "scout_vault_id": v_pick["vault_id"], "scout_mode": "vault_mutation", "mutation": mut_op},
+            )
+            return {
+                "strategy": "scout_stepping_stone",
+                "bucket": "evolution",
+                "host_id": str(ent_pick["host_id"]),
+                "parent_hashes": [str(ent_pick["canonical_hash"])],
+                "vault_id": v_pick["vault_id"],
+                "mutation_op": mut_op,
+                "graph": cg_m,
+            }
+    return None
+
+
 # ---------------------------------------------------------------------------
 # True Conditional Pair-Transition Markov Prior (+ Matched Shuffled-Score Ctrl!)
 # ---------------------------------------------------------------------------

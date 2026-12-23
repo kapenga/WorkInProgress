@@ -483,7 +483,7 @@ class BudgetPolicy:
     review_trigger_new_evals: int = 24                  # Trigger automatic review after 24 new evals (reachable within budget!)
     review_trigger_hours: float = 6.0
     review_trigger_budget_frac: float = 0.25            # Or once 25% of search budget is consumed
-    max_ai_tokens_per_review: int = 192_000             # Covers 2-pass DeepSeek reasoning + optional revision cleanly
+    max_ai_tokens_per_review: int = 384_000             # Covers multi-candidate DeepSeek tournament + critic + revision on local GPUs 0-3
     max_ai_retries: int = 2
     max_ai_revisions: int = 1
     max_trial_jobs_per_proposal: int = 12
@@ -529,6 +529,11 @@ class ResearcherConfig:
     max_tokens: int = 8192                              # Allows reasoning tokens + complete JSON blueprint without truncation!
     prompt_version: str = "neural_mechanic_v2"
     allow_remote_hosts: bool = False                    # Strictly reject non-localhost URLs unless explicitly opted in
+    enable_alien_scout: bool = False                    # Opt-in per-round Alien Mechanism Scout -> mechanism_vault (GPUs 0-3)
+    scout_max_bookmarks_per_round: int = 2              # Max new alien bookmarks per round
+    scout_timeout_seconds: float = 90.0                 # Non-blocking short timeout for per-round Scout calls
+    tournament_candidates: int = 1                      # 1 = classic 2-pass; 3 = multi-lens CPU-verified tournament on local GPUs 0-3
+    enable_postmortem_lessons: bool = False             # Opt-in post-mortem autopsy -> research_lessons after completed AI trials
 
     def validate_local_only(self) -> None:
         validate_local_endpoint_url(self.base_url, allow_remote_hosts=self.allow_remote_hosts)

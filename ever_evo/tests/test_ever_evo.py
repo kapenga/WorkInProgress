@@ -2880,9 +2880,9 @@ class EverEvoTests(unittest.TestCase):
             validate_research_proposal,
         )
 
-        # 1) Policy defaults: 192,000 review tokens, 10% AI compute cap preserved, resume-compatible!
+        # 1) Policy defaults: >=192,000 review tokens, 10% AI compute cap preserved, resume-compatible!
         bp_def = BudgetPolicy()
-        self.assertEqual(bp_def.max_ai_tokens_per_review, 192_000)
+        self.assertGreaterEqual(bp_def.max_ai_tokens_per_review, 192_000)
         self.assertAlmostEqual(bp_def.max_ai_trial_gpu_frac, 0.10, places=6)
         cfg_old = EverEvoConfig(workspace_dir="tmp_w", journal_mode="live", budget=BudgetPolicy(max_ai_tokens_per_review=96_000))
         cfg_new = EverEvoConfig(workspace_dir="tmp_w", journal_mode="live", budget=BudgetPolicy(max_ai_tokens_per_review=192_000))
@@ -3229,6 +3229,315 @@ class EverEvoTests(unittest.TestCase):
             self.assertIn("B/PreB", rendered)
             self.assertIn("3950", rendered)
             self.assertIn("Milestone (<1M, Sd>=2, Q>=42%, Swap>=85%, H1&H2>=60%)", rendered)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_22_v94_alien_scout_vault_anti_conventional_guard_tournament_and_postmortem(self) -> None:
+        """v9.4 regressions for Balanced Anti-Conventionality DeepSeek Scout, Vault, Tournament & Post-Mortem:
+
+          1) Policy defaults: `max_ai_tokens_per_review == 384_000` with preserved `10%` AI GPU trial cap;
+             `ResearcherConfig` v9.4 flags default off (`enable_alien_scout=False`, `tournament_candidates=1`,
+             `enable_postmortem_lessons=False`) and do NOT alter `immutable_policy_sha256()`.
+          2) Anti-conventional-gravity filter (`is_conventional_gru_organism`):
+             - Standard GRU (`S=512`, `B/tok=8832`) -> True (BLOCKED from stealing Scout slots!);
+             - Single-vector `complex_mul + min` alien (`S=128`) -> False (ELIGIBLE!);
+             - Selective-skipping GRU (`B/tok=4111`) -> False (ELIGIBLE!);
+             - `hilbert_delta` host -> False (ELIGIBLE!).
+          3) `run_alien_mechanism_scout` validates `exp_id`s against SQLite (rejects fabricated IDs), verifies
+             optional `extracted_subgraph` via `verify_graph_v1`, refuses `status='validated'`, and lets ONLY
+             non-conventional vaulted aliens win `scout_confirm` (1/3 confirmations) and `scout_stepping_stone`
+             (1/13 new proposals) on 16-lane rounds while keeping `primitive_scratch` & 2/3 ring confirmations intact.
+          4) Multi-candidate CPU-verified tournament (`tournament_candidates=3`) filters out a defective candidate
+             before calling the Fresh-Context Tournament Critic and validates the winning candidate cleanly.
+          5) `run_experiment_postmortem` records idempotent lessons in `research_lessons`, surfaces Vault + Lessons
+             in `ever_evo_packet_v3`, renders cleanly in `dashboard_ever_evo.py`, and `bench_h200_mayhem.py` runs
+             cleanly on CPU smoke mode.
+        """
+        from dataclasses import replace as dc_replace
+        import importlib.util
+        import subprocess
+        import sys
+        from ever_evo.config import (
+            EVER_EVO_EVAL_PROTOCOL_VERSION,
+            BudgetPolicy,
+            EverEvoConfig,
+            HARDWARE_PRESETS,
+            ResearcherConfig,
+        )
+        from ever_evo.evolution import (
+            build_measured_population_archive,
+            build_scout_stepping_stone_proposal,
+            select_scout_confirmation_candidate,
+        )
+        import ever_evo.executor as ex
+        from ever_evo.graph_ir import (
+            EverEvoGraph,
+            GraphEdgeV1,
+            GraphNodeV1,
+            make_internal_register_recurrent_host,
+        )
+        from ever_evo.orchestrator import run_continuous_campaign, run_research_cycle, seed_initial_library
+        from ever_evo.researcher import (
+            ResearchToolbox,
+            is_conventional_gru_organism,
+            run_alien_mechanism_scout,
+            run_experiment_postmortem,
+        )
+
+        # 1) Policy & resume-compatibility checks
+        bp = BudgetPolicy()
+        self.assertEqual(bp.max_ai_tokens_per_review, 384_000)
+        self.assertAlmostEqual(bp.max_ai_trial_gpu_frac, 0.10, places=6)
+        rc_off = ResearcherConfig()
+        self.assertFalse(rc_off.enable_alien_scout)
+        self.assertEqual(rc_off.tournament_candidates, 1)
+        self.assertFalse(rc_off.enable_postmortem_lessons)
+        cfg_a = EverEvoConfig(workspace_dir="w_a", journal_mode="live", researcher=ResearcherConfig(mode="live_local"))
+        cfg_b = EverEvoConfig(
+            workspace_dir="w_a", journal_mode="live",
+            researcher=ResearcherConfig(mode="live_local", enable_alien_scout=True, tournament_candidates=3, enable_postmortem_lessons=True),
+        )
+        self.assertEqual(cfg_a.immutable_policy_sha256(), cfg_b.immutable_policy_sha256())
+
+        # 2) Anti-conventional-gravity classifier
+        g_gru = make_internal_register_recurrent_host("gru_internal_reg", dim=128)
+        g_hil = make_internal_register_recurrent_host("hilbert_internal_reg", dim=128)
+        g_alien = EverEvoGraph(
+            nodes=(
+                GraphNodeV1(dim=128, op="input"),
+                GraphNodeV1(dim=128, op="linear"),
+                GraphNodeV1(dim=128, op="reg_read", bound="rmsnorm", use_pub_bus=True),
+                GraphNodeV1(dim=128, op="min", bound="tanh_clamp"),
+                GraphNodeV1(dim=128, op="complex_mul", bound="rmsnorm"),
+                GraphNodeV1(dim=128, op="output", bound="rmsnorm"),
+            ),
+            edges=(
+                GraphEdgeV1(0, 1, 0, "linear", 0),
+                GraphEdgeV1(1, 2, 0, "linear", 0),
+                GraphEdgeV1(2, 3, 0, "linear", 0),
+                GraphEdgeV1(4, 3, 1, "linear", 0),
+                GraphEdgeV1(3, 4, 0, "linear", 0),
+                GraphEdgeV1(1, 4, 0, "linear", 1),
+                GraphEdgeV1(4, 5, 0, "linear", 0),
+            ),
+            name="alien_complex_min_1vec",
+            root_founders=("alien_f01",),
+        )
+        self.assertTrue(is_conventional_gru_organism(g_gru.to_dict(), state_floats=512, bytes_per_tok=8832.0))
+        self.assertFalse(is_conventional_gru_organism(g_gru.to_dict(), state_floats=512, bytes_per_tok=4111.0))
+        self.assertFalse(is_conventional_gru_organism(g_alien.to_dict(), state_floats=128, bytes_per_tok=8802.0))
+        self.assertFalse(is_conventional_gru_organism(g_hil.to_dict(), state_floats=512, bytes_per_tok=8832.0))
+
+        td = Path(tempfile.mkdtemp(prefix="ee_v94_"))
+        try:
+            st = EverEvoStore(td / "v94.sqlite", journal_mode="offline_demo")
+            seed_initial_library(st, dim=128)
+            proto = {
+                "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION,
+                "split": "dev", "arena_mix": "v5_reasoning", "steps": 1800,
+                "batch_size": 128, "eval_n": 64, "seed_offset": 4_100_000,
+            }
+            for tag, g_obj, hid, orig, qv, swv, h1v, h2v, st_f in [
+                ("gru_conv", g_gru, "gru_internal_reg", "campaign_r1:structural_mutation", 0.41, 0.90, 0.35, 0.37, 512),
+                ("alien_cm", g_alien, "shuffled_prior_ctrl", "campaign_r1:shuffled_prior_ctrl", 0.35, 0.91, 0.58, 0.70, 128),
+                ("hil_alt", g_hil, "hilbert_internal_reg", "campaign_r1:component_composition", 0.34, 0.82, 0.44, 0.46, 512),
+            ]:
+                st.record_experiment({
+                    "row_key": f"ever_evo:{tag}:s6101",
+                    "exp_id": f"ee:{tag}_s6101",
+                    "source_version": "ever_evo",
+                    "arch_id": f"EE_{g_obj.canonical_hash[:12]}",
+                    "canonical_hash": g_obj.canonical_hash,
+                    "host_id": hid, "seed": 6101, "rung": 2, "split": "dev", "stage": "evolution",
+                    "gen": 1, "mode": "learned_access", "stable": True, "origin": orig,
+                    "root_founders": list(g_obj.root_founders or (g_obj.canonical_hash[:12],)),
+                    "genome": g_obj.to_dict(),
+                    "protocol": proto,
+                    "metrics": {
+                        "quality_q": qv, "evo8_legacy_overall": 0.30, "knowledge_mean": 0.59,
+                        "world_swap_probe": {"both_correct_frac": swv},
+                        "hop2_cf_probe": {"hop1_only_cf": {"both_correct_frac": h1v, "n_pairs": 64}, "hop2_only_cf": {"both_correct_frac": h2v, "n_pairs": 64}},
+                        "reg_telemetry": {"bytes_read_per_tok": 8800.0, "reads_per_eval_pos": 1.0, "pre_answer_bytes_per_pos": 8700.0},
+                    },
+                    "cost": {"parameters": 211_600 if tag == "alien_cm" else 550_000, "total_state_floats": st_f, "tokens_per_second": 25_000.0},
+                })
+
+            # Vault strictly rejects status='validated'
+            with self.assertRaises(ValueError):
+                st.upsert_vault_entry(
+                    exp_id="ee:alien_cm_s6101", arch_id="EE_x", canonical_hash=g_alien.canonical_hash,
+                    host_id="shuffled_prior_ctrl", round_num=1, novelty_category="tiny_state",
+                    alien_property="test", status="validated",
+                )
+
+            # 3) Alien Mechanism Scout validates real exp_ids, rejects fabricated IDs, verifies extracted_subgraph,
+            #    and blocks conventional GRU from claiming scout_confirm / scout_stepping_stone!
+            class _FakeScoutClient:
+                model_id = "fake_deepseek_scout"
+                def chat_json(self, sys_p, payload, **kw):
+                    return {
+                        "round_observation": "Single-vector complex_mul+min alien hit 70% H2CF.",
+                        "bookmarks": [
+                            {
+                                "exp_id": "ee:fabricated_ghost_999",
+                                "novelty_category": "tiny_state",
+                                "alien_property": "Hallucinated organism.",
+                                "conventional_bias_check": "Fake.",
+                                "recommended_action": "confirm_seed2",
+                            },
+                            {
+                                "exp_id": "ee:gru_conv_s6101",
+                                "novelty_category": "other",
+                                "alien_property": "Conventional GRU baseline.",
+                                "conventional_bias_check": "Actually GRU.",
+                                "recommended_action": "confirm_seed2",
+                            },
+                            {
+                                "exp_id": "ee:alien_cm_s6101",
+                                "novelty_category": "tiny_state",
+                                "alien_property": "1-vector S=128 min+complex_mul recurrence hitting 70% H2CF.",
+                                "conventional_bias_check": "Zero GRU/SiLU cells; uses complex_mul+min.",
+                                "recommended_action": "confirm_seed2",
+                                "extracted_subgraph": {
+                                    "entry_nodes": [0], "exit_node": 1,
+                                    "nodes": [
+                                        {"dim": 128, "op": "min", "bound": "tanh_clamp", "init_mode": "zeros"},
+                                        {"dim": 128, "op": "complex_mul", "bound": "rmsnorm", "init_mode": "zeros"},
+                                    ],
+                                    "edges": [
+                                        {"src": 0, "dst": 1, "delay": 0, "etype": "linear", "port": 0},
+                                        {"src": 1, "dst": 0, "delay": 1, "etype": "linear", "port": 0},
+                                    ],
+                                },
+                            },
+                        ],
+                    }, {"total_tokens": 1800, "model_id": "fake_deepseek_scout"}
+
+            sc_out = run_alien_mechanism_scout(st, _FakeScoutClient(), round_num=1, max_bookmarks=3, dim=128)
+            self.assertEqual(sc_out["status"], "completed")
+            self.assertEqual(sc_out["bookmarks_added"], 2)  # gru_conv (flagged conventional!) + alien_cm; ghost rejected!
+            self.assertTrue(any("fabricated_ghost_999" in x for x in sc_out["rejected"]))
+            vault_all = {v["canonical_hash"]: v for v in st.list_vault_entries()}
+            self.assertTrue(vault_all[g_gru.canonical_hash]["is_conventional_family"])
+            self.assertFalse(vault_all[g_alien.canonical_hash]["is_conventional_family"])
+            self.assertTrue(bool(vault_all[g_alien.canonical_hash]["extracted_subgraph"]))
+
+            # Scout confirmation & stepping-stone selectors MUST skip conventional GRU and pick ONLY `alien_cm`!
+            arch_v = build_measured_population_archive(st, eligible_for_breeding_only=True)
+            sc_conf = select_scout_confirmation_candidate(st, arch_v, target_seeds=(6101, 6102))
+            self.assertIsNotNone(sc_conf)
+            self.assertEqual(sc_conf["entry"]["canonical_hash"], g_alien.canonical_hash)
+            ss_prop = build_scout_stepping_stone_proposal(st, arch_v, random.Random(7), dim=128, host_offset=1)
+            self.assertIsNotNone(ss_prop)
+            self.assertEqual(ss_prop["strategy"], "scout_stepping_stone")
+            self.assertEqual(ss_prop["vault_id"], vault_all[g_alien.canonical_hash]["vault_id"])
+
+            # 4) Multi-candidate CPU-prevalidated tournament (`tournament_candidates=3`)
+            class _FakeTournamentClient:
+                model_id = "fake_deepseek_tourney"
+                def __init__(self):
+                    self.calls = []
+                def chat_json(self, sys_p, payload, **kw):
+                    if "tournament_critic_schema" in payload:
+                        self.calls.append(("tournament_critic", len(payload["tournament_candidates"])))
+                        return {
+                            "selected_candidate_index": len(payload["tournament_candidates"]) - 1,
+                            "verdict": "approve",
+                            "selection_rationale": "Zero query-state ablation cleanly tests multi-hop mechanism.",
+                            "identified_confounders": ["observational_only"],
+                            "cheaper_falsification_test": "Frozen-weight zero_query_state check on control.",
+                        }, {"total_tokens": 900, "model_id": self.model_id}
+                    lens_id = (payload.get("tournament_lens") or {}).get("lens_id", "single")
+                    self.calls.append(("proposer", lens_id))
+                    if lens_id == "alien_vault_mechanism":
+                        # Deliberately broken candidate (fabricated citation!) -> MUST be filtered out on CPU before Critic!
+                        return {
+                            "action": "request_ablation", "ablation_kind": "zero_query_state",
+                            "proposal_name": "Broken fabricated cite", "cited_exp_ids": ["ee:not_real_000"],
+                            "hypothesis_statement": "x", "strongest_competing_explanation": "y",
+                            "what_would_change_mind": "z", "target_host": "gru_internal_reg", "failure_criterion": "f",
+                        }, {"total_tokens": 700, "model_id": self.model_id}
+                    ab_k = "zero_query_state" if lens_id == "causal_ablation" else "shuffle_query_state"
+                    return {
+                        "action": "request_ablation", "ablation_kind": ab_k,
+                        "proposal_name": f"Valid {ab_k} causal probe",
+                        "cited_exp_ids": ["ee:alien_cm_s6101"],
+                        "hypothesis_statement": "Recurrent state carries hop-1 entity into hop-2 query.",
+                        "strongest_competing_explanation": "W=4 token bus explains all retrieval.",
+                        "what_would_change_mind": "No drop in hop2_cf under intervention.",
+                        "target_host": "evo8_d17194ce_internal_reg",
+                        "failure_criterion": "Delta hop2_cf < 2pp.",
+                    }, {"total_tokens": 800, "model_id": self.model_id}
+
+            cfg_t = EverEvoConfig(
+                workspace_dir=str(td), journal_mode="offline_demo",
+                budget=BudgetPolicy(total_search_gpu_seconds=36_000.0, max_ai_tokens_per_review=384_000),
+                researcher=ResearcherConfig(mode="scripted", tournament_candidates=3, enable_alien_scout=True, enable_postmortem_lessons=True),
+            )
+            tc_cli = _FakeTournamentClient()
+            cy_t = run_research_cycle(
+                st, cfg_t, tc_cli, cycle_index=1, steps=4, batch_size=32, eval_n=8,
+                target_dim=128, split="smoke", device_str="cpu", estimated_job_gpu_s=10.0, stop_after_stage="validated",
+            )
+            self.assertEqual(cy_t["status"], "validated", msg=str(cy_t.get("validation")))
+            # Critic saw ONLY the 2 CPU-prevalidated candidates (broken candidate 0 was filtered out before Critic!)
+            self.assertIn(("tournament_critic", 2), tc_cli.calls)
+            self.assertEqual(cy_t["proposal"]["ablation_kind"], "shuffle_query_state")
+
+            # 5) Post-mortem autopsy records idempotent lesson + surfaces in packet & dashboard!
+            st.update_cycle(
+                cy_t["cycle_id"],
+                status="completed",
+                outcome={"candidate_exp_ids": ["ee:alien_cm_s6101"], "control_exp_ids": ["ee:gru_conv_s6101"]},
+                decision={"verdict": "negative_or_inconclusive", "per_host": {"evo8_d17194ce_internal_reg": {"paired_delta_q_mean": -0.012}}},
+            )
+            class _FakePMClient:
+                model_id = "fake_deepseek_pm"
+                def chat_json(self, sys_p, payload, **kw):
+                    return {
+                        "title": "Shuffle ablation dropped hop2_cf cleanly",
+                        "mechanism_takeaway": "Shuffling query state broke multi-hop alignment without harming W=4 direct swaps.",
+                        "next_experimental_clue": "Transplant complex_mul+min into gru_internal_reg.",
+                        "cited_exp_ids": ["ee:alien_cm_s6101"],
+                    }, {"total_tokens": 600, "model_id": self.model_id}
+
+            pm1 = run_experiment_postmortem(st, _FakePMClient(), cy_t["cycle_id"])
+            pm2 = run_experiment_postmortem(st, _FakePMClient(), cy_t["cycle_id"])
+            self.assertEqual(pm1["status"], "recorded")
+            self.assertEqual(pm2["status"], "already_recorded")  # strictly idempotent!
+
+            pkt_v = ResearchToolbox(st).build_compact_evidence_packet(source_version="auto", include_exposure=False)
+            self.assertIn("alien_mechanism_vault", pkt_v)
+            self.assertIn("research_lessons", pkt_v)
+            self.assertEqual(len(pkt_v["research_lessons"]), 1)
+
+            # Dashboard renders Vault, Lessons & Strategy A/B cleanly!
+            dash_path = Path(__file__).resolve().parent.parent / "scripts" / "dashboard_ever_evo.py"
+            spec = importlib.util.spec_from_file_location("dashboard_ever_evo_v94", str(dash_path))
+            assert spec is not None and spec.loader is not None
+            dash_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(dash_mod)
+            cfg_t.save()
+            # Ensure dashboard finds `ever_evo_offline_demo.sqlite` in `td`
+            shutil.copyfile(td / "v94.sqlite", td / "ever_evo_offline_demo.sqlite")
+            rendered = dash_mod.render_dashboard(td, journal_mode="offline_demo", use_color=False)
+            self.assertIn("ALIEN MECHANISM VAULT, LESSONS & STRATEGY A/B SCOREBOARD", rendered)
+            self.assertIn("tiny_state", rendered)
+            self.assertIn("Lesson [cycle_001/negative_or_inconclusive]", rendered)
+            self.assertIn("Strategy A/B:", rendered)
+
+            # 6) Disposable mayhem speed benchmark runs cleanly in CPU smoke mode!
+            bench_path = Path(__file__).resolve().parent.parent / "scripts" / "bench_h200_mayhem.py"
+            out_b = td / "bench_cpu.json"
+            proc_b = subprocess.run(
+                [sys.executable, str(bench_path), "--device", "cpu", "--skip-compile", "--dim", "64",
+                 "--r0-batch-size", "4", "--seq-len", "8", "--streams", "1", "2", "--stream-steps", "2",
+                 "--out-json", str(out_b)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(proc_b.returncode, 0, msg=proc_b.stderr)
+            b_data = json.loads(out_b.read_text(encoding="utf-8"))
+            self.assertEqual(len(b_data["multistream_results"]), 2)
         finally:
             shutil.rmtree(td, ignore_errors=True)
 

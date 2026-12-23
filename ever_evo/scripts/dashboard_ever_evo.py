@@ -203,6 +203,29 @@ def _load_snapshot(db_path: Path) -> dict[str, Any]:
             )
         ]
 
+        try:
+            vault = [
+                dict(r)
+                for r in con.execute(
+                    "SELECT vault_id, round_num, exp_id, arch_id, canonical_hash, status, novelty_category, "
+                    "alien_property, recommended_action, is_conventional_family, scout_tokens, updated_utc "
+                    "FROM mechanism_vault ORDER BY round_num DESC, created_utc DESC LIMIT 12"
+                )
+            ]
+        except sqlite3.OperationalError:
+            vault = []
+
+        try:
+            lessons = [
+                dict(r)
+                for r in con.execute(
+                    "SELECT lesson_id, source_kind, source_id, title, verdict, mechanism_takeaway, "
+                    "next_experimental_clue, created_utc FROM research_lessons ORDER BY created_utc DESC LIMIT 6"
+                )
+            ]
+        except sqlite3.OperationalError:
+            lessons = []
+
         now_ep = time.time()
         window_cut = now_ep - 86400.0
         budget_rows = [
@@ -221,6 +244,8 @@ def _load_snapshot(db_path: Path) -> dict[str, Any]:
             "jobs": jobs,
             "cycles": cycles,
             "blueprints": blueprints,
+            "vault": vault,
+            "lessons": lessons,
             "budget_rows": budget_rows,
         }
     finally:
@@ -450,6 +475,8 @@ def _aggregate_ee(ee_rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
             "unrelated_crossover": "crossover",
             "markov_guided": "markov",
             "shuffled_prior_ctrl": "shuf_ctrl",
+            "scout_stepping_stone": "scout_ss",
+            "scout_confirm": "scout_cfm",
         }
         origins = sorted({_alias.get(x["origin"].split(":")[-1], x["origin"].split(":")[-1]) for x in vals if x["origin"]})
         archs.append({
@@ -782,6 +809,64 @@ def render_dashboard(workspace: Path, *, journal_mode: str = "live", use_color: 
     promoted = [b for b in snap["blueprints"] if b["status"] in ("validated", "established") and not b["blueprint_id"].startswith("bp_cell_")]
     if promoted:
         lines.append("  Promoted Blueprints: " + ", ".join(f"{b['blueprint_id']} v{b['version']} ({b['status']})" for b in promoted))
+
+    # Alien Mechanism Vault, Post-Mortem Lessons & Strategy A/B Scoreboard (v9.4)
+    vault_items = snap.get("vault") or []
+    lesson_items = snap.get("lessons") or []
+    last_scout = kv.get("last_alien_scout_status") or {}
+    if vault_items or lesson_items or last_scout:
+        lines.append("")
+        lines.append(c.bold("  --- ALIEN MECHANISM VAULT, LESSONS & STRATEGY A/B SCOREBOARD ---"))
+        by_hash_arch = {x["hash"]: x for x in ee_archs}
+        if vault_items:
+            lines.append(c.dim(f"  {'Vault ID':<18} {'St':<9} {'Cat':<17} {'Sd':>2} {'Q':>6} {'Swap':>6} {'H2CF':>6}  {'Alien Property'}"))
+            for v in vault_items[:6]:
+                ai = by_hash_arch.get(v["canonical_hash"])
+                sd_s = f"{ai['n_seeds']:>2}" if ai else " ?"
+                q_s = _fmt_pct(ai["q"], 6) if ai else "    --"
+                sw_s = _fmt_pct(ai["swap"], 6) if ai else "    --"
+                h2_s = _fmt_pct(ai["h2"], 6) if ai else "    --"
+                st_v = str(v["status"])[:9]
+                st_col = c.green(f"{st_v:<9}") if st_v == "confirmed" else (c.cyan(f"{st_v:<9}") if st_v == "bookmarked" else c.dim(f"{st_v:<9}"))
+                lines.append(
+                    f"  {v['vault_id']:<18} {st_col} {str(v['novelty_category'])[:17]:<17} {sd_s} {q_s} {sw_s} {h2_s}  {str(v['alien_property'])[:52]}"
+                )
+        elif last_scout:
+            lines.append(f"  Scout Status: {last_scout.get('status')} (rd={last_scout.get('ran_during_round')}, added={last_scout.get('bookmarks_added', 0)})")
+        if lesson_items:
+            for ls in lesson_items[:3]:
+                lines.append(
+                    f"  Lesson [{ls['source_id']}/{ls['verdict']}]: {str(ls['mechanism_takeaway'])[:94]}"
+                )
+        # Compact empirical A/B strategy comparison (watch Scout vs Scratch/Evolution!)
+        by_strat: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for r in ee_rows:
+            if not r["stable"] or r["q"] is None:
+                continue
+            orig_tok = r["origin"].split(":")[-1] if ":" in r["origin"] else r["origin"]
+            s_lbl = {
+                "primitive_scratch": "scratch",
+                "shuffled_prior_ctrl": "shuf_ctrl",
+                "markov_guided": "markov",
+                "structural_mutation": "struct_mut",
+                "unrelated_crossover": "crossover",
+                "component_composition": "comp_comp",
+                "scout_stepping_stone": "scout_ss",
+            }.get(orig_tok, "scout_cfm" if r["origin"].startswith("scout_confirm") else "")
+            if s_lbl:
+                by_strat[s_lbl].append(r)
+        if by_strat:
+            ab_parts = []
+            for sk in ("scratch", "shuf_ctrl", "markov", "struct_mut", "crossover", "scout_ss", "scout_cfm"):
+                grp = by_strat.get(sk)
+                if not grp:
+                    continue
+                mq = sum(x["q"] for x in grp) / len(grp)
+                bh2 = max((x["h2"] or 0.0) for x in grp)
+                ab_parts.append(f"{sk}(n={len(grp)}):avgQ={mq*100:.1f}%/maxH2={bh2*100:.0f}%")
+            lines.append("  Strategy A/B: " + " | ".join(ab_parts[:4]))
+            if len(ab_parts) > 4:
+                lines.append("                " + " | ".join(ab_parts[4:]))
 
     # Active in-flight lanes
     leased_jobs = [j for j in jobs if j["status"] == "leased"]

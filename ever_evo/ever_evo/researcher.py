@@ -669,7 +669,14 @@ class ResearchToolbox:
             "lineage_inflation_flagged": raw_anc.get("lineage_inflation_flagged", False),
             "shared_by_all_top_k": list(raw_anc.get("shared_by_all_top_k") or [])[:3],
         }
-        return {
+        # Surface compact Alien Mechanism Vault & Post-Mortem Lessons ONLY when non-empty (zero bloat on fresh DBs!)
+        vault_rows = self.store.list_vault_entries(limit=6)
+        lesson_rows = self.store.list_research_lessons(limit=6)
+        for vr in vault_rows:
+            if vr["exp_id"] and vr["exp_id"] not in resolvable_ids:
+                resolvable_ids.append(vr["exp_id"])
+
+        pkt_out: dict[str, Any] = {
             "evidence_schema": "ever_evo_packet_v3",
             "source_version": eff_sv,
             "experiment_counts": exp_counts,
@@ -723,6 +730,33 @@ class ResearchToolbox:
             ],
             "available_unrelated_hosts": list(AVAILABLE_INTERNAL_HOSTS_V1),
         }
+        if vault_rows:
+            pkt_out["alien_mechanism_vault"] = [
+                {
+                    "vault_id": v["vault_id"],
+                    "exp_id": v["exp_id"],
+                    "arch_id": v["arch_id"],
+                    "status": v["status"],
+                    "novelty_category": v["novelty_category"],
+                    "alien_property": v["alien_property"],
+                    "recommended_action": v["recommended_action"],
+                    "is_conventional_family": v["is_conventional_family"],
+                    "has_extracted_subgraph": bool(v.get("extracted_subgraph")),
+                }
+                for v in vault_rows
+            ]
+        if lesson_rows:
+            pkt_out["research_lessons"] = [
+                {
+                    "lesson_id": ls["lesson_id"],
+                    "source_id": ls["source_id"],
+                    "verdict": ls["verdict"],
+                    "mechanism_takeaway": ls["mechanism_takeaway"],
+                    "next_experimental_clue": ls["next_experimental_clue"],
+                }
+                for ls in lesson_rows
+            ]
+        return pkt_out
 
 
 # ---------------------------------------------------------------------------
@@ -827,17 +861,30 @@ class LiveDeepSeekClient:
                 "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
             }
 
-    def chat_json(self, system_prompt: str, user_payload: dict[str, Any], *, max_tokens: int | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+    def chat_json(
+        self,
+        system_prompt: str,
+        user_payload: dict[str, Any],
+        *,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         mid = self._discovered_model_id or self.discover_model_id()
-        # Inject explicit bounded schemas & allowed ops automatically on live calls!
+        # Inject explicit bounded schemas & allowed ops automatically on Proposer/Critic calls,
+        # without clobbering specialized Scout/Post-Mortem/Tournament schemas!
         enriched = dict(user_payload)
-        if "proposal_to_critique" in enriched:
-            enriched.setdefault("critic_schema", CRITIC_SCHEMA_V2)
-        else:
-            enriched.setdefault("proposal_schema", PROPOSAL_SCHEMA_V2)
+        has_custom_schema = any(
+            k in enriched for k in ("scout_schema", "postmortem_schema", "tournament_critic_schema")
+        )
+        if not has_custom_schema:
+            if "proposal_to_critique" in enriched:
+                enriched.setdefault("critic_schema", CRITIC_SCHEMA_V2)
+            else:
+                enriched.setdefault("proposal_schema", PROPOSAL_SCHEMA_V2)
 
         user_json_str = json.dumps(enriched, sort_keys=True)
         cur_max_tokens = int(max_tokens or self.cfg.max_tokens)
+        eff_timeout = float(timeout) if timeout is not None else float(self.cfg.timeout_seconds)
         cum_prompt_tokens = 0
         cum_completion_tokens = 0
         cum_total_tokens = 0
@@ -856,13 +903,13 @@ class LiveDeepSeekClient:
                 ],
             }
             try:
-                resp = self._http_json("POST", "/chat/completions", body=body)
+                resp = self._http_json("POST", "/chat/completions", body=body, timeout=eff_timeout)
             except urllib.error.HTTPError as exc:
                 if exc.code in (400, 422):
                     # Local server rejected response_format; retry once cleanly without response_format!
                     body.pop("response_format", None)
                     try:
-                        resp = self._http_json("POST", "/chat/completions", body=body)
+                        resp = self._http_json("POST", "/chat/completions", body=body, timeout=eff_timeout)
                     except urllib.error.HTTPError as exc2:
                         raise EndpointUnavailableError(f"Local endpoint HTTP {exc2.code} after JSON fallback: {exc2}") from exc2
                 elif exc.code >= 500:
@@ -1407,3 +1454,576 @@ def validate_research_proposal(
         "candidate_graph": compiled_candidate_graph.to_dict() if compiled_candidate_graph is not None else None,
         "control_graph": compiled_control_graph.to_dict() if compiled_control_graph is not None else None,
     }
+
+
+# ---------------------------------------------------------------------------
+# v9.4: Alien Mechanism Scout, Multi-Candidate Tournament & Post-Mortem Autopsy
+# (Anti-Conventional-Gravity Design for Local GPUs 0-3!)
+# ---------------------------------------------------------------------------
+UNCONVENTIONAL_OPS_V1: frozenset[str] = frozenset({
+    "complex_mul",
+    "min",
+    "max",
+    "cos",
+    "sin",
+    "abs",
+    "einstein",
+    "safe_div",
+    "dot_proj",
+    "state_query_gate",
+    "bilinear",
+})
+ALIEN_NOVELTY_CATEGORIES_V1: tuple[str, ...] = (
+    "tiny_state",
+    "selective_skip",
+    "unusual_op_circuit",
+    "scratch_discovery",
+    "multihop_mechanism",
+    "other",
+)
+ALIEN_RECOMMENDED_ACTIONS_V1: tuple[str, ...] = (
+    "confirm_seed2",
+    "stepping_stone",
+    "transplant_later",
+    "ablate_query_state",
+    "preserve_as_stepping_stone",
+)
+
+TOURNAMENT_LENSES_V1: tuple[dict[str, str], ...] = (
+    {
+        "lens_id": "alien_vault_mechanism",
+        "instruction": (
+            "ANTI-CONVENTIONALITY LENS: Propose a testable blueprint or cross-host experiment inspired by an "
+            "UNCONVENTIONAL / alien mechanism (preferring alien_mechanism_vault entries, unusual ops like complex_mul, "
+            "min, max, cos, einstein, convex_lerp, tiny-state circuits, or selective-skipping readers). Actively AVOID "
+            "defaulting to standard GRU/SiLU/MLP residual variants!"
+        ),
+    },
+    {
+        "lens_id": "causal_ablation",
+        "instruction": (
+            "CAUSAL MECHANISM LENS: Propose an executable action='request_ablation' with explicit ablation_kind in "
+            "('zero_query_state', 'shuffle_query_state', 'disable_reads', 'bypass_node') that cleanly tests a causal "
+            "mechanistic question (especially when query_state_causal_interventions_dev_measured is False)."
+        ),
+    },
+    {
+        "lens_id": "empirical_synthesis",
+        "instruction": (
+            "EMPIRICAL SYNTHESIS LENS: Using research_lessons, recurring_motifs, and retrieval_and_specialist_evidence, "
+            "propose the strongest falsifiable cross-host reuse or minimal novel motif that does NOT repeat prior failed hypotheses."
+        ),
+    },
+)
+
+ALIEN_SCOUT_SYSTEM_PROMPT = (
+    "You are the Alien Mechanism Scout at NM Labs. Your ONLY job is to spot genuinely UNCONVENTIONAL, alien "
+    "computational inventions in each round's completed organisms BEFORE conventional GRU/SiLU convergence can erase them. "
+    "Inspect the actual node equations and metrics in round_digest. DO NOT reward textbook familiarity (standard GRU, SiLU, "
+    "or MLP residuals). Hunt specifically for: (1) tiny-state or single-vector circuits (state<=256) with strong retrieval or "
+    "multi-hop CF, (2) genuine pre-answer selective register skippers (low pre_btok with high swap/CF), (3) non-standard ops "
+    "(complex_mul, min, max, cos, sin, abs, einstein, dot_proj, state_query_gate) doing surprising memory/reasoning work, or "
+    "(4) pure primitive_scratch / shuffled_prior_ctrl discoveries. Never invent exp_ids; only cite exact exp_ids present in "
+    "round_digest.candidates. Return empty bookmarks=[] if nothing genuinely unconventional appeared this round. Return ONLY JSON."
+)
+
+ALIEN_SCOUT_SCHEMA_V1: dict[str, Any] = {
+    "required_keys": ["round_observation", "bookmarks"],
+    "bookmark_item_keys": {
+        "exp_id": "exact exp_id from round_digest.candidates (NEVER invent!)",
+        "novelty_category": list(ALIEN_NOVELTY_CATEGORIES_V1),
+        "alien_property": "concise (<240 chars) mechanistic description of WHAT is structurally alien in its equations",
+        "conventional_bias_check": "explicit explanation of why this is NOT just a standard GRU/MLP variant",
+        "recommended_action": list(ALIEN_RECOMMENDED_ACTIONS_V1),
+        "extracted_subgraph": "OPTIONAL compact {entry_nodes:[0], exit_node:int, nodes:[...], edges:[...]} of 2-4 nodes using allowed_ops only, or null",
+    },
+    "max_bookmarks": 2,
+    "allowed_ops": sorted(EXECUTABLE_PRIMITIVE_OPS_V1 - {"input", "output"}),
+}
+
+POSTMORTEM_SYSTEM_PROMPT = (
+    "You are the Experimental Post-Mortem Analyst at NM Labs. Given one completed paired research cycle (its hypothesis, "
+    "exact candidate/control equations, and real paired dev deltas), extract ONE concise, non-speculative mechanistic lesson "
+    "explaining what the measured outcome rules in or out, and one concrete experimental clue for future cycles. Cite ONLY "
+    "exact exp_ids present in cycle_outcome. Never invent numbers or claim validation on negative results. Return ONLY JSON."
+)
+
+POSTMORTEM_SCHEMA_V1: dict[str, Any] = {
+    "required_keys": ["title", "mechanism_takeaway", "next_experimental_clue", "cited_exp_ids"],
+    "constraints": [
+        "cited_exp_ids must be a non-empty subset of cycle_outcome.trial_exp_ids.",
+        "Keep mechanism_takeaway < 350 chars and next_experimental_clue < 280 chars.",
+    ],
+}
+
+TOURNAMENT_CRITIC_SYSTEM_PROMPT = (
+    "You are an independent Fresh-Context Tournament Critic at NM Labs. You are given 1..3 deterministically pre-validated "
+    "competing proposals (each already verified for valid schema, citations, wiring, and param budget). Compare them strictly "
+    "on: (1) causal clarity & falsifiability under scheduler_execution_contract, (2) anti-conventional novelty (favor genuine "
+    "alien mechanisms or unmeasured causal ablations over repetitive GRU/MLP tweaks), and (3) clean evidence grounding. "
+    "Pick the single best candidate via selected_candidate_index and return verdict in ('approve', 'revise', 'reject', 'abstain'). "
+    "If at least one pre-validated candidate is scientifically sound and testable, prefer verdict='approve' on the strongest one. Return ONLY JSON."
+)
+
+TOURNAMENT_CRITIC_SCHEMA_V1: dict[str, Any] = {
+    "required_keys": ["selected_candidate_index", "verdict", "selection_rationale", "identified_confounders", "cheaper_falsification_test"],
+    "verdicts": ["approve", "revise", "reject", "abstain"],
+    "scheduler_execution_contract": SCHEDULER_EXECUTION_CONTRACT_V2,
+}
+
+
+def is_conventional_gru_organism(
+    genome: dict[str, Any],
+    *,
+    state_floats: int = 0,
+    bytes_per_tok: float | None = None,
+) -> bool:
+    """Deterministic anti-conventional-gravity filter.
+
+    Returns True iff an organism relies on a conventional `bp_cell_gru` backbone WITHOUT any
+    unconventional ops (`complex_mul`, `min`, `max`, `cos`, `sin`, `abs`, `einstein`, `safe_div`,
+    `dot_proj`, `state_query_gate`, `bilinear`), WITHOUT tiny-state compression (`<=256`), and
+    WITHOUT selective register skipping (`<7000 B/tok`). Conventional GRU organisms are already well
+    served by standard scalar-Q selection and may NEVER consume Alien Scout priority slots!
+    """
+    has_gru = False
+    has_unconv_op = False
+
+    def _walk(nodes_list: list[dict[str, Any]]) -> None:
+        nonlocal has_gru, has_unconv_op
+        for nd in nodes_list:
+            op = str(nd.get("op", ""))
+            if op == "component":
+                cid = str(nd.get("component_id") or "")
+                if "gru" in cid:
+                    has_gru = True
+                if "gated_bilinear" in cid or "minmax" in cid or "hilbert_delta" in cid or "d17194ce" in cid:
+                    has_unconv_op = True
+                cspec = nd.get("component_spec")
+                if isinstance(cspec, dict) and isinstance(cspec.get("nodes"), list):
+                    _walk(cspec["nodes"])
+            elif op in UNCONVENTIONAL_OPS_V1:
+                has_unconv_op = True
+
+    _walk(genome.get("nodes") or [])
+    if not has_gru:
+        return False
+    if has_unconv_op:
+        return False
+    if int(state_floats) > 0 and int(state_floats) <= 256:
+        return False
+    if bytes_per_tok is not None and 0.0 < float(bytes_per_tok) < 7000.0:
+        return False
+    return True
+
+
+def _format_genome_equations(genome: dict[str, Any], *, max_nodes: int = 16) -> list[str]:
+    nodes = genome.get("nodes") or []
+    edges = genome.get("edges") or []
+    by_dst: dict[int, list[dict[str, Any]]] = {}
+    for e in edges:
+        by_dst.setdefault(int(e["dst"]), []).append(e)
+    eqs: list[str] = []
+    for idx, nd in enumerate(nodes[:max_nodes]):
+        inc = sorted(by_dst.get(idx, []), key=lambda x: (int(x.get("port", 0)), int(x.get("delay", 0)), int(x["src"])))
+        args = [
+            f"p{e.get('port', 0)}:{e.get('etype', 'direct')}(h{e['src']}[t-{e.get('delay', 0)}])"
+            for e in inc
+        ]
+        op_lbl = str(nd.get("component_id") or "comp") if nd.get("op") == "component" else str(nd.get("op", "?"))
+        op_lbl = op_lbl.replace("bp_cell_", "").replace("bp_subgraph_", "").replace("bp_adapter_", "").replace("_v1", "")
+        bnd = f"[{nd.get('bound')}]" if nd.get("bound", "none") != "none" else ""
+        eqs.append(f"h{idx}={op_lbl}({','.join(args)}){bnd}")
+    return eqs
+
+
+def build_round_scout_digest(
+    store: EverEvoStore,
+    *,
+    round_num: int | None = None,
+    max_candidates: int = 6,
+) -> dict[str, Any]:
+    """Build a compact (~2k-token) round digest spotlighting alien/weird/compact/skipping organisms + 1 baseline."""
+    from ever_evo.config import extract_hop2_cf_scores
+
+    rows = store.query_experiments(
+        source_version="ever_evo",
+        rung=2,
+        stable_only=True,
+        include_fixtures=False,
+        include_sealed_holdouts=False,
+        include_quarantined=False,
+    )
+    if not rows:
+        return {"round_num": int(round_num or 0), "candidates": [], "already_vaulted_hashes": []}
+
+    vaulted = store.list_vault_entries(limit=100)
+    vault_hashes = {v["canonical_hash"] for v in vaulted}
+
+    # Aggregate unique stable archs by canonical_hash
+    by_h: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        by_h.setdefault(str(r["canonical_hash"]), []).append(r)
+
+    scored: list[dict[str, Any]] = []
+    for ch, grp in by_h.items():
+        by_sd = {int(x["seed"]): x for x in grp}
+        vals = list(by_sd.values())
+        rep = vals[-1]
+        max_gen = max(int(x.get("gen", 0) or 0) for x in vals)
+        qs = [float((x.get("metrics") or {}).get("quality_q", 0.0) or 0.0) for x in vals]
+        sws = [float(((x.get("metrics") or {}).get("world_swap_probe") or {}).get("both_correct_frac", 0.0) or 0.0) for x in vals]
+        knows = [float((x.get("metrics") or {}).get("knowledge_mean", 0.0) or 0.0) for x in vals]
+        btoks = [float(((x.get("metrics") or {}).get("reg_telemetry") or {}).get("bytes_read_per_tok", 0.0) or 0.0) for x in vals]
+        pre_btoks = [
+            float(((x.get("metrics") or {}).get("reg_telemetry") or {})["pre_answer_bytes_per_pos"])
+            for x in vals
+            if ((x.get("metrics") or {}).get("reg_telemetry") or {}).get("pre_answer_bytes_per_pos") is not None
+        ]
+        h1s, h2s = [], []
+        for x in vals:
+            ex_h = extract_hop2_cf_scores((x.get("metrics") or {}).get("hop2_cf_probe"))
+            if ex_h["valid"] and ex_h["hop1_cf_both"] is not None and ex_h["hop2_cf_both"] is not None:
+                h1s.append(float(ex_h["hop1_cf_both"]))
+                h2s.append(float(ex_h["hop2_cf_both"]))
+        q_m = sum(qs) / len(qs)
+        sw_m = sum(sws) / len(sws)
+        know_m = sum(knows) / len(knows)
+        bt_m = sum(btoks) / len(btoks)
+        pre_bt_m = (sum(pre_btoks) / len(pre_btoks)) if pre_btoks else None
+        h1_m = (sum(h1s) / len(h1s)) if h1s else 0.0
+        h2_m = (sum(h2s) / len(h2s)) if h2s else 0.0
+        mh_m = (0.7 * (2.0 * h1_m * h2_m / (h1_m + h2_m)) + 0.3 * 0.5 * (h1_m + h2_m)) if (h1_m + h2_m) > 1e-9 else 0.0
+        cost = rep.get("cost") or {}
+        params = int(cost.get("parameters", 0) or 0)
+        state = int(cost.get("total_state_floats", 0) or 0)
+        g = rep.get("genome") or {}
+        is_conv = is_conventional_gru_organism(g, state_floats=state, bytes_per_tok=bt_m)
+        origin = str(rep.get("origin") or "")
+        is_scratch = ("primitive_scratch" in origin) or ("shuffled_prior_ctrl" in origin) or ("markov_guided" in origin)
+        is_skip = (0.0 < (pre_bt_m if pre_bt_m is not None else bt_m) < 7000.0) and (sw_m >= 0.45 or mh_m >= 0.25)
+        is_tiny = (0 < state <= 256) or (0 < params <= 320_000)
+        # Alienness x capability priority score (strongly boosts non-conventional weirdos!)
+        signal = max(q_m, 0.45 * sw_m + 0.55 * mh_m, know_m)
+        alien_bonus = (0.35 if not is_conv else 0.0) + (0.20 if is_scratch else 0.0) + (0.25 if is_skip else 0.0) + (0.20 if is_tiny else 0.0)
+        recency_bonus = 0.25 if (round_num is not None and max_gen >= int(round_num)) else 0.0
+        scored.append({
+            "exp_id": rep["exp_id"],
+            "arch_id": rep["arch_id"],
+            "canonical_hash": ch,
+            "host_id": str(rep.get("host_id") or ""),
+            "origin": origin,
+            "gen": max_gen,
+            "n_seeds": len(vals),
+            "quality_q": round(q_m, 4),
+            "knowledge_mean": round(know_m, 4),
+            "direct_swap_both": round(sw_m, 4),
+            "hop1_cf_both": round(h1_m, 4),
+            "hop2_cf_both": round(h2_m, 4),
+            "multihop_balanced": round(mh_m, 4),
+            "bytes_read_per_tok": round(bt_m, 1),
+            "pre_answer_bytes_per_pos": round(pre_bt_m, 1) if pre_bt_m is not None else None,
+            "parameters": params,
+            "state_floats": state,
+            "is_conventional_gru": is_conv,
+            "already_vaulted": ch in vault_hashes,
+            "alien_priority": round(signal + alien_bonus + recency_bonus, 4),
+            "equations": _format_genome_equations(g),
+        })
+
+    unvaulted_alien = sorted(
+        [x for x in scored if (not x["already_vaulted"]) and (not x["is_conventional_gru"])],
+        key=lambda x: (-x["alien_priority"], -x["multihop_balanced"], -x["quality_q"], x["exp_id"]),
+    )
+    picks: list[dict[str, Any]] = []
+    seen_ch: set[str] = set()
+    for it in unvaulted_alien[: max(1, int(max_candidates) - 1)]:
+        picks.append({**it, "spotlight_role": "alien_candidate"})
+        seen_ch.add(it["canonical_hash"])
+
+    # Always include the current overall Q champion as an explicit contrast baseline (NOT an alien target!)
+    top_q = max(scored, key=lambda x: (x["quality_q"], x["direct_swap_both"], x["exp_id"]))
+    if top_q["canonical_hash"] not in seen_ch:
+        picks.append({**top_q, "spotlight_role": "contrast_baseline"})
+
+    # Strip internal sorting helper keys
+    clean_picks = [{k: v for k, v in p.items() if k not in ("alien_priority", "already_vaulted")} for p in picks[:max_candidates]]
+    return {
+        "round_num": int(round_num or 0),
+        "n_unique_stable_total": len(scored),
+        "already_vaulted_summary": [
+            {"vault_id": v["vault_id"], "arch_id": v["arch_id"], "novelty_category": v["novelty_category"], "status": v["status"]}
+            for v in vaulted[:8]
+        ],
+        "candidates": clean_picks,
+    }
+
+
+def _sync_vault_confirmation_statuses(store: EverEvoStore) -> int:
+    """Update vaulted entries to `confirmed` once >=2 stable seeds exist (or `retired` on terminal failure)."""
+    vaulted = store.list_vault_entries(limit=200)
+    if not vaulted:
+        return 0
+    rows = store.query_experiments(
+        source_version="ever_evo",
+        rung=2,
+        stable_only=False,
+        include_fixtures=False,
+        include_sealed_holdouts=False,
+        include_quarantined=False,
+    )
+    by_h: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        by_h.setdefault(str(r["canonical_hash"]), []).append(r)
+    updated = 0
+    for v in vaulted:
+        grp = by_h.get(v["canonical_hash"], [])
+        if not grp:
+            continue
+        st_seeds = {int(r["seed"]) for r in grp if r["stable"]}
+        fl_seeds = {int(r["seed"]) for r in grp if not r["stable"]}
+        if fl_seeds and v["status"] != "retired":
+            store.update_vault_status(v["canonical_hash"], status="retired", outcome={"failed_seeds": sorted(fl_seeds)})
+            updated += 1
+        elif len(st_seeds) >= 2 and v["status"] == "bookmarked":
+            q_vals = [float((r.get("metrics") or {}).get("quality_q", 0.0) or 0.0) for r in grp if r["stable"]]
+            store.update_vault_status(
+                v["canonical_hash"],
+                status="confirmed",
+                outcome={"confirmed_seeds": sorted(st_seeds), "mean_q": round(sum(q_vals) / max(1, len(q_vals)), 4)},
+            )
+            updated += 1
+    return updated
+
+
+def run_alien_mechanism_scout(
+    store: EverEvoStore,
+    client: Any,
+    *,
+    round_num: int,
+    max_bookmarks: int = 2,
+    dim: int = 128,
+    timeout_seconds: float | None = 90.0,
+) -> dict[str, Any]:
+    """Run one lightweight, non-blocking Alien Mechanism Scout pass and persist deterministically verified bookmarks."""
+    _sync_vault_confirmation_statuses(store)
+    digest = build_round_scout_digest(store, round_num=round_num, max_candidates=6)
+    alien_cands = [c for c in digest["candidates"] if c.get("spotlight_role") == "alien_candidate"]
+    if not alien_cands:
+        return {"status": "skipped_no_unvaulted_aliens", "round_num": int(round_num), "bookmarks_added": 0, "tokens": 0}
+
+    allowed_by_eid = {str(c["exp_id"]): c for c in digest["candidates"]}
+    payload = {
+        "scout_schema": ALIEN_SCOUT_SCHEMA_V1,
+        "round_digest": digest,
+        "target_dim": int(dim),
+    }
+    try:
+        if isinstance(client, LiveDeepSeekClient):
+            resp, usage = client.chat_json(ALIEN_SCOUT_SYSTEM_PROMPT, payload, max_tokens=4096, timeout=timeout_seconds)
+        else:
+            resp, usage = client.chat_json(ALIEN_SCOUT_SYSTEM_PROMPT, payload, max_tokens=4096)
+    except (EndpointUnavailableError, MalformedResearcherResponseError, Exception) as exc:
+        return {
+            "status": "deferred",
+            "round_num": int(round_num),
+            "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+            "bookmarks_added": 0,
+            "tokens": int((getattr(exc, "usage", None) or {}).get("total_tokens", 0) or 0),
+        }
+
+    raw_bms = resp.get("bookmarks") if isinstance(resp, dict) else []
+    if not isinstance(raw_bms, list):
+        raw_bms = []
+    tot_toks = int((usage or {}).get("total_tokens", 0) or 0)
+    mid = str((usage or {}).get("model_id") or getattr(client, "model_id", "") or "local_deepseek")
+
+    added_ids: list[str] = []
+    rejected_notes: list[str] = []
+    for bm in raw_bms[: max(1, int(max_bookmarks))]:
+        if not isinstance(bm, dict):
+            continue
+        eid = str(bm.get("exp_id") or "").strip()
+        if eid not in allowed_by_eid:
+            rejected_notes.append(f"exp_id '{eid}' not in round_digest")
+            continue
+        # Double-verify directly against non-sealed, non-fixture SQLite row!
+        db_rows = store.query_experiments(exp_ids=[eid], include_fixtures=False, include_sealed_holdouts=False)
+        if not db_rows or db_rows[0]["source_version"] != "ever_evo" or not db_rows[0]["stable"]:
+            rejected_notes.append(f"exp_id '{eid}' not a valid stable ever_evo row")
+            continue
+        db_r = db_rows[0]
+        g_dict = db_r.get("genome") or {}
+        cost_d = db_r.get("cost") or {}
+        rt_d = (db_r.get("metrics") or {}).get("reg_telemetry") or {}
+        bt_v = float(rt_d["bytes_read_per_tok"]) if rt_d.get("bytes_read_per_tok") is not None else None
+        is_conv = is_conventional_gru_organism(
+            g_dict,
+            state_floats=int(cost_d.get("total_state_floats", 0) or 0),
+            bytes_per_tok=bt_v,
+        )
+        raw_cat = bm.get("novelty_category")
+        if isinstance(raw_cat, list) and raw_cat:
+            raw_cat = raw_cat[0]
+        cat = str(raw_cat or "other").strip().lower()
+        if cat not in ALIEN_NOVELTY_CATEGORIES_V1:
+            if "skip" in cat or "traffic" in cat or "byte" in cat:
+                cat = "selective_skip"
+            elif "tiny" in cat or "state" in cat or "compact" in cat or "1-vec" in cat:
+                cat = "tiny_state"
+            elif "scratch" in cat:
+                cat = "scratch_discovery"
+            elif "hop" in cat or "multi" in cat:
+                cat = "multihop_mechanism"
+            elif "op" in cat or "complex" in cat or "circuit" in cat or "min" in cat:
+                cat = "unusual_op_circuit"
+            else:
+                cat = "other"
+        raw_act = bm.get("recommended_action")
+        if isinstance(raw_act, list) and raw_act:
+            raw_act = raw_act[0]
+        act = str(raw_act or "preserve_as_stepping_stone").strip().lower()
+        if act not in ALIEN_RECOMMENDED_ACTIONS_V1:
+            act = "preserve_as_stepping_stone"
+        prop_txt = str(bm.get("alien_property") or "").strip()
+        if not prop_txt:
+            rejected_notes.append(f"exp_id '{eid}' missing alien_property")
+            continue
+        conv_chk = str(bm.get("conventional_bias_check") or "").strip()
+
+        # Verify optional extracted_subgraph cleanly via verify_graph_v1 before persisting!
+        valid_sub: dict[str, Any] = {}
+        raw_sub = bm.get("extracted_subgraph")
+        if isinstance(raw_sub, dict) and isinstance(raw_sub.get("nodes"), list) and len(raw_sub["nodes"]) >= 1:
+            try:
+                bp_test = BlueprintSpec(
+                    blueprint_id=f"bp_vault_chk_{str(db_r['canonical_hash'])[:8]}",
+                    version=1,
+                    name="Vault Subgraph Check",
+                    kind="subgraph",
+                    input_ports=[PortSpec("x_in", int(dim), "activation")],
+                    output_ports=[PortSpec("h_out", int(dim), "activation")],
+                    shape_rules={"conversion": "linear_proj"},
+                    delay_semantics={},
+                    init_policy="zeros",
+                    permitted_mutations=[],
+                    constituent_graph=raw_sub,
+                    parentage={"source_arch_ids": [db_r["arch_id"]], "weights_inherited": False},
+                    evidence_ids=[eid],
+                    cost={},
+                    validation_status="observed",
+                )
+                chk_g = insert_component(
+                    make_internal_register_recurrent_host("gru_internal_reg", dim=int(dim)),
+                    bp_test,
+                    attach_src=1,
+                    attach_dst=4,
+                    as_composite=True,
+                )
+                if verify_graph_v1(chk_g, policy=CampaignPolicy())["valid"]:
+                    valid_sub = raw_sub
+            except Exception:
+                valid_sub = {}
+
+        vid, is_new = store.upsert_vault_entry(
+            exp_id=eid,
+            arch_id=str(db_r["arch_id"]),
+            canonical_hash=str(db_r["canonical_hash"]),
+            host_id=str(db_r.get("host_id") or ""),
+            round_num=int(round_num),
+            novelty_category=cat,
+            alien_property=prop_txt,
+            conventional_bias_check=conv_chk,
+            recommended_action=act,
+            is_conventional_family=is_conv,
+            extracted_subgraph=valid_sub,
+            scout_model_id=mid,
+            scout_tokens=tot_toks,
+        )
+        if is_new:
+            added_ids.append(vid)
+
+    return {
+        "status": "completed",
+        "round_num": int(round_num),
+        "model_id": mid,
+        "tokens": tot_toks,
+        "bookmarks_added": len(added_ids),
+        "vault_ids": added_ids,
+        "rejected": rejected_notes,
+        "round_observation": str((resp or {}).get("round_observation") or "")[:240],
+    }
+
+
+def run_experiment_postmortem(
+    store: EverEvoStore,
+    client: Any,
+    cycle_id: str,
+    *,
+    timeout_seconds: float | None = 90.0,
+) -> dict[str, Any]:
+    """Run an idempotent post-mortem autopsy on a completed AI research cycle and store a lesson."""
+    lesson_id = f"lesson_{cycle_id}"
+    existing = [ls for ls in store.list_research_lessons(limit=200) if ls["lesson_id"] == lesson_id]
+    if existing:
+        return {"status": "already_recorded", "lesson_id": lesson_id}
+
+    cyc = store.get_cycle(cycle_id)
+    if cyc is None or cyc["status"] != "completed":
+        return {"status": "skipped_not_completed", "cycle_id": cycle_id}
+    dec = cyc.get("decision") or {}
+    out = cyc.get("outcome") or {}
+    tc = cyc.get("trial_contract") or {}
+    prop = cyc.get("proposal") or {}
+    trial_eids = list(out.get("candidate_exp_ids") or []) + list(out.get("control_exp_ids") or [])
+    if not trial_eids:
+        return {"status": "skipped_no_trials", "cycle_id": cycle_id}
+
+    cycle_summary = {
+        "cycle_id": cycle_id,
+        "proposal_name": prop.get("proposal_name"),
+        "action": prop.get("action"),
+        "ablation_kind": prop.get("ablation_kind"),
+        "target_host": (tc.get("target_hosts") or [prop.get("target_host")])[0],
+        "hypothesis_statement": prop.get("hypothesis_statement"),
+        "verdict": dec.get("verdict"),
+        "per_host": (dec.get("current_host_decision") or dec).get("per_host") or {},
+        "candidate_equations": _format_genome_equations(tc.get("candidate_graph") or {}),
+        "control_equations": _format_genome_equations(tc.get("control_graph") or {}),
+        "trial_exp_ids": trial_eids,
+    }
+    payload = {
+        "postmortem_schema": POSTMORTEM_SCHEMA_V1,
+        "cycle_outcome": cycle_summary,
+    }
+    try:
+        if isinstance(client, LiveDeepSeekClient):
+            resp, usage = client.chat_json(POSTMORTEM_SYSTEM_PROMPT, payload, max_tokens=4096, timeout=timeout_seconds)
+        else:
+            resp, usage = client.chat_json(POSTMORTEM_SYSTEM_PROMPT, payload, max_tokens=4096)
+    except (EndpointUnavailableError, MalformedResearcherResponseError, Exception) as exc:
+        return {
+            "status": "deferred",
+            "cycle_id": cycle_id,
+            "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+        }
+
+    if not isinstance(resp, dict) or not str(resp.get("mechanism_takeaway") or "").strip():
+        return {"status": "invalid_response", "cycle_id": cycle_id}
+    raw_cited = resp.get("cited_exp_ids") if isinstance(resp.get("cited_exp_ids"), list) else []
+    valid_cited = [str(e) for e in raw_cited if str(e) in set(trial_eids)] or trial_eids[:2]
+    tot_toks = int((usage or {}).get("total_tokens", 0) or 0)
+    mid = str((usage or {}).get("model_id") or getattr(client, "model_id", "") or "local_deepseek")
+    ok = store.record_research_lesson(
+        lesson_id=lesson_id,
+        source_kind="cycle_postmortem",
+        source_id=cycle_id,
+        title=str(resp.get("title") or f"Post-mortem: {prop.get('proposal_name', cycle_id)}"),
+        verdict=str(dec.get("verdict") or "completed"),
+        mechanism_takeaway=str(resp.get("mechanism_takeaway") or "").strip(),
+        next_experimental_clue=str(resp.get("next_experimental_clue") or "").strip(),
+        cited_exp_ids=valid_cited,
+        model_id=mid,
+        tokens_used=tot_toks,
+    )
+    return {"status": "recorded" if ok else "already_recorded", "lesson_id": lesson_id, "tokens": tot_toks, "model_id": mid}

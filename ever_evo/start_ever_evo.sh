@@ -46,10 +46,13 @@ BASE_URL="${4:-http://localhost:8001/v1}"
 CONCURRENCY="${5:-2}"
 LOG_FILE="${6:-ever_evo.log}"
 BUDGET_LANE_S="${BUDGET_LANE_S:-36000}"
-REVIEW_EVALS="${REVIEW_EVALS:-24}"
+REVIEW_EVALS="${REVIEW_EVALS:-16}"
 REVIEW_HOURS="${REVIEW_HOURS:-6.0}"
-MAX_AI_TOKENS="${MAX_AI_TOKENS:-192000}"
+MAX_AI_TOKENS="${MAX_AI_TOKENS:-384000}"
 CONFIRMATIONS_PER_ROUND="${CONFIRMATIONS_PER_ROUND:-}"
+ENABLE_ALIEN_SCOUT="${ENABLE_ALIEN_SCOUT:-1}"
+AI_TOURNAMENT_CANDIDATES="${AI_TOURNAMENT_CANDIDATES:-3}"
+ENABLE_POSTMORTEM="${ENABLE_POSTMORTEM:-1}"
 
 if [ "$R_MODE" = "scripted" ]; then
   echo "[ERROR] Refusing scripted researcher mode on live journal workspace!" >&2
@@ -59,6 +62,15 @@ fi
 EXTRA_ARGS=()
 if [ -n "$CONFIRMATIONS_PER_ROUND" ]; then
   EXTRA_ARGS+=(--confirmations-per-round "$CONFIRMATIONS_PER_ROUND")
+fi
+if [ "$ENABLE_ALIEN_SCOUT" = "1" ]; then
+  EXTRA_ARGS+=(--enable-alien-scout)
+fi
+if [ "${AI_TOURNAMENT_CANDIDATES:-1}" -gt 1 ]; then
+  EXTRA_ARGS+=(--ai-tournament-candidates "$AI_TOURNAMENT_CANDIDATES")
+fi
+if [ "$ENABLE_POSTMORTEM" = "1" ]; then
+  EXTRA_ARGS+=(--enable-postmortem)
 fi
 
 nohup "$PY_BIN" -u scripts/run_ever_evo.py run \

@@ -122,7 +122,10 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--budget-window-seconds", type=float, default=86_400.0, help="Rolling wall-clock window in seconds")
     p_run.add_argument("--review-every-evals", type=int, default=24, help="Trigger automatic Neural Mechanic review every N new evals")
     p_run.add_argument("--review-every-hours", type=float, default=6.0, help="Trigger automatic Neural Mechanic review every H wall hours")
-    p_run.add_argument("--max-ai-tokens-per-review", type=int, default=192_000, help="Cumulative DeepSeek token allowance per review cycle")
+    p_run.add_argument("--max-ai-tokens-per-review", type=int, default=384_000, help="Cumulative DeepSeek token allowance per review cycle")
+    p_run.add_argument("--enable-alien-scout", action="store_true", help="Enable per-round Anti-Conventionality Alien Mechanism Scout & Vault on local GPUs 0-3")
+    p_run.add_argument("--ai-tournament-candidates", type=int, default=1, help="Number of CPU-prevalidated competing hypotheses per DeepSeek review (1=classic, 3=tournament)")
+    p_run.add_argument("--enable-postmortem", action="store_true", help="Enable automatic DeepSeek post-mortem lessons after completed AI trials")
     p_run.add_argument("--ai-trial-frac", type=float, default=0.10, help="Max fraction of rolling budget reserved/capped for AI trials")
     p_run.add_argument("--exploration-floor-frac", type=float, default=0.15, help="Protected minimum fraction for independent exploration")
     p_run.add_argument("--no-ai-review", action="store_true")
@@ -223,7 +226,14 @@ def main(argv: list[str] | None = None) -> int:
             workspace_dir=str(args.workspace),
             journal_mode=args.journal_mode,
             budget=bpol,
-            researcher=ResearcherConfig(mode=args.researcher_mode, base_url=args.base_url, model_id=args.model_id),
+            researcher=ResearcherConfig(
+                mode=args.researcher_mode,
+                base_url=args.base_url,
+                model_id=args.model_id,
+                enable_alien_scout=bool(args.enable_alien_scout),
+                tournament_candidates=max(1, min(3, int(args.ai_tournament_candidates))),
+                enable_postmortem_lessons=bool(args.enable_postmortem),
+            ),
             hardware=hw,
             default_steps=args.steps,
             default_batch_size=args.batch_size,
