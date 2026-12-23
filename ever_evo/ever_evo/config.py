@@ -483,7 +483,7 @@ class BudgetPolicy:
     review_trigger_new_evals: int = 24                  # Trigger automatic review after 24 new evals (reachable within budget!)
     review_trigger_hours: float = 6.0
     review_trigger_budget_frac: float = 0.25            # Or once 25% of search budget is consumed
-    max_ai_tokens_per_review: int = 32_768
+    max_ai_tokens_per_review: int = 96_000              # Covers 2-pass DeepSeek reasoning + optional revision cleanly
     max_ai_retries: int = 2
     max_ai_revisions: int = 1
     max_trial_jobs_per_proposal: int = 12
@@ -524,9 +524,9 @@ class ResearcherConfig:
     base_url: str = "http://localhost:8001/v1"          # Local DeepSeek V4.1 Flash 1214 server on H200 host
     model_id: str | None = None                         # Discovered dynamically via GET /v1/models when None
     api_key: str = "local-none"                         # Local vLLM/SGLang dummy key; never cloud
-    timeout_seconds: float = 120.0
+    timeout_seconds: float = 240.0
     temperature: float = 0.2
-    max_tokens: int = 2560
+    max_tokens: int = 8192                              # Allows reasoning tokens + complete JSON blueprint without truncation!
     prompt_version: str = "neural_mechanic_v2"
     allow_remote_hosts: bool = False                    # Strictly reject non-localhost URLs unless explicitly opted in
 

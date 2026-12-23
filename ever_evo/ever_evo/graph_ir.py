@@ -869,7 +869,7 @@ def _estimate_expanded_params_v1(exp: EverEvoGraph, vocab_size: int = VOCAB_SIZE
     for i, nd in enumerate(exp.nodes):
         d = int(nd.dim)
         if nd.op == "reg_read":
-            tot += (d + (REG_KEY_DIM * 2 if nd.use_pub_bus else 0)) * d + d * 128 + 4096
+            tot += (d + (4 * REG_KEY_DIM * 2 if nd.use_pub_bus else 0)) * d + d * 128 + 4096
         elif nd.op == "state_query_gate":
             g_in = (2 * d) if nd.gate_source == "both" else d
             g_out = 1 if nd.gate_mode == "scalar" else d
@@ -1124,18 +1124,81 @@ class InternalRegReadNodeV1(nn.Module):
     """Associative 3-level BSP register read node usable at ANY internal graph position!
 
     Hidden activations generate the query key + skip gate + value gate (optionally fused with the
-    causal public token bus), and retrieved vectors feed directly into downstream hidden states,
+    causal W=4 public token bus window `[prev[t-3], prev[t-2], prev[t-1], prev[t]]`, strictly zero
+    host recurrent state), and retrieved vectors feed directly into downstream hidden states,
     recurrent loops, or subsequent queries — NEVER seeing target addresses or oracle answers during training.
     """
 
-    def __init__(self, in_dim: int, out_dim: int, bound: str = "rmsnorm", use_pub_bus: bool = True):
+    def __init__(self, in_dim: int, out_dim: int, bound: str = "rmsnorm", use_pub_bus: bool = True, bus_window: int = 4):
         super().__init__()
         self.in_dim = int(in_dim)
         self.out_dim = int(out_dim)
         self.use_pub_bus = bool(use_pub_bus)
-        bus_extra = (REG_KEY_DIM * 2) if self.use_pub_bus else 0
-        self.in_fuse = nn.Linear(self.in_dim + bus_extra, self.out_dim, bias=True)
+        self.bus_window = max(1, int(bus_window)) if self.use_pub_bus else 0
+        self.bus_extra = (self.bus_window * REG_KEY_DIM * 2) if self.use_pub_bus else 0
+        # Balance hidden-query and causal W=4 public-bus streams at equal unit RMS (prevents ||h_in||^2=dim
+        # from drowning out ||bus||^2=8 by 16-64x when fused in a single unnormalized linear layer!).
+        self.h_proj = nn.Linear(self.in_dim, self.out_dim, bias=True)
+        self.h_norm = nn.RMSNorm(self.out_dim)
+        if self.use_pub_bus:
+            self.bus_proj = nn.Linear(self.bus_extra, self.out_dim, bias=True)
+            self.bus_norm = nn.RMSNorm(self.out_dim)
+        else:
+            self.bus_proj = None
+            self.bus_norm = None
+        self.in_norm = nn.RMSNorm(self.out_dim)
         self.reader = SparseRegisterReadV9(self.out_dim, self.out_dim, bound=bound)
+
+    def _forward_read_precomp(self, x: torch.Tensor, precomp: tuple[Any, ...]) -> torch.Tensor:
+        """Mathematically equivalent compact-store training read using pre-gathered world tensors.
+
+        Eliminates per-timestep CUDA->CPU sync barriers (`torch.nonzero`/`.item()`) and redundant
+        512-slot gathers inside the `for t in range(T)` loop while matching `SparseRegisterReadV9.forward_read`
+        to `< 1e-5` (forward and backward). Used ONLY during `self.training` on compact stores with
+        `stats_acc=None`; `eval()` and 4 MiB stores always run strict 3-level top-4/top-4 sparse routing.
+        """
+        has_world, active_idx, n_phys, all_k, all_v, all_occ, has_any_occ = precomp
+        dt = x.dtype
+        device = x.device
+        B = x.shape[0]
+        rd = self.reader
+        with torch.amp.autocast("cuda", enabled=False):
+            x_f = x.float()
+            r_prob = torch.sigmoid(rd.skip_head(x_f)).squeeze(-1)  # [B]
+            v_gate = torch.sigmoid(rd.val_gate(x_f))               # [B, out_dim]
+            q_key = F.normalize(rd.q_proj(x_f), dim=-1, eps=1e-6)  # [B, 16]
+
+            rom_val = torch.zeros((B, REG_VAL_DIM), device=device, dtype=torch.float32)
+            rom_conf = torch.zeros((B, 1), device=device, dtype=torch.float32)
+
+            if n_phys > 0:
+                tl = rd.log_tl.clamp(-0.5, 3.8).exp()
+                q_act = q_key[active_idx]                                  # [N_act, 16]
+                sim_raw = torch.einsum("nd,nsd->ns", q_act, all_k)         # [N_act, S]
+                joint_s = (sim_raw * tl).masked_fill(~all_occ, -1e4)
+                w_leaf = F.softmax(joint_s, dim=-1) * has_any_occ
+                val_act = torch.einsum("ns,nsd->nd", w_leaf, all_v)        # [N_act, 16]
+                best_sim = sim_raw.masked_fill(~all_occ, -1.0).amax(dim=-1, keepdim=True)
+                conf_act = torch.sigmoid((best_sim - 0.55) * 10.0) * has_any_occ
+                r_act = r_prob[active_idx].unsqueeze(-1)
+                val_act = val_act * r_act
+                conf_act = conf_act * r_act
+                rom_val = rom_val.index_copy(0, active_idx, val_act)
+                rom_conf = rom_conf.index_copy(0, active_idx, conf_act)
+
+            active_any_hard = has_world.unsqueeze(-1).float()
+            found_flag = (rom_conf > 0.5).float()
+            bus_dec = torch.einsum("bd,vd->bv", rom_val, rd.pub_val_basis)
+            feat = torch.cat((rom_val, bus_dec, rom_conf, found_flag), dim=-1)
+            y = F.linear(feat, rd.out_proj.weight, None)
+            if rd.out_proj.bias is not None:
+                y = y + rd.out_proj.bias * active_any_hard
+            y = y * v_gate
+            if rd.bound == "rmsnorm" and rd.norm is not None:
+                y = torch.where(active_any_hard > 0.5, rd.norm(y), y)
+            elif rd.bound == "tanh_clamp":
+                y = 4.0 * torch.tanh(y / 4.0)
+            return y.to(dt)
 
     def forward(
         self,
@@ -1145,15 +1208,23 @@ class InternalRegReadNodeV1(nn.Module):
         world_ids: torch.Tensor | None,
         disable_reads: bool = False,
         stats_acc: dict[str, Any] | None = None,
+        precomp_train_store: tuple[Any, ...] | None = None,
     ) -> torch.Tensor:
-        if self.use_pub_bus:
+        xh = self.h_norm(self.h_proj(h_in))
+        if self.use_pub_bus and self.bus_proj is not None and self.bus_norm is not None:
             if pub_bus_t is None:
-                bus_f = torch.zeros((h_in.shape[0], REG_KEY_DIM * 2), device=h_in.device, dtype=h_in.dtype)
+                bus_f = torch.zeros((h_in.shape[0], self.bus_extra), device=h_in.device, dtype=h_in.dtype)
             else:
                 bus_f = pub_bus_t.to(dtype=h_in.dtype)
-            x = self.in_fuse(torch.cat((h_in, bus_f), dim=-1))
+                if bus_f.shape[-1] < self.bus_extra:
+                    pad = torch.zeros((bus_f.shape[0], self.bus_extra - bus_f.shape[-1]), device=bus_f.device, dtype=bus_f.dtype)
+                    bus_f = torch.cat((pad, bus_f), dim=-1)
+            xb = self.bus_norm(self.bus_proj(bus_f))
+            x = self.in_norm(xb + xh)
         else:
-            x = self.in_fuse(h_in)
+            x = self.in_norm(xh)
+        if self.training and (not disable_reads) and (stats_acc is None) and (precomp_train_store is not None):
+            return self._forward_read_precomp(x, precomp_train_store)
         return self.reader.forward_read(x, world_store=world_store, world_ids=world_ids, disable_reads=disable_reads, stats_acc=stats_acc)
 
 
@@ -1345,6 +1416,7 @@ class CompiledEverEvoModel(nn.Module):
                 self.node_mods.append(NodeModuleV8(all_v8_nodes[i], v8_edges, all_v8_nodes))
 
         # Evolvable initial state buffers/parameters for delayed source nodes
+        self.bus_window = 4 if any(nd.op == "reg_read" and nd.use_pub_bus for nd in self.expanded_graph.nodes) else 1
         self.max_delay_by_src: dict[int, int] = defaultdict(int)
         for e in self.expanded_graph.edges:
             if e.delay >= 1:
@@ -1353,7 +1425,8 @@ class CompiledEverEvoModel(nn.Module):
         self.total_state_floats = int(sum(self.expanded_graph.nodes[u].dim * self.max_delay_by_src[u] for u in self.delayed_srcs))
         self.native_state_floats = self.total_state_floats
         self.adapter_state_floats = 0
-        self.combined_live_state_bytes = self.total_state_floats * 4
+        self.tok_hist_state_bytes = int((self.bus_window - 1) * 8) if self.bus_window > 1 else 0
+        self.combined_live_state_bytes = self.total_state_floats * 4 + self.tok_hist_state_bytes
 
         self.init_params = nn.ParameterDict()
         for u in self.delayed_srcs:
@@ -1443,9 +1516,51 @@ class CompiledEverEvoModel(nn.Module):
         max_abs = torch.zeros((), device=device, dtype=torch.float32)
         hidden_trace: dict[int, list[torch.Tensor]] = defaultdict(list) if return_hidden_trace else {}
 
+        # Pre-gather compact training world store ONCE per batch (instead of 64x inside `for t in range(T)`!)
+        precomp_train_store: tuple[Any, ...] | None = None
+        if (
+            self.training
+            and (not eff_disable)
+            and (not return_diag)
+            and world_store is not None
+            and world_ids is not None
+            and (world_store.n_l0 * world_store.n_l1) <= 128
+        ):
+            has_world = (world_ids >= 0)
+            active_idx = torch.nonzero(has_world, as_tuple=False).squeeze(-1)
+            n_phys = int(active_idx.numel())
+            if n_phys > 0:
+                w_act = world_ids[active_idx].clamp(0, int(world_store.keys.shape[0]) - 1)
+                all_k = world_store.keys[w_act].float()
+                all_v = world_store.vals[w_act].float()
+                all_occ = (all_k.abs().sum(dim=-1) > 1e-3)
+                has_any_occ = all_occ.any(dim=-1, keepdim=True).float()
+                precomp_train_store = (has_world, active_idx, n_phys, all_k, all_v, all_occ, has_any_occ)
+            else:
+                precomp_train_store = (has_world, active_idx, 0, None, None, None, None)
+
+        eff_stats_acc = reg_stats if return_diag else None
+
         with torch.amp.autocast("cuda", enabled=use_bf16, dtype=torch.bfloat16):
             emb_seq = self.tok_emb(prev).to(dt)              # [B, T, d0]
-            bus_seq = F.embedding(prev, self.pub_tok_bus)    # [B, T, 32]
+            if self.bus_window > 1:
+                pad_len = self.bus_window - 1
+                aux_in = init_state[1] if (init_state is not None and isinstance(init_state, tuple) and len(init_state) > 1) else None
+                if isinstance(aux_in, dict) and "tok_hist" in aux_in and torch.is_tensor(aux_in["tok_hist"]):
+                    tok_hist = aux_in["tok_hist"].to(device=device, dtype=torch.long)
+                else:
+                    tok_hist = torch.full((B, pad_len), self.bos_id, device=device, dtype=torch.long)
+                prev_padded = torch.cat((tok_hist, prev), dim=1)  # [B, T + pad_len]
+                bus_pad = F.embedding(prev_padded, self.pub_tok_bus)  # [B, T + pad_len, 32]
+                bus_seq = (
+                    bus_pad.unfold(1, self.bus_window, 1)
+                    .permute(0, 1, 3, 2)
+                    .reshape(B, T, self.bus_window * REG_KEY_DIM * 2)
+                )
+                next_aux: dict[str, torch.Tensor] | None = {"tok_hist": prev_padded[:, -pad_len:].detach()}
+            else:
+                bus_seq = F.embedding(prev, self.pub_tok_bus)    # [B, T, 32]
+                next_aux = None
             out_seq: list[torch.Tensor] = []
 
             for t in range(T):
@@ -1472,7 +1587,8 @@ class CompiledEverEvoModel(nn.Module):
                                 world_store=world_store,
                                 world_ids=world_ids,
                                 disable_reads=eff_disable,
-                                stats_acc=reg_stats,
+                                stats_acc=eff_stats_acc,
+                                precomp_train_store=precomp_train_store,
                             )
                         elif nd.op == "state_query_gate":
                             in_vecs = [self.edge_mods[ei](cur[e.src] if e.delay == 0 else hist[e.src][e.delay - 1]) for ei, e in inc]
@@ -1515,7 +1631,7 @@ class CompiledEverEvoModel(nn.Module):
         }
         if return_hidden_trace:
             diag["hidden_trace"] = {u: torch.stack(vs, dim=1) for u, vs in hidden_trace.items()}
-        final_state = (self._pack_state(hist, B, device, dt), None)
+        final_state = (self._pack_state(hist, B, device, dt), next_aux)
 
         if return_final_state and (return_diag or return_hidden_trace):
             return logits, final_state, diag

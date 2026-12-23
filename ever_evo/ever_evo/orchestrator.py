@@ -385,6 +385,13 @@ def run_research_cycle(
                 return store.get_cycle(cycle_id)  # type: ignore[return-value]
             except Exception as exc:
                 last_err = str(exc)
+                exc_mid = getattr(exc, "model_id", None)
+                if exc_mid:
+                    model_used = str(exc_mid)
+                exc_usage = getattr(exc, "usage", None)
+                if isinstance(exc_usage, dict) and exc_usage:
+                    total_tokens += int(exc_usage.get("total_tokens", 0) or 0)
+                    pass_logs.append({"role": next_role, "rev": rev_idx, "usage": exc_usage, "error": last_err[:240]})
                 if total_tokens >= int(cfg.budget.max_ai_tokens_per_review):
                     break
         if last_err:

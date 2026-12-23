@@ -242,15 +242,10 @@ CUDA_VISIBLE_DEVICES=4 python -u scripts/run_ever_evo.py bench-gpu --concurrenci
 ## 9. Honest Verification Accounting
 
 - **What actually ran:**
-  - Full `tests/test_ever_evo.py` (`18/18 OK`: all positive checks, all negative tests, v2-v7 regressions, AND v8 order-independent archive-integrity regressions covering equivalent duplicate collapsing, conflicting duplicate exclusion in both filename orders and across reimports, protocol/stability/non-Q metric conflict detection, clean sibling host ranking preservation, and zero-planned-seed exclusion from primary rankings while preserving diagnostics).
-  - ALL SEVEN unchanged Astra diagnostics against `WorkInProgress/ever_evo`:
-    - `scripts/check_ever_evo_v7_review.py` (`exit 0`, all probes passing: `comparison identical=true`, `identical complete=true q=0.47 issues=[]`, `high_first` & `high_last` identical order-independent `complete=null q=null issues=["conflicting_duplicate_seed_rows"]`, `unexpected_only complete=null q=null issues=["unexpected_seed_outside_plan"]`, `reader_coverage changed_query_key=0 delayed_direct=0`).
-    - `scripts/check_ever_evo_v6_review.py` (`exit 0`, all probes passing).
-    - `scripts/check_ever_evo_v5_review.py` (`exit 0`, all probes passing).
-    - `scripts/check_ever_evo_v4_review.py` (`exit 0`, all 6/6 probes passing).
-    - `scripts/check_ever_evo_v3_review.py` (`exit 0`, all 8/8 probes passing).
-    - `scripts/check_ever_evo_v2_review.py` (`exit 0`, all 13/13 probes passing).
-    - `scripts/check_ever_evo_review.py` (`exit 0`, all v1 invariants preserved including `0/19` scorer parity and `mismatched_proposals=0`).
+  - Full `tests/test_ever_evo.py` (`19/19 OK`: all positive checks, all negative tests, v2-v8 regressions, AND v9 regressions from live 4x H200 calibration verifying DeepSeek reasoning-length auto-retry + real failed-pass token/model telemetry, causal `W=4` public-bus `entity(t-2)` visibility with `tok_hist` streaming parity and `0.0` `DirectRegisterReader` host-state isolation, and exact forward/gradient parity of the sync-free compact-store training read path).
+  - Live 2-pass DeepSeek-V4.1-Flash review against the real local server (`deepseek-ai/DeepSeek-V4.1-Flash-1017`, `finish_reason=stop`, `13,085` tokens, `CRITIC=approve`, `VALIDATION=True []`, proposing `transplant_gated_register_reader_to_gru_internal_reg`).
+  - First supervised 2-round 4x H200 calibration (`runs/ever_evo_calib_v8`, `19/19` jobs completed attempt 1, `0` crashes/retries/lost GPU-s, `8/8` peak lanes, `avg_active_lanes=5.97`, real H200 Evo8 `25,380` rows + Evo10 `140` dev rows imported with `0` conflicts/schema/seed issues), which directly motivated v9's DeepSeek `max_tokens=8192` + `W=4` public bus + sync-free training fixes.
+  - ALL SEVEN unchanged Astra diagnostics against `WorkInProgress/ever_evo` (`v7` through `v1`, all `exit 0`).
   - Full real Evo8 archive import reconciliation (`25,380` rows / `413` complete dev R2 / `26` sealed holdout files excluded) and top-10 ancestry audit (`1` effective lineage, shared crossover `293867eb` & `252a4327`).
   - **Genuine Live Local DeepSeek Two-Pass Proposal Through Production Validator** ([live_deepseek_proposal_v2.json](evidence/live_deepseek_proposal_v2.json)): tested against the real work server (`deepseek-ai/DeepSeek-V4.1-Flash-1017` via tunneled `http://127.0.0.1:8080/v1`, remote `localhost:8001`).
   - Complete CLI `demo-offline` 2-cycle run on CPU + disposable RTX 5000 Ada `bench-gpu` (`1 vs 2 vs 3`), `c=2` subprocess-pool production campaign timelines (`campaign_timeline_rtx5000_v2.json` and refreshed v4-ledger `campaign_timeline_rtx5000_v3.json` with `worker_lane_seconds == committed_lane_seconds`, `gap=0.0`), and RTX 5000 Ada `probe-feedback` runs (`1,800`-step causal aggregate interventions + v2 in-eval BSP `sham_max_abs_logit_diff=0.0` verification).

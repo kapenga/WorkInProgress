@@ -2687,6 +2687,141 @@ class EverEvoTests(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_19_v9_deepseek_truncation_w4_bus_and_syncfree_parity(self) -> None:
+        """v9 regressions from H200 calibration: DeepSeek reasoning-length auto-retry & failed-pass telemetry,
+        causal W=4 public-bus visibility with tok_hist streaming parity, and sync-free training read parity."""
+        from ever_evo.graph_ir import InternalRegReadNodeV1
+        from ever_evo.researcher import LiveDeepSeekClient
+        from evo_v9_worlds import generate_synthetic_world
+        from evo_v10_worlds import _pack_single_world_compact
+
+        # 1) Default v9 DeepSeek budget/token ceilings cover reasoning models cleanly
+        self.assertGreaterEqual(ResearcherConfig().max_tokens, 8192)
+        self.assertGreaterEqual(BudgetPolicy().max_ai_tokens_per_review, 96_000)
+
+        # 2) DeepSeek auto-retries once on finish_reason='length' with content=None and sums usage honestly!
+        rcfg = ResearcherConfig(mode="live_local", base_url="http://127.0.0.1:8001/v1", max_tokens=2560)
+        client = LiveDeepSeekClient(rcfg)
+        seen_max_tokens: list[int] = []
+
+        def _fake_trunc_then_ok(method: str, path: str, body: dict[str, Any] | None = None, **kw):
+            if method == "GET":
+                return {"data": [{"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017"}]}
+            assert body is not None
+            seen_max_tokens.append(int(body["max_tokens"]))
+            if len(seen_max_tokens) == 1:
+                return {
+                    "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                    "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": None, "reasoning": "thinking..." * 50}}],
+                    "usage": {"prompt_tokens": 1000, "completion_tokens": 2560, "total_tokens": 3560},
+                }
+            return {
+                "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": json.dumps({"verdict": "approve"}), "reasoning": "ok"}}],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500},
+            }
+
+        with patch.object(client, "_http_json", side_effect=_fake_trunc_then_ok):
+            parsed, usage = client.chat_json("sys", {"proposal_to_critique": {}, "evidence_packet": {}})
+        self.assertEqual(parsed, {"verdict": "approve"})
+        self.assertEqual(seen_max_tokens, [2560, 8192])
+        self.assertEqual(usage["total_tokens"], 5060)  # 3560 + 1500 summed honestly!
+        self.assertEqual(usage["length_retries"], 1)
+        self.assertEqual(usage["finish_reason"], "stop")
+        self.assertEqual(usage["model_id"], "deepseek-ai/DeepSeek-V4.1-Flash-1017")
+
+        # 3) Persistent length truncation inside run_research_cycle STILL records real model_id & consumed tokens!
+        td = Path(tempfile.mkdtemp(prefix="ever_evo_v9_reg_"))
+        try:
+            cfg_t = EverEvoConfig(
+                workspace_dir=str(td / "ws_trunc"),
+                journal_mode="live",
+                budget=BudgetPolicy(max_ai_retries=0),
+                researcher=ResearcherConfig(mode="live_local", base_url="http://127.0.0.1:8001/v1", max_tokens=8192),
+            )
+            st_t = EverEvoStore(cfg_t.db_path(), journal_mode="live")
+            seed_initial_library(st_t, dim=64)
+            cl_fail = LiveDeepSeekClient(cfg_t.researcher)
+
+            def _always_trunc(method: str, path: str, body: dict[str, Any] | None = None, **kw):
+                if method == "GET":
+                    return {"data": [{"id": "deepseek-ai/DeepSeek-V4.1-Flash-1017"}]}
+                return {
+                    "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                    "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": None, "reasoning": "x" * 100}}],
+                    "usage": {"prompt_tokens": 2000, "completion_tokens": 4000, "total_tokens": 6000},
+                }
+
+            with patch.object(cl_fail, "_http_json", side_effect=_always_trunc):
+                cy_f = run_research_cycle(
+                    st_t, cfg_t, cl_fail, cycle_index=1, steps=4, batch_size=32, eval_n=8,
+                    target_dim=64, split="smoke", device_str="cpu", estimated_job_gpu_s=10.0,
+                )
+            self.assertEqual(cy_f["status"], "rejected")
+            self.assertEqual(cy_f["model_id"], "deepseek-ai/DeepSeek-V4.1-Flash-1017")
+            self.assertGreaterEqual(int(cy_f["token_cost"]["total_tokens"]), 12_000)  # 6000 + 6000 across auto-retry!
+            self.assertTrue(any("finish_reason='length'" in e for e in cy_f["validation"]["errors"]))
+
+            # 4) Causal W=4 public bus + tok_hist streaming parity + entity(t-2) visibility + zero host-state leak!
+            ws_cpu = _pack_single_world_compact(generate_synthetic_world(55), 55).to_device(torch.device("cpu"))
+            for rm in ("direct", "recurrent", "gated"):
+                g_rm = make_internal_register_recurrent_host("gru_internal_reg", dim=64, reader_mode=rm)
+                m_rm = CompiledEverEvoModel(g_rm, seed=17).eval()
+                self.assertEqual(m_rm.bus_window, 4)
+                self.assertEqual(m_rm.tok_hist_state_bytes, 24)
+                cv = verify_compiled_model_v1(m_rm, world_store=ws_cpu)
+                self.assertTrue(cv["valid"], msg=f"mode={rm}: {cv}")
+                self.assertLess(cv["streaming_max_diff"], 1e-5)
+
+            # DirectRegisterReader MUST see entity token at t-2 via causal W=4 bus, while remaining 0.0 sensitive to host state!
+            g_dir = make_internal_register_recurrent_host("gru_internal_reg", dim=64, reader_mode="direct")
+            m_dir = CompiledEverEvoModel(g_dir, seed=29).eval()
+            rd_mod = [nd for nd in m_dir.node_mods if isinstance(nd, InternalRegReadNodeV1)][0]
+            with torch.no_grad():
+                rd_mod.reader.skip_head.weight.zero_()
+                rd_mod.reader.skip_head.bias.fill_(20.0)
+            q_cap: list[torch.Tensor] = []
+            rd_mod.reader.q_proj.register_forward_hook(
+                lambda _m, _i, y: q_cap.append(torch.nn.functional.normalize(y.float(), dim=-1, eps=1e-6))
+            )
+            with torch.no_grad():
+                # Row 0 & Row 1 differ ONLY at t-2 (entity token 4 vs 9), identical at t-1 (rel=21) and t (EQ=59)!
+                toks_e = torch.tensor([[56, 4, 21, 59, 1], [56, 9, 21, 59, 1]], dtype=torch.long)
+                q_cap.clear()
+                m_dir.forward_logits(toks_e, world_store=ws_cpu, world_ids=torch.zeros(2, dtype=torch.long), force_fp32=True)
+                # Step index 4 sees prev=[56, 4/9, 21, 59]: entity difference MUST change query key at EQ!
+                q_diff_ent = float((q_cap[4][0] - q_cap[4][1]).abs().max().item())
+                self.assertGreater(q_diff_ent, 1e-3, "DirectRegisterReader failed to see entity(t-2) at EQ position!")
+                # Identical tokens with different recurrent state MUST yield exact 0.0 query change!
+                q_cap.clear()
+                st_in = torch.zeros((2, m_dir.total_state_floats))
+                torch.manual_seed(13)
+                st_in[1] = torch.randn_like(st_in[1])
+                m_dir.forward_logits(toks_e[:1].repeat(2, 1), init_state=(st_in, None), world_store=ws_cpu, world_ids=torch.zeros(2, dtype=torch.long), force_fp32=True)
+                q_diff_st = max(float((q[0] - q[1]).abs().max().item()) for q in q_cap)
+                self.assertEqual(q_diff_st, 0.0)
+
+            # 5) Sync-free training read (`_forward_read_precomp`) exact forward + gradient parity vs SparseRegisterReadV9!
+            toks_p = torch.randint(0, 64, (8, 10), dtype=torch.long)
+            wids_p = torch.tensor([0, -1, 0, 0, -1, 0, -1, 0], dtype=torch.long)
+            for rm in ("direct", "gated"):
+                g_p = make_internal_register_recurrent_host("gru_internal_reg", dim=64, reader_mode=rm)
+                m1 = CompiledEverEvoModel(g_p, seed=31).train()
+                m2 = CompiledEverEvoModel(g_p, seed=31).train()
+                l1 = m1.forward_logits(toks_p, world_store=ws_cpu, world_ids=wids_p, force_fp32=True)
+                l2, _ = m2.forward_logits(toks_p, world_store=ws_cpu, world_ids=wids_p, force_fp32=True, return_diag=True)
+                self.assertLess(float((l1 - l2).abs().max().item()), 1e-5)
+                l1.sum().backward()
+                l2.sum().backward()
+                max_gd = max(
+                    float((p1.grad - p2.grad).abs().max().item())
+                    for p1, p2 in zip(m1.parameters(), m2.parameters())
+                    if p1.grad is not None and p2.grad is not None
+                )
+                self.assertLess(max_gd, 2e-4)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

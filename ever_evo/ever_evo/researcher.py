@@ -108,6 +108,8 @@ PROPOSAL_SCHEMA_V2: dict[str, Any] = {
     "constraints": [
         "cited_exp_ids AND blueprint.evidence_ids MUST ONLY contain exact strings from evidence_packet.resolvable_exp_ids.",
         "Every edge src/dst must be valid 0-based indices into constituent_graph.nodes; zero-delay edges must be acyclic; node 0 must have arity headroom for 1 incoming external edge.",
+        "Use port=0 on unary/symmetric ops; only 3-port ops (gated_add, convex_lerp, state_query_gate) accept ports 0..2, and binary ops (sub, mul, div_safe, bilinear) accept ports 0..1.",
+        "For action='request_experiment', you may reuse an existing library blueprint via reuse_blueprint_id and reuse_blueprint_version=1 (e.g. bp_adapter_gated_register_reader_v1, bp_adapter_direct_register_reader_v1, bp_adapter_recurrent_register_reader_v1) without repeating the blueprint dict.",
         "Never use 'vreg_read', 'input', or 'output' inside constituent_graph.nodes; obey op_max_arity strictly.",
         "Design strictly for scheduler_execution_contract (do NOT invent unexecuted multi-arm/parameter-deletion protocols); keep prose concise (<500 tokens total).",
     ],
@@ -157,6 +159,23 @@ CRITIC_SYSTEM_PROMPT = (
 
 class EndpointUnavailableError(RuntimeError):
     """Raised cleanly when the configured local DeepSeek endpoint is unreachable or offline."""
+
+
+class MalformedResearcherResponseError(ValueError):
+    """Raised when a live model response lacks valid JSON, while preserving real usage/model/finish_reason telemetry."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        usage: dict[str, Any] | None = None,
+        model_id: str = "",
+        finish_reason: str | None = None,
+    ):
+        super().__init__(message)
+        self.usage: dict[str, Any] = dict(usage or {})
+        self.model_id: str = str(model_id or "")
+        self.finish_reason: str | None = finish_reason
 
 
 # ---------------------------------------------------------------------------
@@ -670,7 +689,7 @@ class LiveDeepSeekClient:
             body: dict[str, Any] = {
                 "model": mid,
                 "temperature": 0.0,
-                "max_tokens": 96,
+                "max_tokens": 512,
                 "response_format": {"type": "json_object"},
                 "messages": [
                     {"role": "system", "content": 'Return ONLY a JSON object with keys {"ok": true, "role": "neural_mechanic"}.'},
@@ -718,37 +737,92 @@ class LiveDeepSeekClient:
         else:
             enriched.setdefault("proposal_schema", PROPOSAL_SCHEMA_V2)
 
-        body: dict[str, Any] = {
-            "model": mid,
-            "temperature": float(self.cfg.temperature),
-            "max_tokens": int(max_tokens or self.cfg.max_tokens),
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": json.dumps(enriched, sort_keys=True)},
-            ],
-        }
-        try:
-            resp = self._http_json("POST", "/chat/completions", body=body)
-        except urllib.error.HTTPError as exc:
-            if exc.code in (400, 422):
-                # Local server rejected response_format; retry once cleanly without response_format!
-                body.pop("response_format", None)
-                try:
-                    resp = self._http_json("POST", "/chat/completions", body=body)
-                except urllib.error.HTTPError as exc2:
-                    raise EndpointUnavailableError(f"Local endpoint HTTP {exc2.code} after JSON fallback: {exc2}") from exc2
-            elif exc.code >= 500:
-                raise EndpointUnavailableError(f"Local endpoint server HTTP {exc.code}: {exc}") from exc
-            else:
-                raise ValueError(f"Local endpoint rejected request with HTTP {exc.code}: {exc}") from exc
-        raw_txt = str(resp["choices"][0]["message"]["content"])
-        parsed = _extract_json_object(raw_txt)
-        usage = dict(resp.get("usage") or {})
-        usage.setdefault("model_id", mid)
-        if "total_tokens" not in usage:
-            usage["total_tokens"] = max(1, (len(json.dumps(enriched)) + len(raw_txt)) // 4)
-        return parsed, usage
+        user_json_str = json.dumps(enriched, sort_keys=True)
+        cur_max_tokens = int(max_tokens or self.cfg.max_tokens)
+        cum_prompt_tokens = 0
+        cum_completion_tokens = 0
+        cum_total_tokens = 0
+        last_usage: dict[str, Any] = {}
+        last_finish_reason: str | None = None
+
+        for _trunc_try in range(2):
+            body: dict[str, Any] = {
+                "model": mid,
+                "temperature": float(self.cfg.temperature),
+                "max_tokens": cur_max_tokens,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_json_str},
+                ],
+            }
+            try:
+                resp = self._http_json("POST", "/chat/completions", body=body)
+            except urllib.error.HTTPError as exc:
+                if exc.code in (400, 422):
+                    # Local server rejected response_format; retry once cleanly without response_format!
+                    body.pop("response_format", None)
+                    try:
+                        resp = self._http_json("POST", "/chat/completions", body=body)
+                    except urllib.error.HTTPError as exc2:
+                        raise EndpointUnavailableError(f"Local endpoint HTTP {exc2.code} after JSON fallback: {exc2}") from exc2
+                elif exc.code >= 500:
+                    raise EndpointUnavailableError(f"Local endpoint server HTTP {exc.code}: {exc}") from exc
+                else:
+                    raise ValueError(f"Local endpoint rejected request with HTTP {exc.code}: {exc}") from exc
+
+            choice = (resp.get("choices") or [{}])[0]
+            msg = choice.get("message") or {}
+            finish_reason = choice.get("finish_reason")
+            raw_content = msg.get("content")
+            raw_reasoning = msg.get("reasoning") or msg.get("reasoning_content") or ""
+            raw_txt = "" if raw_content is None else str(raw_content)
+
+            u_step = dict(resp.get("usage") or {})
+            if "total_tokens" not in u_step:
+                u_step["total_tokens"] = max(1, (len(user_json_str) + len(raw_txt) + len(str(raw_reasoning))) // 4)
+            cum_prompt_tokens += int(u_step.get("prompt_tokens", 0) or 0)
+            cum_completion_tokens += int(u_step.get("completion_tokens", 0) or 0)
+            cum_total_tokens += int(u_step.get("total_tokens", 0) or 0)
+            last_finish_reason = finish_reason
+            last_usage = dict(u_step)
+            last_usage["model_id"] = str(resp.get("model") or mid)
+            last_usage["finish_reason"] = finish_reason
+            last_usage["max_tokens_requested"] = cur_max_tokens
+            if raw_reasoning:
+                last_usage["reasoning_chars"] = len(str(raw_reasoning))
+            if _trunc_try > 0:
+                last_usage["prompt_tokens"] = cum_prompt_tokens
+                last_usage["completion_tokens"] = cum_completion_tokens
+                last_usage["total_tokens"] = cum_total_tokens
+                last_usage["length_retries"] = _trunc_try
+
+            # If reasoning trace consumed the full max_tokens budget leaving content=None, retry ONCE with expanded cap!
+            if (not raw_txt.strip()) and finish_reason == "length" and _trunc_try == 0 and cur_max_tokens < 12288:
+                cur_max_tokens = min(12288, max(8192, cur_max_tokens * 2))
+                continue
+
+            try:
+                parsed = _extract_json_object(raw_txt)
+            except ValueError as exc:
+                detail = (
+                    f"{exc} (finish_reason={finish_reason!r}, max_tokens={cur_max_tokens}, "
+                    f"reasoning_chars={len(str(raw_reasoning))})"
+                )
+                raise MalformedResearcherResponseError(
+                    detail,
+                    usage=last_usage,
+                    model_id=str(last_usage["model_id"]),
+                    finish_reason=finish_reason,
+                ) from exc
+            return parsed, last_usage
+
+        raise MalformedResearcherResponseError(
+            f"Model response exhausted max_tokens={cur_max_tokens} (finish_reason={last_finish_reason!r})",
+            usage=last_usage,
+            model_id=str(last_usage.get("model_id") or mid),
+            finish_reason=last_finish_reason,
+        )
 
 
 def _extract_json_object(txt: str) -> dict[str, Any]:
