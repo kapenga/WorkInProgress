@@ -40,7 +40,7 @@ for p in (ROOT, ROOT / "scripts"):
 
 from ever_evo.config import EverEvoConfig, ResearcherConfig, extract_hop2_cf_scores
 from ever_evo.db import EverEvoStore
-from ever_evo.executor import benchmark_concurrent_jobs_per_gpu, run_ever_evo_trial
+from ever_evo.executor import benchmark_gpu_concurrency, run_ever_evo_trial
 from ever_evo.graph_ir import (
     CompiledEverEvoModel,
     InternalRegReadNodeV1,
@@ -233,7 +233,7 @@ def main() -> int:
 
             if args.bench_concurrency and dev.type == "cuda":
                 print("\n=== AUDIT 2b: MATCHED GPU CONCURRENCY BENCHMARK (c=1 vs c=2) ===")
-                b_res = benchmark_concurrent_jobs_per_gpu(
+                b_res = benchmark_gpu_concurrency(
                     concurrencies=(1, 2),
                     jobs_per_level=4,
                     steps=args.bench_steps,
@@ -241,17 +241,21 @@ def main() -> int:
                     eval_n=32,
                     dim=args.dim,
                     device_str=str(dev),
-                    stream_cache_dir=sc_dir,
                 )
                 lvls = {int(x["concurrency"]): x for x in (b_res.get("levels") or [])}
-                c1_tps = float((lvls.get(1) or {}).get("aggregate_useful_tokens_per_second", 0.0))
-                c2_tps = float((lvls.get(2) or {}).get("aggregate_useful_tokens_per_second", 0.0))
+                c1_tps = float((lvls.get(1) or {}).get("est_aggregate_useful_tps", 0.0))
+                c2_tps = float((lvls.get(2) or {}).get("est_aggregate_useful_tps", 0.0))
+                c1_jph = float((lvls.get(1) or {}).get("completed_jobs_per_hour", 0.0))
+                c2_jph = float((lvls.get(2) or {}).get("completed_jobs_per_hour", 0.0))
                 speedup = round(c2_tps / max(1e-6, c1_tps), 3) if c1_tps > 0 else 0.0
                 _record("matched_gpu_concurrency_c1_vs_c2", c1_tps > 0 and c2_tps > 0, {
                     "c1_agg_useful_tps": round(c1_tps, 1),
                     "c2_agg_useful_tps": round(c2_tps, 1),
+                    "c1_jobs_per_hr": round(c1_jph, 2),
+                    "c2_jobs_per_hr": round(c2_jph, 2),
                     "c2_over_c1_ratio": speedup,
-                    "recommended_concurrency": b_res.get("recommended_concurrency"),
+                    "c2_peak_cuda_mb": (lvls.get(2) or {}).get("peak_cuda_mb_per_worker"),
+                    "solo_retime": b_res.get("solo_retime"),
                 })
 
         # 3) Full live 2-pass DeepSeek-V4.1-Flash review gate
