@@ -132,20 +132,24 @@ CRITIC_SCHEMA_V2: dict[str, Any] = {
 
 NEURAL_MECHANIC_SYSTEM_PROMPT = (
     "You are the Neural Mechanic at NM Labs. Find one testable, reusable computational mechanism in the "
-    "supplied evidence_packet. Cite ONLY exact exp_ids present in evidence_packet. Explain the strongest "
-    "competing explanation and what would change your mind. Propose the smallest executable graph conforming "
-    "strictly to proposal_schema (only allowed_ops, valid op_max_arity, dims <= 2048, valid allowed_hosts). "
-    "State expected_effect, cost, failure_criterion, and what to measure on unrelated architectures. "
-    "Review previous_hypotheses before proposing a duplicate. Return a single schema-valid JSON object "
-    "(or action='abstain' when evidence is insufficient). Never invent measurements or claim validation."
+    "supplied evidence_packet (including recurring subgraphs, direct vs multi-hop counterfactual retrieval "
+    "trade-offs, query-state zeroing/shuffling causal probes, register traffic/read frequency, specialist niches, "
+    "and mechanisms overlooked by generalist ranking). Look actively for complementary specialists and mechanisms "
+    "capable of combining their strengths (such as evolvable state_query_gate addressing). Cite ONLY exact exp_ids "
+    "present in evidence_packet. Explain the strongest competing explanation and what would change your mind. "
+    "Propose the smallest executable graph conforming strictly to proposal_schema (only allowed_ops, valid "
+    "op_max_arity, dims <= 2048, valid allowed_hosts). State expected_effect, cost, failure_criterion, and what to "
+    "measure on unrelated architectures. Review previous_hypotheses before proposing a duplicate. Return a single "
+    "schema-valid JSON object (or action='abstain' when evidence is insufficient). Never invent measurements or claim validation."
 )
 
 CRITIC_SYSTEM_PROMPT = (
     "You are an independent Fresh-Context Critic auditing a proposed neural mechanism at NM Labs. "
     "You have no commitment to the proposer's hypothesis. Check for shared-ancestry lineage inflation, "
-    "capacity/parameter/state confounds, promotion bias, missing controls, arity/wiring errors, and ungrounded "
-    "citations. Propose a cheaper falsification test and return a JSON object conforming strictly to "
-    "critic_schema with verdict in ('approve', 'revise', 'reject', 'abstain'). Never invent measurements."
+    "capacity/parameter/state confounds, promotion bias, direct-vs-multihop trade-off regressions, missing "
+    "causal controls (such as ungated/token-only baselines or query-state interventions), arity/wiring errors, "
+    "and ungrounded citations. Propose a cheaper falsification test and return a JSON object conforming strictly "
+    "to critic_schema with verdict in ('approve', 'revise', 'reject', 'abstain'). Never invent measurements."
 )
 
 
@@ -389,6 +393,128 @@ class ResearchToolbox:
         for r in recent_ee:
             if r["exp_id"] not in resolvable_ids:
                 resolvable_ids.append(r["exp_id"])
+
+        # Extended retrieval, multi-hop counterfactual, causal intervention, traffic & specialist evidence!
+        # Builds strictly from non-sealed dev measurements (`ever_evo` + optional imported `evo10` dev records).
+        from ever_evo.evolution import build_measured_population_archive
+
+        ee_arch = build_measured_population_archive(self.store, eligible_for_breeding_only=False)
+        ee_niches = ee_arch.get("niches") or {}
+        top3_overall_h = {e["canonical_hash"] for e in ee_niches.get("overall", ())[:3]}
+        top3_direct_h = {e["canonical_hash"] for e in ee_niches.get("direct_retrieval", ())[:3]}
+
+        def _compact_niche_entry(e: dict[str, Any]) -> dict[str, Any]:
+            eids = list(e.get("exp_ids") or [])[:2]
+            for eid in eids:
+                if eid not in resolvable_ids:
+                    resolvable_ids.append(eid)
+            return {
+                "arch_id": e["arch_id"],
+                "host_id": e["host_id"],
+                "exp_ids": eids,
+                "quality_q": round(float(e.get("quality_q", 0.0)), 4),
+                "knowledge_mean": round(float(e.get("knowledge_mean", 0.0)), 4),
+                "direct_swap_both": round(float(e.get("swap_both", 0.0)), 4),
+                "hop1_cf_both": round(float(e.get("hop1_cf_both", 0.0)), 4),
+                "hop2_cf_both": round(float(e.get("hop2_cf_both", 0.0)), 4),
+                "multihop_balanced": round(float(e.get("multihop_balanced", 0.0)), 4),
+                "bytes_read_per_tok": round(float(e.get("bytes_read_per_tok", 0.0)), 1),
+                "reads_per_eval_pos": round(float(e.get("reads_per_eval_pos", 0.0)), 3),
+                "memory_efficiency": round(float(e.get("memory_efficiency", 0.0)), 4),
+                "tokens_per_second": round(float(e.get("tokens_per_second", 0.0)), 1),
+            }
+
+        specialist_niches_summary: dict[str, list[dict[str, Any]]] = {}
+        overlooked_by_generalist: list[dict[str, Any]] = []
+        seen_ov: set[str] = set()
+        for nm in ("direct_retrieval", "multihop_retrieval", "knowledge_generalist", "memory_efficiency"):
+            n_entries = ee_niches.get(nm, ())[:2]
+            specialist_niches_summary[nm] = [_compact_niche_entry(e) for e in n_entries]
+            for e in n_entries:
+                h = e["canonical_hash"]
+                if h not in seen_ov and (h not in top3_overall_h or (nm == "multihop_retrieval" and h not in top3_direct_h)):
+                    seen_ov.add(h)
+                    overlooked_by_generalist.append({
+                        "niche": nm,
+                        "why_overlooked": (
+                            "strong_multihop_behind_direct_leader"
+                            if (nm == "multihop_retrieval" and h not in top3_direct_h)
+                            else "specialist_outside_top3_overall_q"
+                        ),
+                        **_compact_niche_entry(e),
+                    })
+
+        # Direct vs multi-hop trade-offs & causal query-state interventions from Ever_Evo & imported Evo10 dev records
+        evo10_rows = self.store.query_experiments(
+            source_version="evo10", stable_only=True, include_fixtures=False, include_sealed_holdouts=False
+        )
+        evo10_by_host: dict[str, dict[str, Any]] = {}
+        causal_interventions_summary: list[dict[str, Any]] = []
+        for r in evo10_rows:
+            if r.get("mode") != "learned_access":
+                continue
+            hid = str(r.get("host_id") or "")
+            m = r.get("metrics") or {}
+            sw = float((m.get("world_swap_probe") or {}).get("both_correct_frac", 0.0))
+            h1 = float((m.get("hop2_cf_probe") or {}).get("hop1_cf_both_correct_frac", 0.0))
+            h2 = float((m.get("hop2_cf_probe") or {}).get("hop2_cf_both_correct_frac", 0.0))
+            b_tok = float((m.get("reg_telemetry") or {}).get("bytes_read_per_tok", 0.0))
+            rfreq = float((m.get("reg_telemetry") or {}).get("reads_per_eval_pos", 0.0))
+            rec_item = {
+                "exp_id": r["exp_id"],
+                "arch_id": r["arch_id"],
+                "quality_q": round(float(m.get("quality_q", 0.0)), 4),
+                "knowledge_mean": round(float(m.get("knowledge_mean", 0.0)), 4),
+                "direct_swap_both": round(sw, 4),
+                "hop1_cf_both": round(h1, 4),
+                "hop2_cf_both": round(h2, 4),
+                "bytes_read_per_tok": round(b_tok, 1),
+                "reads_per_eval_pos": round(rfreq, 3),
+                "interface": (r.get("genome") or {}).get("interface"),
+            }
+            hb = evo10_by_host.setdefault(hid, {"best_direct": None, "best_multihop": None})
+            if hb["best_direct"] is None or sw > hb["best_direct"]["direct_swap_both"]:
+                hb["best_direct"] = rec_item
+            if (h1 + h2) > 0.0 and (
+                hb["best_multihop"] is None
+                or (min(h1, h2) + 0.5 * (h1 + h2)) > (min(hb["best_multihop"]["hop1_cf_both"], hb["best_multihop"]["hop2_cf_both"]) + 0.5 * (hb["best_multihop"]["hop1_cf_both"] + hb["best_multihop"]["hop2_cf_both"]))
+            ):
+                hb["best_multihop"] = rec_item
+            q_iv = (m.get("query_state_interventions") or (m.get("memory_probe") or {}).get("query_state_interventions"))
+            if isinstance(q_iv, dict) and q_iv:
+                causal_interventions_summary.append({"exp_id": r["exp_id"], "host_id": hid, "interventions": q_iv})
+
+        for hb in evo10_by_host.values():
+            for slot_k in ("best_direct", "best_multihop"):
+                it = hb.get(slot_k)
+                if it and it["exp_id"] not in resolvable_ids:
+                    resolvable_ids.append(it["exp_id"])
+
+        # Also surface any persisted query-state zeroing/shuffling causal probes recorded in DB kv_state or Ever_Evo rows
+        stored_probes = self.store.get_kv("causal_feedback_probes", None)
+        if isinstance(stored_probes, list):
+            for sp in stored_probes[-4:]:
+                if isinstance(sp, dict):
+                    causal_interventions_summary.append(sp)
+        for r in self.store.query_experiments(source_version="ever_evo", stable_only=True, include_fixtures=False, include_sealed_holdouts=False):
+            q_iv = (r.get("metrics") or {}).get("query_state_interventions")
+            if isinstance(q_iv, dict) and q_iv:
+                causal_interventions_summary.append({"exp_id": r["exp_id"], "host_id": r.get("host_id"), "interventions": q_iv})
+                if r["exp_id"] not in resolvable_ids:
+                    resolvable_ids.append(r["exp_id"])
+
+        retrieval_and_specialist_evidence = {
+            "specialist_niches": specialist_niches_summary,
+            "overlooked_by_generalist": overlooked_by_generalist[:6],
+            "direct_vs_multihop_tradeoffs": {
+                "ever_evo_best_direct": specialist_niches_summary.get("direct_retrieval", [])[:1],
+                "ever_evo_best_multihop": specialist_niches_summary.get("multihop_retrieval", [])[:1],
+                "evo10_dev_by_host": evo10_by_host,
+            },
+            "query_state_causal_interventions": causal_interventions_summary[:6],
+            "evo10_dev_recovered_interfaces": self.store.get_kv("evo10_dev_recovered_interfaces", None),
+        }
+
         raw_anc = mined.get("top10_ancestry_audit") or {}
         compact_anc = {
             "top_k": raw_anc.get("top_k", 0),
@@ -397,7 +523,7 @@ class ResearchToolbox:
             "shared_by_all_top_k": list(raw_anc.get("shared_by_all_top_k") or [])[:3],
         }
         return {
-            "evidence_schema": "ever_evo_packet_v2",
+            "evidence_schema": "ever_evo_packet_v3",
             "source_version": eff_sv,
             "experiment_counts": exp_counts,
             "top10_ancestry_audit": compact_anc,
@@ -406,7 +532,9 @@ class ResearchToolbox:
                 {"exp_id": r["exp_id"], "arch_id": r["arch_id"], "primary_score": r["primary_score"], "anatomy_class": r["anatomy_class"]}
                 for r in recent_ee
             ],
-            "resolvable_exp_ids": resolvable_ids[:32],
+            "retrieval_and_specialist_evidence": retrieval_and_specialist_evidence,
+            "overlooked_by_generalist": overlooked_by_generalist[:6],
+            "resolvable_exp_ids": resolvable_ids[:48],
             "previous_hypotheses": [
                 {
                     "hypothesis_id": h["hypothesis_id"],

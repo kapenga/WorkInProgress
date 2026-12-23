@@ -66,16 +66,20 @@ from ever_evo.config import CampaignPolicy, canonical_sha256
 GRAPH_IR_SCHEMA_VERSION = "ever_evo_graph_v1"
 
 # Extensible registries (register new primitives/cells/hosts at runtime without forking runners!)
-PRIMITIVE_OPS_V1: set[str] = set(ALL_OPS_V8) | {"reg_read", "vreg_read", "input", "output"}
-EXECUTABLE_PRIMITIVE_OPS_V1: set[str] = set(ALL_OPS_V8) | {"reg_read", "input", "output"}
-ORDERED_PORT_OPS_V1: set[str] = set(ORDERED_PORT_OPS_V8)
-# Exact maximum incoming-edge arity actually consumed by NodeModuleV8._apply_raw_op (trailing edges would be dropped!)
+PRIMITIVE_OPS_V1: set[str] = set(ALL_OPS_V8) | {"reg_read", "vreg_read", "state_query_gate", "input", "output"}
+EXECUTABLE_PRIMITIVE_OPS_V1: set[str] = set(ALL_OPS_V8) | {"reg_read", "state_query_gate", "input", "output"}
+ORDERED_PORT_OPS_V1: set[str] = set(ORDERED_PORT_OPS_V8) | {"state_query_gate"}
+STATE_QUERY_GATE_MODES_V1: tuple[str, ...] = ("vector", "scalar")
+STATE_QUERY_GATE_SOURCES_V1: tuple[str, ...] = ("both", "token", "state", "external")
+STATE_QUERY_GATE_BIAS_POOL_V1: tuple[float, ...] = (-3.0, -2.0, -1.0, 0.0, 1.0, 2.0)
+# Exact maximum incoming-edge arity actually consumed by NodeModuleV8 / StateQueryGateNodeV1
 EXECUTABLE_MAX_ARITY_V1: dict[str, int] = {
     "bilinear": 2,
     "safe_div": 2,
     "dot_proj": 2,
     "gated_add": 3,
     "convex_lerp": 3,
+    "state_query_gate": 3,
 }
 CUSTOM_OP_FACTORIES: dict[str, Callable[[int, str, str], nn.Module]] = {}
 
@@ -92,7 +96,7 @@ def register_custom_op(op_name: str, factory: Callable[[int, str, str], nn.Modul
 
 
 def max_port_for_op_v1(op: str) -> int:
-    if op in TERNARY_OPS_V8:
+    if op in TERNARY_OPS_V8 or op == "state_query_gate":
         return 2
     if op in ("sub", "safe_div", "dot_proj", "bilinear"):
         return 1
@@ -142,6 +146,9 @@ class GraphNodeV1:
     component_version: int = 1
     component_spec: dict[str, Any] | None = None   # embedded immutable constituent graph for self-contained replay & expansion!
     use_pub_bus: bool = True                       # for op == "reg_read": include causal public token bus features alongside hidden query
+    gate_mode: str = "vector"                      # for op == "state_query_gate": "vector" | "scalar"
+    gate_source: str = "both"                      # for op == "state_query_gate": "both" | "token" | "state" | "external"
+    gate_bias_init: float = -2.0                   # for op == "state_query_gate": evolvable initial gate bias
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -156,6 +163,10 @@ class GraphNodeV1:
             d["component_spec"] = self.component_spec
         if self.op in ("reg_read", "vreg_read"):
             d["use_pub_bus"] = bool(self.use_pub_bus)
+        if self.op == "state_query_gate":
+            d["gate_mode"] = str(self.gate_mode)
+            d["gate_source"] = str(self.gate_source)
+            d["gate_bias_init"] = round(float(self.gate_bias_init), 4)
         return d
 
     @classmethod
@@ -169,6 +180,9 @@ class GraphNodeV1:
             component_version=int(d.get("component_version", 1)),
             component_spec=d.get("component_spec"),
             use_pub_bus=bool(d.get("use_pub_bus", True)),
+            gate_mode=str(d.get("gate_mode", "vector")),
+            gate_source=str(d.get("gate_source", "both")),
+            gate_bias_init=float(d.get("gate_bias_init", -2.0)),
         )
 
 
@@ -228,16 +242,20 @@ class BlueprintSpec:
     def canonical_hash(self) -> str:
         """Pure executable structural hash — strictly independent of human name, notes, or evidence IDs!"""
         cg = self.constituent_graph or {}
-        norm_nodes = [
-            {
+        norm_nodes = []
+        for n in cg.get("nodes", []):
+            nd_core: dict[str, Any] = {
                 "dim": int(n.get("dim", 128)),
                 "op": str(n.get("op", "tanh")),
                 "bound": str(n.get("bound", "none")),
                 "init_mode": str(n.get("init_mode", "zeros")),
                 "use_pub_bus": bool(n.get("use_pub_bus", True)) if n.get("op") in ("reg_read", "vreg_read") else None,
             }
-            for n in cg.get("nodes", [])
-        ]
+            if n.get("op") == "state_query_gate":
+                nd_core["gate_mode"] = str(n.get("gate_mode", "vector"))
+                nd_core["gate_source"] = str(n.get("gate_source", "both"))
+                nd_core["gate_bias_init"] = round(float(n.get("gate_bias_init", -2.0)), 4)
+            norm_nodes.append(nd_core)
         norm_edges = sorted(
             [
                 {
@@ -349,16 +367,20 @@ class EverEvoGraph:
                 return self.representation_hash
         else:
             exp = self
-        norm_nodes = [
-            {
+        norm_nodes = []
+        for n in exp.nodes:
+            nd_core: dict[str, Any] = {
                 "dim": int(n.dim),
                 "op": str(n.op),
                 "bound": str(n.bound),
                 "init_mode": str(n.init_mode),
                 "use_pub_bus": bool(n.use_pub_bus) if n.op in ("reg_read", "vreg_read") else None,
             }
-            for n in exp.nodes
-        ]
+            if n.op == "state_query_gate":
+                nd_core["gate_mode"] = str(n.gate_mode)
+                nd_core["gate_source"] = str(n.gate_source)
+                nd_core["gate_bias_init"] = round(float(n.gate_bias_init), 4)
+            norm_nodes.append(nd_core)
         norm_edges = sorted(
             [e.to_dict() for e in exp.edges],
             key=lambda x: (x["dst"], x["port"], x["delay"], x["src"], x["etype"]),
@@ -707,6 +729,10 @@ def _estimate_expanded_params_v1(exp: EverEvoGraph, vocab_size: int = VOCAB_SIZE
         d = int(nd.dim)
         if nd.op == "reg_read":
             tot += (d + (REG_KEY_DIM * 2 if nd.use_pub_bus else 0)) * d + d * 128 + 4096
+        elif nd.op == "state_query_gate":
+            g_in = (2 * d) if nd.gate_source == "both" else d
+            g_out = 1 if nd.gate_mode == "scalar" else d
+            tot += (2 * d * d) + (g_in * g_out) + (2 * d) + g_out
         elif nd.op in ("linear", "bilinear"):
             tot += (3 * d * d) if nd.op == "bilinear" else (d * d)
         elif nd.op == "concat_proj":
@@ -748,6 +774,13 @@ def verify_graph_v1(graph: EverEvoGraph, policy: CampaignPolicy | None = None) -
             errors.append(f"node[{i}]: invalid bound '{nd.bound}'")
         if nd.init_mode not in INIT_MODES_V8:
             errors.append(f"node[{i}]: invalid init_mode '{nd.init_mode}'")
+        if nd.op == "state_query_gate":
+            if nd.gate_mode not in STATE_QUERY_GATE_MODES_V1:
+                errors.append(f"node[{i}]: invalid state_query_gate gate_mode '{nd.gate_mode}'")
+            if nd.gate_source not in STATE_QUERY_GATE_SOURCES_V1:
+                errors.append(f"node[{i}]: invalid state_query_gate gate_source '{nd.gate_source}'")
+            if not math.isfinite(float(nd.gate_bias_init)) or abs(float(nd.gate_bias_init)) > 6.0:
+                errors.append(f"node[{i}]: invalid state_query_gate gate_bias_init '{nd.gate_bias_init}'")
 
     N_raw = len(graph.nodes)
     if N_raw < 2:
@@ -802,6 +835,13 @@ def verify_graph_v1(graph: EverEvoGraph, policy: CampaignPolicy | None = None) -
             errors.append(f"expanded node[{i}]: invalid bound '{nd.bound}'")
         if nd.init_mode not in INIT_MODES_V8:
             errors.append(f"expanded node[{i}]: invalid init_mode '{nd.init_mode}'")
+        if nd.op == "state_query_gate":
+            if nd.gate_mode not in STATE_QUERY_GATE_MODES_V1:
+                errors.append(f"expanded node[{i}]: invalid state_query_gate gate_mode '{nd.gate_mode}'")
+            if nd.gate_source not in STATE_QUERY_GATE_SOURCES_V1:
+                errors.append(f"expanded node[{i}]: invalid state_query_gate gate_source '{nd.gate_source}'")
+            if not math.isfinite(float(nd.gate_bias_init)) or abs(float(nd.gate_bias_init)) > 6.0:
+                errors.append(f"expanded node[{i}]: invalid state_query_gate gate_bias_init '{nd.gate_bias_init}'")
 
     in_by_dst: dict[int, list[tuple[int, GraphEdgeV1]]] = defaultdict(list)
     for ei, e in enumerate(exp.edges):
@@ -976,6 +1016,71 @@ class InternalRegReadNodeV1(nn.Module):
         return self.reader.forward_read(x, world_store=world_store, world_ids=world_ids, disable_reads=disable_reads, stats_acc=stats_acc)
 
 
+class StateQueryGateNodeV1(nn.Module):
+    """Experimental evolvable state-to-query gate controlling recurrent contributions to memory addressing!
+
+    Implements:
+        q_token = tok_proj(x_token)
+        q_state = state_proj(x_state)
+        gate = sigmoid(gate_proj(gate_in))     # scalar [B, 1] or vector [B, dim], evolvable bias init!
+        query = bound(q_token + gate * q_state)
+
+    Supports scalar and vector gates, alternative gate sources (`both`, `token`, `state`, `external`),
+    and independently evolvable `gate_bias_init`. When only 1 input arrives (e.g. token-only wiring),
+    returns `bound(q_token)` cleanly without crashing.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        bound: str = "rmsnorm",
+        gate_mode: str = "vector",
+        gate_source: str = "both",
+        gate_bias_init: float = -2.0,
+    ):
+        super().__init__()
+        self.dim = int(dim)
+        self.bound = str(bound)
+        self.gate_mode = str(gate_mode if gate_mode in STATE_QUERY_GATE_MODES_V1 else "vector")
+        self.gate_source = str(gate_source if gate_source in STATE_QUERY_GATE_SOURCES_V1 else "both")
+        self.gate_bias_init = float(gate_bias_init)
+        self.tok_proj = nn.Linear(self.dim, self.dim, bias=True)
+        self.state_proj = nn.Linear(self.dim, self.dim, bias=True)
+        g_in_dim = (2 * self.dim) if self.gate_source == "both" else self.dim
+        g_out_dim = 1 if self.gate_mode == "scalar" else self.dim
+        self.gate_proj = nn.Linear(g_in_dim, g_out_dim, bias=True)
+        nn.init.normal_(self.gate_proj.weight, std=0.02)
+        nn.init.constant_(self.gate_proj.bias, self.gate_bias_init)
+        self.norm: nn.Module | None = nn.RMSNorm(self.dim) if self.bound == "rmsnorm" else None
+
+    def forward(
+        self,
+        x_token: torch.Tensor,
+        x_state: torch.Tensor | None = None,
+        x_ext: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        q_tok = self.tok_proj(x_token)
+        if x_state is None:
+            out = q_tok
+        else:
+            q_st = self.state_proj(x_state)
+            if self.gate_source == "token":
+                g_in = q_tok
+            elif self.gate_source == "state":
+                g_in = q_st
+            elif self.gate_source == "external":
+                g_in = x_ext if x_ext is not None else q_tok
+            else:
+                g_in = torch.cat((q_tok, q_st), dim=-1)
+            gate = torch.sigmoid(self.gate_proj(g_in))
+            out = q_tok + gate * q_st
+        if self.bound == "rmsnorm" and self.norm is not None:
+            out = self.norm(out)
+        elif self.bound == "tanh_clamp":
+            out = torch.tanh(out)
+        return out
+
+
 class _EdgeTransformV1(nn.Module):
     def __init__(self, src_dim: int, dst_dim: int, etype: str):
         super().__init__()
@@ -1047,20 +1152,24 @@ class CompiledEverEvoModel(nn.Module):
         for dst in list(self.in_edges_by_dst.keys()):
             self.in_edges_by_dst[dst].sort(key=lambda pair: (pair[1].port, pair[1].delay, pair[1].src, pair[0]))
 
-        # Per-edge transforms used ONLY for `reg_read`, `output`, and custom ops (NodeModuleV8 owns its own EdgeModuleV8s!)
+        # Per-edge transforms used ONLY for `reg_read`, `state_query_gate`, `output`, and custom ops
         self.edge_mods = nn.ModuleList([
             _EdgeTransformV1(
                 self.expanded_graph.nodes[e.src].dim,
                 self.expanded_graph.nodes[e.dst].dim,
                 e.etype,
             )
-            if (e.dst == self.N - 1 or self.expanded_graph.nodes[e.dst].op in ("reg_read", "vreg_read") or self.expanded_graph.nodes[e.dst].op in CUSTOM_OP_FACTORIES)
+            if (
+                e.dst == self.N - 1
+                or self.expanded_graph.nodes[e.dst].op in ("reg_read", "vreg_read", "state_query_gate")
+                or self.expanded_graph.nodes[e.dst].op in CUSTOM_OP_FACTORIES
+            )
             else nn.Identity()
             for e in self.expanded_graph.edges
         ])
 
         all_v8_nodes = tuple(
-            NodeGeneV8(dim=nd.dim, op=("add" if nd.op in ("reg_read", "vreg_read") else nd.op), bound=nd.bound, init_mode=nd.init_mode)
+            NodeGeneV8(dim=nd.dim, op=("add" if nd.op in ("reg_read", "vreg_read", "state_query_gate") else nd.op), bound=nd.bound, init_mode=nd.init_mode)
             for nd in self.expanded_graph.nodes
         )
 
@@ -1073,6 +1182,16 @@ class CompiledEverEvoModel(nn.Module):
                 self.node_mods.append(nn.RMSNorm(nd.dim) if nd.bound == "rmsnorm" else nn.Identity())
             elif nd.op == "reg_read":
                 self.node_mods.append(InternalRegReadNodeV1(nd.dim, nd.dim, bound=nd.bound, use_pub_bus=nd.use_pub_bus))
+            elif nd.op == "state_query_gate":
+                self.node_mods.append(
+                    StateQueryGateNodeV1(
+                        nd.dim,
+                        bound=nd.bound,
+                        gate_mode=nd.gate_mode,
+                        gate_source=nd.gate_source,
+                        gate_bias_init=nd.gate_bias_init,
+                    )
+                )
             elif nd.op == "vreg_read":
                 raise ValueError("Cannot compile unwired vreg_read inside associative CompiledEverEvoModel")
             elif nd.op in CUSTOM_OP_FACTORIES:
@@ -1214,6 +1333,12 @@ class CompiledEverEvoModel(nn.Module):
                                 disable_reads=eff_disable,
                                 stats_acc=reg_stats,
                             )
+                        elif nd.op == "state_query_gate":
+                            in_vecs = [self.edge_mods[ei](cur[e.src] if e.delay == 0 else hist[e.src][e.delay - 1]) for ei, e in inc]
+                            x_tok = in_vecs[0]
+                            x_st = in_vecs[1] if len(in_vecs) >= 2 else None
+                            x_ext = in_vecs[2] if len(in_vecs) >= 3 else None
+                            val = self.node_mods[u](x_tok, x_st, x_ext)
                         elif nd.op in CUSTOM_OP_FACTORIES:
                             in_vecs = [self.edge_mods[ei](cur[e.src] if e.delay == 0 else hist[e.src][e.delay - 1]) for ei, e in inc]
                             val = self.node_mods[u](in_vecs)
@@ -1704,7 +1829,170 @@ def build_seed_blueprint_library(dim: int = 128) -> list[BlueprintSpec]:
         ),
     )
 
-    return [bp_gru, bp_hilbert_evo5, bp_evo8_gb, bp_evo8_mm, bp_evo8_d17, bp_evo10_reader, bp_vreg_backend]
+    # 7. Distinct Candidate Register Blueprints from Evo10 Discovery (all kept `experimental` until validated in Ever_Evo!)
+    # 7a. DirectRegisterReader: reliable, inexpensive token-driven associative retrieval (zero state contamination)
+    bp_direct_reader = BlueprintSpec(
+        blueprint_id="bp_adapter_direct_register_reader_v1",
+        version=1,
+        name="DirectRegisterReader (Evo10 Token-Driven Associative Reader)",
+        kind="adapter",
+        input_ports=[PortSpec("tok_query_in", d, "query")],
+        output_ports=[PortSpec("val_out", d, "value")],
+        shape_rules={"conversion": "linear_proj", "supported_dims": [64, 96, 128, 192, 256], "evo10_reference_dim": 128},
+        delay_semantics={"max_internal_delay": 0, "has_internal_feedback_cycle": False, "state_floats": 0},
+        init_policy="zeros",
+        permitted_mutations=["scale_dim", "toggle_pub_bus", "change_bound", "expand_internals"],
+        constituent_graph={
+            "entry_nodes": [0],
+            "exit_node": 1,
+            "nodes": [
+                {"dim": d, "op": "linear", "bound": "rmsnorm", "init_mode": "zeros"},
+                {"dim": d, "op": "reg_read", "bound": "rmsnorm", "init_mode": "zeros", "use_pub_bus": True},
+            ],
+            "edges": [
+                {"src": 0, "dst": 1, "delay": 0, "etype": "linear", "port": 0},
+            ],
+        },
+        parentage={
+            "source_arch_ids": ["evo10:IF10_tok_rec_R1_W4_D128_e5ebac2d", "evo10:IF10_tok_rec_R1_W4_D128_6803ddb1"],
+            "parent_blueprints": [],
+            "weights_inherited": False,
+        },
+        evidence_ids=["evo10:h200_evo10_interface_v3:direct_specialist"],
+        cost={"state_floats": 0, "register_backend": "associative_bsp_4mb", "bytes_per_read": 8824},
+        validation_status="experimental",
+        approximation_note=(
+            "internal_graph_adaptation: faithful token-only associative retrieval path (zero recurrent state "
+            "entering query; 90.4%-95.3% direct BOTH across Evo10 hosts) adapted to internal EverEvoGraph reg_read; "
+            "exact Evo10 output-adapter genes preserved in evo_v10_hosts.py / imported via import_evo10_dev_archive."
+        ),
+        source_spec={
+            "evo10_reference_interface": {
+                "interface_id": "IF10_tok_rec_R1_W4_D128_e5ebac2d",
+                "query_source": "recent_tokens",
+                "return_path": "recurrent_update",
+                "n_reads": 1,
+                "query_window": 4,
+                "adapter_dim": 128,
+                "skip_bias_init": 2.0,
+                "val_gate_bias_init": 1.0,
+                "state_ema_bias": 0.0,
+                "query_delay_tap": 0,
+            }
+        },
+    )
+
+    # 7b. RecurrentRegisterReader: state-informed sequential retrieval loop inspired by Evo10 D192 discovery!
+    # Preserves ungated state+token query fusion -> reg_read -> recurrent adapter update (52%/58%-60% H1/H2 CF on Evo5!)
+    bp_recurrent_reader = BlueprintSpec(
+        blueprint_id="bp_adapter_recurrent_register_reader_v1",
+        version=1,
+        name="RecurrentRegisterReader (Evo10 State-Informed Sequential Reader)",
+        kind="adapter",
+        input_ports=[PortSpec("ctx_query_in", d, "query")],
+        output_ports=[PortSpec("val_state_out", d, "state")],
+        shape_rules={"conversion": "linear_proj", "supported_dims": [64, 96, 128, 192, 256], "evo10_reference_dim": 192},
+        delay_semantics={"max_internal_delay": 1, "has_internal_feedback_cycle": True, "state_floats": d},
+        init_policy="zeros",
+        permitted_mutations=["scale_dim", "toggle_pub_bus", "change_delay", "change_bound", "expand_internals"],
+        constituent_graph={
+            "entry_nodes": [0],
+            "exit_node": 3,
+            "nodes": [
+                {"dim": d, "op": "linear", "bound": "none", "init_mode": "zeros"},                    # 0: token/host query stem
+                {"dim": d, "op": "add", "bound": "rmsnorm", "init_mode": "zeros"},                    # 1: ungated tok + prev_state query fusion
+                {"dim": d, "op": "reg_read", "bound": "rmsnorm", "init_mode": "zeros", "use_pub_bus": True},  # 2: BSP register lookup
+                {"dim": d, "op": "gated_add", "bound": "rmsnorm", "init_mode": "zeros"},              # 3: persistent recurrent adapter state
+            ],
+            "edges": [
+                {"src": 0, "dst": 1, "delay": 0, "etype": "direct", "port": 0},
+                {"src": 3, "dst": 1, "delay": 1, "etype": "linear", "port": 0},   # previous retrieved state steers next query!
+                {"src": 1, "dst": 2, "delay": 0, "etype": "linear", "port": 0},
+                {"src": 3, "dst": 3, "delay": 1, "etype": "direct", "port": 0},   # recurrent carry
+                {"src": 2, "dst": 3, "delay": 0, "etype": "direct", "port": 1},   # retrieved knowledge enters state
+                {"src": 0, "dst": 3, "delay": 0, "etype": "linear", "port": 2},   # context-dependent state update gate
+            ],
+        },
+        parentage={
+            "source_arch_ids": ["evo10:host_evo5_gen27:tok+st/rec_upd/R1/W4/D192", "evo10:host_evo8_d17194ce:tok+st/rec_upd/R1/W4/D128"],
+            "parent_blueprints": [],
+            "weights_inherited": False,
+        },
+        evidence_ids=["evo10:h200_evo10_interface_v3:state_aware_d192"],
+        cost={"state_floats": d, "register_backend": "associative_bsp_4mb", "bytes_per_read": 8832},
+        validation_status="experimental",
+        approximation_note=(
+            "internal_graph_adaptation: ungated state-informed sequential retrieval loop (tokens + lag-1 adapter "
+            "state -> reg_read -> recurrent state update) modeled after Evo10 host_evo5_gen27 tok+st/rec_upd/R1/W4/D192 "
+            "(dev Q=47.71%, Know=59.3%, BOTH=80.2%, H1CF/H2CF=52%/58%-60% at 8,832 B/tok); exact D192 scalar gate biases "
+            "and delay taps are recovered from Evo10 dev JSONs via import_evo10_dev_archive."
+        ),
+        source_spec={
+            "evo10_observed_class": {
+                "host_id": "host_evo5_gen27",
+                "query_source": "recent_tokens_plus_state",
+                "return_path": "recurrent_update",
+                "n_reads": 1,
+                "query_window": 4,
+                "adapter_dim": 192,
+                "exact_gene_json_recovered": False,
+            }
+        },
+    )
+
+    # 7c. GatedRegisterReader: experimental hypothesis adding learned `state_query_gate` over recurrent query input!
+    bp_gated_reader = BlueprintSpec(
+        blueprint_id="bp_adapter_gated_register_reader_v1",
+        version=1,
+        name="GatedRegisterReader (Experimental State-to-Query Gated Reader)",
+        kind="adapter",
+        input_ports=[PortSpec("ctx_query_in", d, "query")],
+        output_ports=[PortSpec("val_state_out", d, "state")],
+        shape_rules={"conversion": "linear_proj", "supported_dims": [64, 96, 128, 192, 256], "gate_modes": list(STATE_QUERY_GATE_MODES_V1), "gate_sources": list(STATE_QUERY_GATE_SOURCES_V1)},
+        delay_semantics={"max_internal_delay": 1, "has_internal_feedback_cycle": True, "state_floats": d},
+        init_policy="zeros",
+        permitted_mutations=["scale_dim", "toggle_pub_bus", "mutate_state_query_gate", "change_delay", "change_bound", "expand_internals"],
+        constituent_graph={
+            "entry_nodes": [0],
+            "exit_node": 3,
+            "nodes": [
+                {"dim": d, "op": "linear", "bound": "none", "init_mode": "zeros"},
+                {
+                    "dim": d, "op": "state_query_gate", "bound": "rmsnorm", "init_mode": "zeros",
+                    "gate_mode": "vector", "gate_source": "both", "gate_bias_init": -2.0,
+                },
+                {"dim": d, "op": "reg_read", "bound": "rmsnorm", "init_mode": "zeros", "use_pub_bus": True},
+                {"dim": d, "op": "gated_add", "bound": "rmsnorm", "init_mode": "zeros"},
+            ],
+            "edges": [
+                {"src": 0, "dst": 1, "delay": 0, "etype": "direct", "port": 0},   # q_token path
+                {"src": 3, "dst": 1, "delay": 1, "etype": "linear", "port": 1},   # q_state path (gated!)
+                {"src": 1, "dst": 2, "delay": 0, "etype": "linear", "port": 0},
+                {"src": 3, "dst": 3, "delay": 1, "etype": "direct", "port": 0},
+                {"src": 2, "dst": 3, "delay": 0, "etype": "direct", "port": 1},
+                {"src": 0, "dst": 3, "delay": 0, "etype": "linear", "port": 2},
+            ],
+        },
+        parentage={
+            "source_arch_ids": ["evo10:d17194ce_causal_feedback_probe", "evo10:host_evo5_gen27:tok+st/rec_upd/R1/W4/D192"],
+            "parent_blueprints": ["bp_adapter_direct_register_reader_v1", "bp_adapter_recurrent_register_reader_v1"],
+            "weights_inherited": False,
+        },
+        evidence_ids=["ever_evo:feedback_probe_d17194ce_1800_rtx5000"],
+        cost={"state_floats": d, "register_backend": "associative_bsp_4mb", "bytes_per_read": 8832},
+        validation_status="experimental",
+        approximation_note=(
+            "experimental_hypothesis: combines DirectRegisterReader and RecurrentRegisterReader via an evolvable "
+            "state_query_gate (query = q_token + sigmoid(gate_proj(q_token, q_state)) * q_state; scalar/vector modes, "
+            "alternative gate sources, evolvable gate_bias_init=-2.0 default); unvalidated until matched Ever_Evo trials."
+        ),
+    )
+
+    return [
+        bp_gru, bp_hilbert_evo5, bp_evo8_gb, bp_evo8_mm, bp_evo8_d17,
+        bp_evo10_reader, bp_vreg_backend,
+        bp_direct_reader, bp_recurrent_reader, bp_gated_reader,
+    ]
 
 
 def make_internal_register_recurrent_host(
@@ -1712,11 +2000,17 @@ def make_internal_register_recurrent_host(
     dim: int = 128,
     *,
     access_disabled: bool = False,
+    reader_mode: str = "default",
 ) -> EverEvoGraph:
     """Build a clean, valid recurrent `EverEvoGraph` with an INTERNAL `reg_read` BEFORE hidden recurrent state & readout!
 
     Every host uses its historically faithful recurrent cell (GRU, Evo5 Gen27 HilbertDelta,
     Evo8 d17194ce gated_add+cos+convex_lerp, or Evo8 7c608ee3 gated_add+bilinear).
+    Optional `reader_mode`:
+      - `"default"`: original unified internal `reg_read` wiring (backward-compatible exact hashes)
+      - `"direct"`: `DirectRegisterReader` (token-only associative query, zero recurrent state into query)
+      - `"recurrent"`: `RecurrentRegisterReader` (ungated state-informed sequential reader loop)
+      - `"gated"`: `GatedRegisterReader` (experimental learned `state_query_gate` over recurrent query input)
     """
     d = _snap_dim(dim, 64, 512)
     lib = {bp.blueprint_id: bp for bp in build_seed_blueprint_library(dim=d)}
@@ -1735,17 +2029,76 @@ def make_internal_register_recurrent_host(
     else:
         raise ValueError(f"Unknown internal-register host_kind '{host_kind}'; expected one of {AVAILABLE_INTERNAL_HOSTS_V1}")
 
-    # Topology (node 3 is ALWAYS the expandable recurrent component; all edges honor executable arity!):
-    #   0: input [d]
-    #   1: pre-read hidden projection `silu` [d] (also receives delayed feedback from recurrent cell node 3!)
-    #   2: INTERNAL `reg_read` [d] (reads hidden state + causal pub_bus -> feeds into recurrent cell node 3!)
-    #   3: composite recurrent cell [d] (GRU, HilbertDelta, Evo8 d17194ce, or Evo8 7c608ee3)
-    #   4: post-memory hidden transform `tanh` [d]
-    #   5: output [d]
+    rm = str(reader_mode or "default")
+    if rm == "default":
+        # Topology (node 3 is ALWAYS the expandable recurrent component; all edges honor executable arity!):
+        #   0: input [d]
+        #   1: pre-read hidden projection `silu` [d] (also receives delayed feedback from recurrent cell node 3!)
+        #   2: INTERNAL `reg_read` [d] (reads hidden state + causal pub_bus -> feeds into recurrent cell node 3!)
+        #   3: composite recurrent cell [d] (GRU, HilbertDelta, Evo8 d17194ce, or Evo8 7c608ee3)
+        #   4: post-memory hidden transform `tanh` [d]
+        #   5: output [d]
+        nodes = (
+            GraphNodeV1(dim=d, op="input", bound="none", init_mode="zeros"),
+            GraphNodeV1(dim=d, op="silu", bound="rmsnorm", init_mode="zeros"),
+            GraphNodeV1(dim=d, op="reg_read", bound="rmsnorm", init_mode="zeros", use_pub_bus=True),
+            GraphNodeV1(
+                dim=d,
+                op="component",
+                bound="none",
+                init_mode=cell_bp.init_policy,
+                component_id=cell_bp.blueprint_id,
+                component_version=cell_bp.version,
+                component_spec=copy.deepcopy(cell_bp.constituent_graph),
+            ),
+            GraphNodeV1(dim=d, op="tanh", bound="rmsnorm", init_mode="zeros"),
+            GraphNodeV1(dim=d, op="output", bound="rmsnorm", init_mode="zeros"),
+        )
+        edges = (
+            GraphEdgeV1(0, 1, 0, "linear", 0),   # token -> hidden pre-read
+            GraphEdgeV1(3, 1, 1, "linear", 0),   # delayed recurrent state -> pre-read hidden (steers next query!)
+            GraphEdgeV1(1, 2, 0, "linear", 0),   # hidden activation -> INTERNAL reg_read query!
+            GraphEdgeV1(1, 3, 0, "direct", 0),   # hidden activation -> recurrent cell (p=0)
+            GraphEdgeV1(2, 3, 0, "linear", 0),   # retrieved vector -> enters recurrent cell state!
+            GraphEdgeV1(3, 4, 0, "linear", 0),   # recurrent state -> post-memory hidden transform
+            GraphEdgeV1(4, 5, 0, "direct", 0),   # post-memory hidden -> output
+            GraphEdgeV1(2, 5, 0, "linear", 0),   # auxiliary skip from retrieved vector to output
+        )
+        return EverEvoGraph(
+            nodes=nodes,
+            edges=edges,
+            name=f"{root_name}{'_dis' if access_disabled else ''}",
+            root_founders=(root_name,),
+            is_access_disabled_control=bool(access_disabled),
+            metadata={
+                "host_kind": host_kind,
+                "host_family": HOST_FAMILIES_V1[host_kind],
+                "internal_register_node": 2,
+                "recurrent_cell_node": 3,
+                "post_cell_node": 4,
+            },
+        )
+
+    reader_map = {
+        "direct": "bp_adapter_direct_register_reader_v1",
+        "recurrent": "bp_adapter_recurrent_register_reader_v1",
+        "gated": "bp_adapter_gated_register_reader_v1",
+    }
+    if rm not in reader_map:
+        raise ValueError(f"Unknown reader_mode '{rm}'; expected one of ('default', 'direct', 'recurrent', 'gated')")
+    reader_bp = lib[reader_map[rm]]
     nodes = (
         GraphNodeV1(dim=d, op="input", bound="none", init_mode="zeros"),
         GraphNodeV1(dim=d, op="silu", bound="rmsnorm", init_mode="zeros"),
-        GraphNodeV1(dim=d, op="reg_read", bound="rmsnorm", init_mode="zeros", use_pub_bus=True),
+        GraphNodeV1(
+            dim=d,
+            op="component",
+            bound="none",
+            init_mode=reader_bp.init_policy,
+            component_id=reader_bp.blueprint_id,
+            component_version=reader_bp.version,
+            component_spec=copy.deepcopy(reader_bp.constituent_graph),
+        ),
         GraphNodeV1(
             dim=d,
             op="component",
@@ -1758,25 +2111,30 @@ def make_internal_register_recurrent_host(
         GraphNodeV1(dim=d, op="tanh", bound="rmsnorm", init_mode="zeros"),
         GraphNodeV1(dim=d, op="output", bound="rmsnorm", init_mode="zeros"),
     )
-    edges = (
-        GraphEdgeV1(0, 1, 0, "linear", 0),   # token -> hidden pre-read
-        GraphEdgeV1(3, 1, 1, "linear", 0),   # delayed recurrent state -> pre-read hidden (steers next query!)
-        GraphEdgeV1(1, 2, 0, "linear", 0),   # hidden activation -> INTERNAL reg_read query!
-        GraphEdgeV1(1, 3, 0, "direct", 0),   # hidden activation -> recurrent cell (p=0)
-        GraphEdgeV1(2, 3, 0, "linear", 0),   # retrieved vector -> enters recurrent cell state!
-        GraphEdgeV1(3, 4, 0, "linear", 0),   # recurrent state -> post-memory hidden transform
-        GraphEdgeV1(4, 5, 0, "direct", 0),   # post-memory hidden -> output
-        GraphEdgeV1(2, 5, 0, "linear", 0),   # auxiliary skip from retrieved vector to output
-    )
+    # In `direct` mode, node 1 stays purely token-driven (ZERO delayed host state into reader query!)
+    # In `recurrent` and `gated` modes, delayed host state also enters node 1 alongside the adapter's internal loop!
+    edge_list = [
+        GraphEdgeV1(0, 1, 0, "linear", 0),
+        GraphEdgeV1(1, 2, 0, "linear", 0),
+        GraphEdgeV1(1, 3, 0, "direct", 0),
+        GraphEdgeV1(2, 3, 0, "linear", 0),
+        GraphEdgeV1(3, 4, 0, "linear", 0),
+        GraphEdgeV1(4, 5, 0, "direct", 0),
+        GraphEdgeV1(2, 5, 0, "linear", 0),
+    ]
+    if rm != "direct":
+        edge_list.insert(1, GraphEdgeV1(3, 1, 1, "linear", 0))
     return EverEvoGraph(
         nodes=nodes,
-        edges=edges,
-        name=f"{root_name}{'_dis' if access_disabled else ''}",
-        root_founders=(root_name,),
+        edges=tuple(edge_list),
+        name=f"{root_name}_{rm}{'_dis' if access_disabled else ''}",
+        root_founders=(f"{root_name}_{rm}",),
         is_access_disabled_control=bool(access_disabled),
         metadata={
             "host_kind": host_kind,
             "host_family": HOST_FAMILIES_V1[host_kind],
+            "reader_mode": rm,
+            "reader_blueprint_id": reader_bp.blueprint_id,
             "internal_register_node": 2,
             "recurrent_cell_node": 3,
             "post_cell_node": 4,

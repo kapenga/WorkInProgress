@@ -46,6 +46,7 @@ from ever_evo.config import (
     PromotionPolicy,
     ResearcherConfig,
     allocate_ever_evo_seed_offset,
+    build_eval_protocol_contract,
     validate_derived_seeds_disjoint,
     validate_local_endpoint_url,
 )
@@ -1388,6 +1389,592 @@ class EverEvoTests(unittest.TestCase):
             self.assertAlmostEqual(
                 bw_ok["physical_gpu_accounting"]["worker_lane_seconds"] - bw_ok["committed_lane_seconds"], 0.0, places=3
             )
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_14_v5_round_review_plan_rollover_revision_and_raw_protocol(self) -> None:
+        """v5 regressions for ALL 4 findings from Astra's ever_evo_v4_review.md (2 P1 + 2 P2)."""
+        from ever_evo.researcher import EndpointUnavailableError
+
+        td = Path(tempfile.mkdtemp(prefix="ever_evo_v5_reg_"))
+        try:
+            # ------------------------------------------------------------------
+            # 1) P1-1: Round-bound review plan across ALL 4 interruption boundaries
+            #    (before dispatch, after decision/before review_state, before round watermark,
+            #    AND no-review preservation during round 3 recovery)!
+            # ------------------------------------------------------------------
+            def _make_v5_campaign_trial():
+                def _fn(g, **p):
+                    proto = {
+                        "split": p["split"], "steps": p["steps"], "batch_size": p["batch_size"],
+                        "seed_offset": p["seed_offset"], "arena_mix": p["arena_mix"], "eval_n": p["eval_n"],
+                        "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION,
+                        "stream_hash": f"st_{p['seed']}",
+                    }
+                    is_c = p["role"] == "candidate"
+                    return {
+                        "exp_id": p["exp_id"], "canonical_hash": g.canonical_hash, "seed": p["seed"],
+                        "arch_id": f"EE_{g.canonical_hash[:12]}", "role": p["role"], "seconds": 90.0, "stable": True,
+                        "protocol": proto,
+                        "metrics": {
+                            "quality_q": 0.45 if is_c else 0.30, "evo8_legacy_overall": 0.40,
+                            "world_swap_probe": {"both_correct_frac": 0.65 if is_c else 0.50, "unchanged_incorrect_flip_rate": 0.08},
+                        },
+                        "cost": {"parameters": 95_000, "total_state_floats": 256, "tokens_per_second": 200_000.0},
+                    }
+                return _fn
+
+            def _run_campaign_mode(mode: str) -> dict[str, Any]:
+                cfg_m = EverEvoConfig(
+                    workspace_dir=str(td / f"camp_{mode}"),
+                    journal_mode="offline_demo",
+                    hardware=HARDWARE_PRESETS["h200_4gpu_shared"],
+                )
+                st_m = EverEvoStore(cfg_m.db_path(), journal_mode="offline_demo")
+                calls: list[str] = []
+                orig_chat = ScriptedResearcherClient.chat_json
+
+                def _rec_chat(self_c, sys_p, user_p):
+                    calls.append(str(user_p["cycle_id"]))
+                    return orig_chat(self_c, sys_p, user_p)
+
+                def _launch(n_rds: int):
+                    return run_continuous_campaign(
+                        st_m, cfg_m, max_rounds=n_rds, steps=1800, batch_size=128, eval_n=64, dim=128,
+                        split="dev", device_str="cuda", allow_simulated_devices=True,
+                    )
+
+                with patch.object(ScriptedResearcherClient, "chat_json", _rec_chat), \
+                     patch.object(ex, "run_ever_evo_trial", _make_v5_campaign_trial()):
+                    if mode == "no_review_r3":
+                        # Crash during round 3 AFTER round-3 atomic commit (triggered=False), BEFORE dispatch!
+                        # Round 3 adds 9 jobs (pushing evals from 17 -> 26 >= 24 trigger!), yet round 3
+                        # recovery MUST preserve triggered=False so review still happens ONLY in round 4!
+                        _launch(2)
+                        orig_drain = MultiDeviceWorkerPool.drain_pending
+                        tripped = {"done": False}
+                        def _crash_pre_r3(pool_self, *a, **kw):
+                            if not tripped["done"]:
+                                tripped["done"] = True
+                                raise SystemExit("pre_dispatch_r3")
+                            return orig_drain(pool_self, *a, **kw)
+                        try:
+                            with patch.object(MultiDeviceWorkerPool, "drain_pending", _crash_pre_r3):
+                                _launch(1)
+                        except SystemExit:
+                            pass
+                        else:
+                            raise AssertionError("pre_dispatch_r3 fault not reached")
+                        _launch(1)  # recovers round 3 (no review!)
+                        self.assertEqual(calls, [])
+                        self.assertEqual(st_m.get_kv("last_reconciled_round"), 3)
+                        _launch(2)  # runs round 4 (1 review) + round 5
+                    else:
+                        _launch(3)
+                        self.assertEqual(calls, [])
+                        if mode == "clean":
+                            _launch(2)
+                        elif mode == "before_dispatch":
+                            orig_drain = MultiDeviceWorkerPool.drain_pending
+                            tripped = {"done": False}
+                            def _crash_pre_disp(pool_self, *a, **kw):
+                                if not tripped["done"]:
+                                    tripped["done"] = True
+                                    raise SystemExit("before_dispatch_r4")
+                                return orig_drain(pool_self, *a, **kw)
+                            try:
+                                with patch.object(MultiDeviceWorkerPool, "drain_pending", _crash_pre_disp):
+                                    _launch(1)
+                            except SystemExit:
+                                pass
+                            else:
+                                raise AssertionError("before_dispatch fault not reached")
+                            _launch(2)
+                        elif mode == "before_review_state":
+                            orig_setkv = st_m.set_kv
+                            def _kill_rs(k, v, **kw):
+                                if k == "review_state" and isinstance(v, dict) and v.get("last_review_eval_count", 0) > 0:
+                                    raise SystemExit("before_review_state")
+                                return orig_setkv(k, v, **kw)
+                            try:
+                                with patch.object(st_m, "set_kv", _kill_rs):
+                                    _launch(1)
+                            except SystemExit:
+                                pass
+                            else:
+                                raise AssertionError("before_review_state fault not reached")
+                            _launch(2)
+                        elif mode == "before_watermark":
+                            orig_setkv = st_m.set_kv
+                            def _kill_wm(k, v, **kw):
+                                if k == "last_reconciled_round" and int(v) == 4:
+                                    raise SystemExit("before_watermark")
+                                return orig_setkv(k, v, **kw)
+                            try:
+                                with patch.object(st_m, "set_kv", _kill_wm):
+                                    _launch(1)
+                            except SystemExit:
+                                pass
+                            else:
+                                raise AssertionError("before_watermark fault not reached")
+                            _launch(2)
+                        else:
+                            raise ValueError(mode)
+
+                cycles = st_m.list_cycles()
+                jobs_r4 = [j["job_id"] for j in st_m.list_jobs() if not str(j["batch_id"]).startswith("explore_r005")]
+                r5_props = sorted((j["job_id"], j["payload"]["graph"]["canonical_hash"]) for j in st_m.list_jobs(batch_id="explore_r005"))
+                return {
+                    "reconciled": st_m.get_kv("last_reconciled_round"),
+                    "calls": calls,
+                    "cycles": [(c["cycle_id"], c["status"], c["decision"].get("verdict"), (c.get("proposal") or {}).get("target_host")) for c in cycles],
+                    "jobs_through_r4": len(jobs_r4),
+                    "total_jobs": len(st_m.list_jobs()),
+                    "budget": st_m.budget_summary(),
+                    "eligible_bps": sorted((b["blueprint_id"], b["status"]) for b in st_m.list_blueprints()),
+                    "r5_props": r5_props,
+                }
+
+            clean_snap = _run_campaign_mode("clean")
+            self.assertEqual(clean_snap["reconciled"], 5)
+            self.assertEqual(clean_snap["jobs_through_r4"], 39)
+            self.assertEqual(clean_snap["calls"], ["cycle_001", "cycle_001"])
+            self.assertEqual(clean_snap["cycles"], [("cycle_001", "completed", "validated_specialist", "gru_internal_reg")])
+            for fault_mode in ("before_dispatch", "before_review_state", "before_watermark", "no_review_r3"):
+                snap = _run_campaign_mode(fault_mode)
+                self.assertEqual(snap, clean_snap, f"Trajectory mismatch under fault mode '{fault_mode}'")
+
+            # ------------------------------------------------------------------
+            # 2) P1-2: Pending reservations crossing 24h window + retry across boundary!
+            # ------------------------------------------------------------------
+            st_roll = EverEvoStore(td / "rollover.sqlite", journal_mode="offline_demo")
+            pol_r = BudgetPolicy(total_search_gpu_seconds=36_000.0, max_ai_trial_gpu_frac=0.10, budget_window_seconds=86_400.0)
+            now = 1_750_000_000.0
+            # Case 2a: Reserved before window -> stays counted while pending -> executes & settles inside window!
+            self.assertTrue(st_roll.reserve_budget(
+                charge_key="job:old1", bucket="ai_trial", reserved_gpu_s=90.0, job_id="old1",
+                budget_policy=pol_r, now_epoch=now - pol_r.budget_window_seconds - 180.0,
+            ))
+            st_roll.enqueue_job(job_id="old1", kind="train_eval", bucket="ai_trial", payload={}, estimated_gpu_s=90.0)
+            # Even BEFORE leasing, unsettled reservation MUST count in current window!
+            bw_pend = st_roll.budget_window_status(pol_r, now_epoch=now - 100.0)
+            self.assertAlmostEqual(bw_pend["ai_committed_lane_seconds"], 90.0, places=3)
+            j_old = st_roll.lease_next_job("resumed", now_epoch=now - 90.0)
+            self.assertIsNotNone(j_old)
+            self.assertTrue(st_roll.complete_job("old1", "resumed", {}, actual_gpu_s=90.0, attempt_id=j_old["attempt_id"], now_epoch=now))
+            self.assertTrue(st_roll.settle_budget("job:old1", 90.0, now_epoch=now))
+            self.assertFalse(st_roll.settle_budget("job:old1", 90.0, now_epoch=now))  # exactly-once!
+            bw_now = st_roll.budget_window_status(pol_r, now_epoch=now + 1.0)
+            self.assertAlmostEqual(bw_now["ai_committed_lane_seconds"], 90.0, places=3)
+            self.assertAlmostEqual(bw_now["ai_remaining_lane_seconds"], 3510.0, places=3)
+            bs_now = st_roll.budget_summary(window_seconds=pol_r.budget_window_seconds, now_epoch=now + 1.0)
+            self.assertAlmostEqual(bs_now["ai_trial"]["committed_gpu_s"], 90.0, places=3)
+            with self.assertRaises(RuntimeError):
+                st_roll.reserve_budget(
+                    charge_key="job:too_big", bucket="ai_trial", reserved_gpu_s=3600.0, job_id="too_big",
+                    budget_policy=pol_r, now_epoch=now + 1.0,
+                )
+
+            # Case 2b: Retry crossing 24h boundary -> old failed attempt ages out, new settled retry counts once!
+            st_rb = EverEvoStore(td / "retry_boundary.sqlite", journal_mode="offline_demo")
+            t_old = now - pol_r.budget_window_seconds - 500.0
+            st_rb.reserve_budget(charge_key="job:rb1", bucket="ai_trial", reserved_gpu_s=90.0, job_id="rb1", budget_policy=pol_r, now_epoch=t_old)
+            st_rb.enqueue_job(job_id="rb1", kind="train_eval", bucket="ai_trial", payload={}, estimated_gpu_s=90.0)
+            ja1 = st_rb.lease_next_job("w1", now_epoch=t_old + 10.0)
+            st_rb.fail_job("rb1", "w1", "transient_fail", actual_gpu_s=40.0, attempt_id=ja1["attempt_id"], now_epoch=t_old + 50.0)
+            # Retry executes inside current window & settles once!
+            ja2 = st_rb.lease_next_job("w2", now_epoch=now - 60.0)
+            self.assertIsNotNone(ja2)
+            st_rb.complete_job("rb1", "w2", {}, actual_gpu_s=90.0, attempt_id=ja2["attempt_id"], now_epoch=now)
+            self.assertTrue(st_rb.settle_budget("job:rb1", 90.0, now_epoch=now))
+            self.assertFalse(st_rb.settle_budget("job:rb1", 90.0, now_epoch=now))
+            bw_rb = st_rb.budget_window_status(pol_r, now_epoch=now + 1.0)
+            self.assertAlmostEqual(bw_rb["ai_committed_lane_seconds"], 90.0, places=3)
+            self.assertAlmostEqual(st_rb.budget_summary()["ai_trial"]["measured_gpu_s"], 130.0, places=3)
+
+            # Case 2c: Aged pending reservation revalidation rejects dispatch if active cap is already exceeded!
+            st_ag = EverEvoStore(td / "aged_reject.sqlite", journal_mode="offline_demo")
+            pol_sm = BudgetPolicy(total_search_gpu_seconds=1000.0, max_ai_trial_gpu_frac=0.10, budget_window_seconds=86_400.0)
+            st_ag.reserve_budget(charge_key="job:ag1", bucket="ai_trial", reserved_gpu_s=80.0, job_id="ag1", budget_policy=pol_sm, now_epoch=t_old)
+            st_ag.enqueue_job(job_id="ag1", kind="train_eval", bucket="ai_trial", payload={}, estimated_gpu_s=80.0)
+            # Simulate extra settled attempt pushing in-window AI usage over the 100s cap (80 reserved + 50 settled = 130 > 100)
+            st_ag.record_attempt_charge(charge_key="attempt:other:a1", bucket="ai_trial", actual_gpu_s=50.0, job_id="other", now_epoch=now - 10.0)
+            self.assertIsNone(st_ag.lease_next_job("w_ag", now_epoch=now))
+            ag_row = st_ag.list_jobs()[0]
+            self.assertEqual(ag_row["status"], "failed")
+            self.assertIn("aged_reservation_budget_cap_exceeded", ag_row["error_text"])
+            self.assertAlmostEqual(st_ag.budget_window_status(pol_sm, now_epoch=now)["ai_committed_lane_seconds"], 50.0, places=3)
+
+            # ------------------------------------------------------------------
+            # 3) P2-3: Revision outage recovery (`proposer1 -> critic1`) + cumulative revision limit!
+            # ------------------------------------------------------------------
+            m_seed = {
+                "motif_id": "M1", "ops": ["abs", "min"], "readable": "abs->min", "delta_overall": 0.03,
+                "delta_stderr": 0.01, "unique_confirmed_archs": 4, "n_independent_families": 2,
+                "nodes": [{"op": "abs", "bound": "tanh_clamp"}, {"op": "min", "bound": "none"}],
+                "edges": [{"src": 0, "dst": 1, "delay": 1, "etype": "direct", "port": 0}],
+                "successful_examples": [{"arch_id": "a1", "exp_ids": ["id1"]}],
+            }
+            prop_v5 = ScriptedResearcherClient().chat_json("", {"evidence_packet": {"recurring_motifs": [m_seed]}, "target_dim": 64})[0]
+
+            def _run_rev_outage(*, second_critic_verdict: str):
+                st_rv = EverEvoStore(td / f"rev_{second_critic_verdict}.sqlite", journal_mode="offline_demo")
+                cfg_rv = EverEvoConfig(workspace_dir=str(td / f"rev_{second_critic_verdict}_ws"), journal_mode="offline_demo")
+                st_rv.record_experiment({"row_key": "id1", "exp_id": "id1", "arch_id": "a1", "source_version": "evo8", "seed": 2201, "stable": True})
+                trace: list[str] = []
+                saw_feedback = {"ok": False}
+
+                class _FlakyRevClient:
+                    def chat_json(self, sys_p, user_p):
+                        role = "critic" if "proposal_to_critique" in user_p else "proposer"
+                        trace.append(f"{role}{user_p.get('revision_index')}")
+                        if role == "proposer" and user_p.get("revision_index") == 1:
+                            saw_feedback["ok"] = bool(user_p.get("critic_revision_feedback"))
+                        if len(trace) == 3:
+                            raise EndpointUnavailableError("outage_during_revision_proposer")
+                        if role == "critic":
+                            v = "revise" if len(trace) == 2 else second_critic_verdict
+                            return {"verdict": v, "identified_confounders": ["c1"]}, {"total_tokens": 10}
+                        return prop_v5, {"total_tokens": 10}
+
+                cli = _FlakyRevClient()
+                with patch.object(ResearchToolbox, "build_compact_evidence_packet", return_value={"resolvable_exp_ids": ["id1"]}):
+                    c_first = run_research_cycle(st_rv, cfg_rv, cli, cycle_index=1, stop_after_stage="enqueued")
+                    c_second = run_research_cycle(st_rv, cfg_rv, cli, cycle_index=1, stop_after_stage="enqueued")
+                return trace, saw_feedback["ok"], c_first, c_second, len(st_rv.list_jobs())
+
+            tr_ok, fb_ok, c1_a, c2_a, nj_ok = _run_rev_outage(second_critic_verdict="approve")
+            self.assertEqual(tr_ok, ["proposer0", "critic0", "proposer1", "proposer1", "critic1"])
+            self.assertTrue(fb_ok)
+            self.assertEqual(c1_a["status"], "queued")
+            self.assertEqual(c2_a["status"], "running_trial")
+            self.assertEqual(nj_ok, 4)
+
+            # Cumulative max_ai_revisions=1 enforced: second critic "revise" rejects cleanly without proposer2!
+            tr_cap, fb_cap, c1_b, c2_b, nj_cap = _run_rev_outage(second_critic_verdict="revise")
+            self.assertEqual(tr_cap, ["proposer0", "critic0", "proposer1", "proposer1", "critic1"])
+            self.assertTrue(fb_cap)
+            self.assertEqual(c1_b["status"], "queued")
+            self.assertEqual(c2_b["status"], "rejected")
+            self.assertEqual(nj_cap, 0)
+
+            # ------------------------------------------------------------------
+            # 4) P2-4: Raw live missing fields + per-job & within-pair seed_offset checks
+            #    while allowing separate cycles on different hosts to use distinct offsets!
+            # ------------------------------------------------------------------
+            class _ApproveP:
+                def __init__(self, p):
+                    self._p = p
+                def chat_json(self, s_p, u_p):
+                    return ({"verdict": "approve"} if "proposal_to_critique" in u_p else self._p), {}
+
+            base_ok = _make_v5_campaign_trial()
+            for field in ("steps", "seed_offset"):
+                st_d = EverEvoStore(td / f"raw_{field}.sqlite", journal_mode="offline_demo")
+                cfg_d = EverEvoConfig(workspace_dir=str(td / f"raw_{field}_ws"), journal_mode="offline_demo")
+                st_d.record_experiment({"row_key": "id1", "exp_id": "id1", "arch_id": "a1", "source_version": "evo8", "seed": 2201, "stable": True})
+
+                def _malformed_live(g, **kw):
+                    r = base_ok(g, **kw)
+                    r["protocol"].update(build_eval_protocol_contract(
+                        split=kw["split"], steps=kw["steps"], batch_size=kw["batch_size"],
+                        eval_n=kw["eval_n"], arena_mix=kw["arena_mix"], precision="fp32",
+                    ))
+                    if kw["role"] == "candidate":
+                        if field == "steps":
+                            r["protocol"].pop("steps")
+                        else:
+                            r["protocol"]["seed_offset"] = int(r["protocol"]["seed_offset"]) + 5000
+                    return r
+
+                with patch.object(ResearchToolbox, "build_compact_evidence_packet", return_value={"resolvable_exp_ids": ["id1"]}), \
+                     patch.object(ex, "_REAL_TRIAL_FN_EXEC", _malformed_live), \
+                     patch.object(ex, "run_ever_evo_trial", _malformed_live):
+                    c_bad = run_research_cycle(
+                        st_d, cfg_d, _ApproveP(prop_v5), cycle_index=1,
+                        steps=1800, eval_n=64, split="dev", estimated_job_gpu_s=90.0,
+                    )
+                self.assertEqual(c_bad["decision"]["verdict"], "inconclusive_missing_runs")
+                rows_d = st_d.query_experiments(source_version="ever_evo")
+                self.assertEqual(sum(1 for r in rows_d if r["stable"]), 2)
+                if field == "steps":
+                    self.assertEqual(sorted({r["protocol"]["steps"] for r in rows_d}), [0, 1800])
+                else:
+                    vals_so = sorted({r["protocol"]["seed_offset"] for r in rows_d})
+                    self.assertEqual(len(vals_so), 2)
+                    self.assertEqual(vals_so[1] - vals_so[0], 5000)
+
+            # Separate cycles on different hosts legitimately use DIFFERENT valid disjoint seed_offsets -> validated_general!
+            st_x2 = EverEvoStore(td / "disjoint_hosts.sqlite", journal_mode="offline_demo")
+            cfg_x2 = EverEvoConfig(workspace_dir=str(td / "disjoint_hosts_ws"), journal_mode="offline_demo")
+            st_x2.record_experiment({"row_key": "id1", "exp_id": "id1", "arch_id": "a1", "source_version": "evo8", "seed": 2201, "stable": True})
+            prop_h2 = {
+                **prop_v5, "action": "request_experiment",
+                "reuse_blueprint_id": prop_v5["blueprint"]["blueprint_id"], "reuse_blueprint_version": 1,
+                "target_host": "hilbert_internal_reg",
+            }
+            prop_h2.pop("blueprint")
+
+            def _good_live(g, **kw):
+                r = base_ok(g, **kw)
+                r["protocol"].update(build_eval_protocol_contract(
+                    split=kw["split"], steps=kw["steps"], batch_size=kw["batch_size"],
+                    eval_n=kw["eval_n"], arena_mix=kw["arena_mix"], precision="fp32",
+                ))
+                return r
+
+            with patch.object(ResearchToolbox, "build_compact_evidence_packet", return_value={"resolvable_exp_ids": ["id1"]}), \
+                 patch.object(ex, "_REAL_TRIAL_FN_EXEC", _good_live), \
+                 patch.object(ex, "run_ever_evo_trial", _good_live):
+                c_h1 = run_research_cycle(st_x2, cfg_x2, _ApproveP(prop_v5), cycle_index=1, steps=1800, eval_n=64, split="dev", estimated_job_gpu_s=90.0)
+                c_h2 = run_research_cycle(st_x2, cfg_x2, _ApproveP(prop_h2), cycle_index=2, steps=1800, eval_n=64, split="dev", estimated_job_gpu_s=90.0)
+            self.assertEqual(c_h1["decision"]["verdict"], "validated_specialist")
+            self.assertEqual(c_h2["decision"]["verdict"], "validated_general")
+            so_h1 = {j["payload"]["seed_offset"] for j in st_x2.list_jobs(cycle_id="cycle_001")}
+            so_h2 = {j["payload"]["seed_offset"] for j in st_x2.list_jobs(cycle_id="cycle_002")}
+            self.assertEqual(len(so_h1), 1)
+            self.assertEqual(len(so_h2), 1)
+            self.assertNotEqual(so_h1, so_h2)
+
+            # Direct evaluate_validation_batch check: within-pair seed_offset mismatch fails even if rows claim stable=True!
+            cand_mm = [
+                {"host_id": "gru_internal_reg", "seed": s, "role": "candidate", "stable": True,
+                 "protocol": {"seed_offset": 2876000, "stream_hash": f"st_{s}", "steps": 1800, "split": "dev"},
+                 "metrics": {"quality_q": 0.50, "evo8_legacy_overall": 0.45, "world_swap_probe": {"both_correct_frac": 0.70, "unchanged_incorrect_flip_rate": 0.05}}}
+                for s in (6101, 6102)
+            ]
+            ctrl_mm = [
+                {"host_id": "gru_internal_reg", "seed": s, "role": "matched_control", "stable": True,
+                 "protocol": {"seed_offset": 2871000, "stream_hash": f"st_{s}", "steps": 1800, "split": "dev"},
+                 "metrics": {"quality_q": 0.30, "evo8_legacy_overall": 0.40, "world_swap_probe": {"both_correct_frac": 0.50, "unchanged_incorrect_flip_rate": 0.08}}}
+                for s in (6101, 6102)
+            ]
+            dec_mm = evaluate_validation_batch(
+                contract={"target_hosts": ["gru_internal_reg"], "planned_seeds": [6101, 6102], "world_seed_offset": 2871000},
+                candidate_rows=cand_mm,
+                control_rows=ctrl_mm,
+                policy=PromotionPolicy(),
+            )
+            self.assertEqual(dec_mm["verdict"], "inconclusive_missing_runs")
+            self.assertTrue(any("pair_seed_offset_mismatch" in x for x in dec_mm["missing_or_failed_runs"]))
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_15_v5_evo10_register_blueprints_multihop_niches_gate_and_evidence(self) -> None:
+        """v5 Evo10-discovery scientific requirements:
+        1. Three independently identifiable register reader blueprints (Direct, Recurrent, Gated) — all experimental,
+           distinct hashes, lossless 0.0 expansion, causality + streaming + forced-open register proof!
+        2. Experimental `state_query_gate`: scalar & vector modes, all 4 gate sources, evolvable bias init,
+           clean gradient flow, optional mutation without forcing it onto every architecture!
+        3. Extended QD niches (`direct_retrieval`, `multihop_retrieval`, `knowledge_generalist`, `memory_efficiency`
+           with retrieval-quality gate) proving a strong multi-hop specialist survives parent selection AND
+           multi-seed confirmation despite weaker direct retrieval AND weaker overall Q!
+        4. Extended Neural Mechanic evidence packet exposing direct-vs-multihop trade-offs, H1CF/H2CF, query-state
+           zeroing/shuffling probes, traffic/read frequency, Evo10 dev recovered genes, & overlooked specialists!
+        5. Evo10 dev importer recovers exact D192/direct interface genes while keeping `transfer_test/` sealed!
+        """
+        from evo_v10_worlds import build_knowledge_suite_v10
+        from ever_evo.evolution import mutate_graph_v1, select_multiseed_confirmation_candidates
+        from ever_evo.graph_ir import STATE_QUERY_GATE_MODES_V1, STATE_QUERY_GATE_SOURCES_V1, StateQueryGateNodeV1
+
+        td = Path(tempfile.mkdtemp(prefix="ever_evo_v5_evo10_"))
+        try:
+            # 1) Three independently identifiable register blueprints — distinct hashes, experimental, lossless expand!
+            lib = {bp.blueprint_id: bp for bp in build_seed_blueprint_library(dim=64)}
+            reg_ids = (
+                "bp_adapter_direct_register_reader_v1",
+                "bp_adapter_recurrent_register_reader_v1",
+                "bp_adapter_gated_register_reader_v1",
+            )
+            for rid in reg_ids:
+                self.assertIn(rid, lib)
+                self.assertEqual(lib[rid].validation_status, "experimental")
+                self.assertTrue(bool(lib[rid].approximation_note))
+            self.assertEqual(len({lib[rid].canonical_hash for rid in reg_ids}), 3)
+
+            wstore = build_knowledge_suite_v10("smoke", n_per_task=8)["pack"].to_device(torch.device("cpu"))
+            toks = torch.arange(16, dtype=torch.long).reshape(2, 8) % 64
+            wids = torch.tensor([0, 1], dtype=torch.long)
+            mode_hashes: set[str] = set()
+            for rmode in ("direct", "recurrent", "gated"):
+                g_h = make_internal_register_recurrent_host("hilbert_internal_reg", dim=64, reader_mode=rmode)
+                self.assertTrue(verify_graph_v1(g_h)["valid"], f"Invalid graph for reader_mode={rmode}")
+                mode_hashes.add(g_h.canonical_hash)
+                m = CompiledEverEvoModel(g_h, seed=17).eval()
+                # Lossless expansion of the reader component (node 2) -> exact 0.0 output & state diff!
+                m_exp, g_exp = expand_compiled_model(m, 2)
+                self.assertEqual(g_h.executable_hash, g_exp.executable_hash)
+                l1, s1 = m.forward_logits(toks, world_store=wstore, world_ids=wids, return_final_state=True, force_fp32=True)
+                l2, s2 = m_exp.forward_logits(toks, world_store=wstore, world_ids=wids, return_final_state=True, force_fp32=True)
+                self.assertEqual(float((l1 - l2).abs().max().item()), 0.0)
+                self.assertEqual(float((s1[0] - s2[0]).abs().max().item()), 0.0)
+                # Causality + streaming + episode isolation + forced-open register proof!
+                self.assertTrue(verify_compiled_model_v1(m, world_store=wstore)["valid"])
+                self.assertTrue(verify_external_register_functional(g_h, wstore, seed=17)["functional"])
+            self.assertEqual(len(mode_hashes), 3)
+
+            # 2) `state_query_gate`: scalar & vector modes, all 4 sources, evolvable bias init, gradient flow!
+            torch.manual_seed(7)
+            x_tok = torch.randn(4, 32, requires_grad=True)
+            x_st = torch.randn(4, 32, requires_grad=True)
+            x_ext = torch.randn(4, 32, requires_grad=True)
+            for gm in STATE_QUERY_GATE_MODES_V1:
+                for gs in STATE_QUERY_GATE_SOURCES_V1:
+                    sqg_closed = StateQueryGateNodeV1(32, bound="none", gate_mode=gm, gate_source=gs, gate_bias_init=-3.0)
+                    sqg_open = StateQueryGateNodeV1(32, bound="none", gate_mode=gm, gate_source=gs, gate_bias_init=3.0)
+                    # Share tok/state weights to isolate bias_init effect!
+                    sqg_open.tok_proj.load_state_dict(sqg_closed.tok_proj.state_dict())
+                    sqg_open.state_proj.load_state_dict(sqg_closed.state_proj.state_dict())
+                    sqg_open.gate_proj.weight.data.copy_(sqg_closed.gate_proj.weight.data)
+                    out_c = sqg_closed(x_tok, x_st, x_ext)
+                    out_o = sqg_open(x_tok, x_st, x_ext)
+                    tok_only = sqg_closed.tok_proj(x_tok)
+                    # Closed bias (-3.0) stays much closer to token-only than open bias (+3.0)!
+                    self.assertLess(
+                        float((out_c - tok_only).abs().mean().item()),
+                        float((out_o - tok_only).abs().mean().item()) * 0.25,
+                    )
+                    # Gradients flow cleanly into tok_proj, state_proj, and gate_proj!
+                    loss_g = out_c.pow(2).mean()
+                    loss_g.backward()
+                    self.assertGreater(float(sqg_closed.tok_proj.weight.grad.abs().sum().item()), 0.0)
+                    self.assertGreater(float(sqg_closed.state_proj.weight.grad.abs().sum().item()), 0.0)
+                    self.assertGreater(float(sqg_closed.gate_proj.bias.grad.abs().sum().item()), 0.0)
+
+            # Mutation can evolve `state_query_gate` AND can also keep ungated/token-only graphs without forcing it!
+            g_gated = make_internal_register_recurrent_host("gru_internal_reg", dim=64, reader_mode="gated")
+            g_gated_exp, _ = expand_compiled_model(CompiledEverEvoModel(g_gated, seed=1), 2)
+            mut_labels = set()
+            for r_i in range(40):
+                _, lbl = mutate_graph_v1(g_gated_exp.original_graph, random.Random(100 + r_i), dim=64)
+                mut_labels.add(lbl)
+            self.assertIn("mutate_state_query_gate", mut_labels)
+            # Token-only direct host stays untouched as token-only unless mutated; primitive scratch does NOT force gate!
+            g_direct = make_internal_register_recurrent_host("gru_internal_reg", dim=64, reader_mode="direct")
+            self.assertFalse(any(n.op == "state_query_gate" for n in expand_compiled_model(CompiledEverEvoModel(g_direct, seed=1), 2)[1].nodes))
+
+            # 3) Multi-hop specialist survival regression + memory_efficiency retrieval gate!
+            st = EverEvoStore(td / "niches.sqlite", journal_mode="offline_demo")
+            proto_dev = {
+                "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION,
+                "split": "dev", "steps": 1800, "batch_size": 128, "eval_n": 64, "arena_mix": "v5_reasoning",
+                "seed_offset": 2871000,
+            }
+            # 6 strong overall / direct-retrieval specialists (Q=0.42..0.47, direct BOTH=0.90..0.95, H1/H2=0.02/0.02)
+            host_cycle = list(AVAILABLE_INTERNAL_HOSTS_V1)
+            for idx_d in range(6):
+                g_d = make_internal_register_recurrent_host(host_cycle[idx_d % len(host_cycle)], dim=64, reader_mode="direct")
+                if idx_d >= 4:
+                    g_d, _ = mutate_graph_v1(g_d, random.Random(500 + idx_d), dim=64)
+                st.record_experiment({
+                    "row_key": f"ee:direct_{idx_d}:s6101", "exp_id": f"ee:direct_{idx_d}:s6101",
+                    "source_version": "ever_evo", "arch_id": f"EE_DIRECT_{idx_d}",
+                    "canonical_hash": g_d.canonical_hash, "split": "dev", "rung": 2, "seed": 6101, "stable": True,
+                    "stage": "evolution", "mode": "structural_mutation", "host_id": f"host_dir_{idx_d}",
+                    "root_founders": [f"founder_dir_{idx_d}"], "genome": g_d.to_dict(), "protocol": proto_dev,
+                    "metrics": {
+                        "quality_q": 0.42 + 0.01 * idx_d, "evo8_legacy_overall": 0.46, "knowledge_mean": 0.39,
+                        "knowledge_task_scores": {"dir": 0.88, "assoc": 0.70, "mh": 0.05, "app": 0.20, "cnf": 0.12},
+                        "world_swap_probe": {"both_correct_frac": 0.90 + 0.008 * idx_d},
+                        "hop2_cf_probe": {"hop1_cf_both_correct_frac": 0.02, "hop2_cf_both_correct_frac": 0.02},
+                        "reg_telemetry": {"bytes_read_per_tok": 17664.0, "reads_per_eval_pos": 1.9},
+                    },
+                    "cost": {"parameters": 200_000, "total_state_floats": 512, "tokens_per_second": 40_000.0, "batch1_decode_ms_per_tok": 5.2},
+                })
+            # 1 zero-retrieval / 0-byte model (MUST be excluded from memory_efficiency despite 0 bytes!)
+            g_zero = make_internal_register_recurrent_host("evo8_7c608ee3_internal_reg", dim=64, reader_mode="default")
+            st.record_experiment({
+                "row_key": "ee:zero_ret:s6101", "exp_id": "ee:zero_ret:s6101",
+                "source_version": "ever_evo", "arch_id": "EE_ZERO_RET",
+                "canonical_hash": g_zero.canonical_hash, "split": "dev", "rung": 2, "seed": 6101, "stable": True,
+                "stage": "evolution", "mode": "primitive_scratch", "host_id": "host_zero",
+                "root_founders": ["founder_zero"], "genome": g_zero.to_dict(), "protocol": proto_dev,
+                "metrics": {
+                    "quality_q": 0.35, "evo8_legacy_overall": 0.45, "knowledge_mean": 0.16,
+                    "world_swap_probe": {"both_correct_frac": 0.01},
+                    "hop2_cf_probe": {"hop1_cf_both_correct_frac": 0.00, "hop2_cf_both_correct_frac": 0.00},
+                    "reg_telemetry": {"bytes_read_per_tok": 0.0, "reads_per_eval_pos": 0.0},
+                },
+                "cost": {"parameters": 90_000, "total_state_floats": 256, "tokens_per_second": 180_000.0, "batch1_decode_ms_per_tok": 0.8},
+            })
+            # 1 strong MULTI-HOP specialist with WEAKER direct retrieval (76% vs 94%) and MEDIOCRE overall Q (0.36 vs 0.47)!
+            g_mh = make_internal_register_recurrent_host("hilbert_internal_reg", dim=64, reader_mode="recurrent")
+            st.record_experiment({
+                "row_key": "ee:mh_spec:s6101", "exp_id": "ee:mh_spec:s6101",
+                "source_version": "ever_evo", "arch_id": "EE_MULTIHOP_SPEC",
+                "canonical_hash": g_mh.canonical_hash, "split": "dev", "rung": 2, "seed": 6101, "stable": True,
+                "stage": "evolution", "mode": "structural_mutation", "host_id": "host_mh",
+                "root_founders": ["founder_mh_unique"], "genome": g_mh.to_dict(), "protocol": proto_dev,
+                "metrics": {
+                    "quality_q": 0.36, "evo8_legacy_overall": 0.44, "knowledge_mean": 0.60,
+                    "knowledge_task_scores": {"dir": 0.78, "assoc": 0.72, "mh": 0.58, "app": 0.50, "cnf": 0.42},
+                    "world_swap_probe": {"both_correct_frac": 0.76},
+                    "hop2_cf_probe": {"hop1_cf_both_correct_frac": 0.52, "hop2_cf_both_correct_frac": 0.58},
+                    "reg_telemetry": {"bytes_read_per_tok": 4400.0, "reads_per_eval_pos": 0.5},
+                    "query_state_interventions": {
+                        "zero_query_a_state": {"direct_both_delta": +0.16, "hop2_cf_delta": -0.55},
+                        "shuffle_query_a_state": {"direct_both_delta": -0.04, "hop2_cf_delta": -0.54},
+                    },
+                },
+                "cost": {"parameters": 150_000, "total_state_floats": 384, "tokens_per_second": 38_000.0, "batch1_decode_ms_per_tok": 2.4},
+            })
+
+            arch = build_measured_population_archive(st, eligible_for_breeding_only=True)
+            niches = arch["niches"]
+            self.assertEqual(niches["multihop_retrieval"][0]["canonical_hash"], g_mh.canonical_hash)
+            self.assertEqual(niches["knowledge_generalist"][0]["canonical_hash"], g_mh.canonical_hash)
+            self.assertEqual(niches["memory_efficiency"][0]["canonical_hash"], g_mh.canonical_hash)
+            # Zero-retrieval model MUST NOT enter memory_efficiency!
+            self.assertFalse(any(e["canonical_hash"] == g_zero.canonical_hash for e in niches["memory_efficiency"]))
+            # Multi-hop specialist MUST survive parent selection despite weaker direct retrieval AND weaker overall Q!
+            parents = select_parents_with_ancestry_cap(arch, random.Random(1), k=4, max_founder_share=0.5)
+            self.assertIn(g_mh.canonical_hash, [p["canonical_hash"] for p in parents])
+            # Multi-hop specialist MUST survive multi-seed confirmation (rank-0 round-robin across niches!)
+            confirms = select_multiseed_confirmation_candidates(arch, target_seeds=(6101, 6102), max_promote=2, store=st)
+            self.assertIn(g_mh.canonical_hash, [c["entry"]["canonical_hash"] for c in confirms])
+
+            # 4 & 5) Evo10 dev importer recovers exact D192 genes while sealing transfer_test/ + Neural Mechanic sees everything!
+            e10_dir = td / "mock_evo10_dev"
+            (e10_dir / "evolve").mkdir(parents=True)
+            (e10_dir / "transfer_test").mkdir(parents=True)
+            d192_gene = {
+                "query_source": "recent_tokens_plus_state", "return_path": "recurrent_update",
+                "n_reads": 1, "query_window": 4, "adapter_dim": 192,
+                "skip_bias_init": 2.0, "val_gate_bias_init": 0.5,
+                "read2_mode": "concat_val_bus", "state_ema_bias": 0.5, "query_delay_tap": 1,
+            }
+            (e10_dir / "evolve" / "evo5_d192_s4201.json").write_text(json.dumps({
+                "job_id": "evo5_d192_s4201", "host_id": "host_evo5_gen27", "mode": "learned_access",
+                "interface_id": "IF10_tokst_rec_R1_W4_D192_test0001", "seed": 4201, "split": "dev",
+                "steps": 1800, "stable": True, "quality_q": 0.4771, "knowledge_mean": 0.593,
+                "world_swap_probe": {"both_correct_frac": 0.802},
+                "hop2_cf_probe": {"hop1_cf_both_correct_frac": 0.52, "hop2_cf_both_correct_frac": 0.58},
+                "reg_telemetry": {"bytes_read_per_tok": 8832.0, "reads_per_eval_pos": 1.0},
+                "interface": d192_gene,
+            }), encoding="utf-8")
+            (e10_dir / "transfer_test" / "sealed_evo6.json").write_text(json.dumps({
+                "job_id": "sealed_evo6", "host_id": "host_evo6_middle", "mode": "learned_access",
+                "seed": 4201, "split": "test", "final": True, "stable": True, "quality_q": 0.99,
+            }), encoding="utf-8")
+
+            imp10 = import_evo10_dev_archive(st, e10_dir)
+            self.assertTrue(imp10["available"])
+            self.assertEqual(imp10["inserted"], 1)
+            self.assertEqual(imp10["sealed_transfer_test_files_excluded"], 1)
+            self.assertEqual(imp10["recovered_multihop_specialists"], 1)
+            rec_if = st.get_kv("evo10_dev_recovered_interfaces")
+            self.assertEqual(rec_if["top_multihop_specialists"][0]["interface_genes"], d192_gene)
+
+            pkt = ResearchToolbox(st).build_compact_evidence_packet(source_version="ever_evo", include_exposure=False)
+            self.assertEqual(pkt["evidence_schema"], "ever_evo_packet_v3")
+            rse = pkt["retrieval_and_specialist_evidence"]
+            self.assertEqual(rse["specialist_niches"]["multihop_retrieval"][0]["arch_id"], "EE_MULTIHOP_SPEC")
+            self.assertTrue(any(o["arch_id"] == "EE_MULTIHOP_SPEC" for o in pkt["overlooked_by_generalist"]))
+            self.assertGreaterEqual(len(rse["query_state_causal_interventions"]), 1)
+            self.assertIn("host_evo5_gen27", rse["direct_vs_multihop_tradeoffs"]["evo10_dev_by_host"])
+            self.assertNotIn("host_evo6_middle", rse["direct_vs_multihop_tradeoffs"]["evo10_dev_by_host"])
+            self.assertIn("ee:mh_spec:s6101", pkt["resolvable_exp_ids"])
+            self.assertIn("evo10:evo5_d192_s4201", pkt["resolvable_exp_ids"])
         finally:
             shutil.rmtree(td, ignore_errors=True)
 

@@ -202,6 +202,7 @@ CREATE TABLE IF NOT EXISTS budget_ledger (
     charge_kind TEXT NOT NULL DEFAULT 'measured',
     note TEXT NOT NULL DEFAULT '',
     created_epoch REAL NOT NULL DEFAULT 0.0,
+    settled_epoch REAL NOT NULL DEFAULT 0.0,
     created_utc TEXT NOT NULL,
     updated_utc TEXT NOT NULL
 );
@@ -274,6 +275,7 @@ class EverEvoStore:
             self._ensure_column(conn, "jobs", "last_heartbeat_epoch", "REAL NOT NULL DEFAULT 0.0")
             self._ensure_column(conn, "jobs", "finished_epoch", "REAL NOT NULL DEFAULT 0.0")
             self._ensure_column(conn, "budget_ledger", "created_epoch", "REAL NOT NULL DEFAULT 0.0")
+            self._ensure_column(conn, "budget_ledger", "settled_epoch", "REAL NOT NULL DEFAULT 0.0")
             self._ensure_column(conn, "budget_ledger", "charge_kind", "TEXT NOT NULL DEFAULT 'measured'")
             now = utc_now()
             conn.execute(
@@ -912,10 +914,11 @@ class EverEvoStore:
         model_id: str,
         prompt_version: str,
         evidence_snapshot: dict[str, Any],
+        _conn: sqlite3.Connection | None = None,
     ) -> tuple[dict[str, Any], bool]:
         now = utc_now()
         snap_sha = canonical_sha256(evidence_snapshot)
-        with self.tx() as conn:
+        with self.tx(_conn) as conn:
             row = conn.execute(
                 "SELECT * FROM research_cycles WHERE idempotency_key=? OR cycle_id=?",
                 (str(idempotency_key), str(cycle_id)),
@@ -1118,7 +1121,12 @@ class EverEvoStore:
         bucket: str | None = None,
         since_epoch: float = 0.0,
     ) -> float:
-        clauses = ["created_epoch >= ?"]
+        """Compute active committed lane-seconds under unified rolling-window rules:
+          - Unsettled reservations (`settled = 0`) ALWAYS count until settled or released!
+          - Settled charges (`settled = 1`) are attributed to `settled_epoch` (falling back to
+            `created_epoch` for legacy rows) so work executed inside the window NEVER escapes!
+        """
+        clauses = ["(settled = 0 OR (CASE WHEN settled_epoch > 0 THEN settled_epoch ELSE created_epoch END) >= ?)"]
         params: list[Any] = [float(since_epoch)]
         if bucket is not None:
             clauses.append("bucket = ?")
@@ -1331,10 +1339,11 @@ class EverEvoStore:
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO budget_ledger(
-                    charge_key, bucket, cycle_id, job_id, reserved_gpu_s, actual_gpu_s, settled, charge_kind, note, created_epoch, created_utc, updated_utc
-                ) VALUES (?,?,?,?,0.0,?,1,?,?,?,?,?)
+                    charge_key, bucket, cycle_id, job_id, reserved_gpu_s, actual_gpu_s, settled, charge_kind, note,
+                    created_epoch, settled_epoch, created_utc, updated_utc
+                ) VALUES (?,?,?,?,0.0,?,1,?,?,?,?,?,?)
                 """,
-                (str(charge_key), str(bucket), str(cycle_id), str(job_id), float(max(0.0, actual_gpu_s)), ck, str(note), t_now, now, now),
+                (str(charge_key), str(bucket), str(cycle_id), str(job_id), float(max(0.0, actual_gpu_s)), ck, str(note), t_now, t_now, now, now),
             )
             return cur.rowcount > 0
 
@@ -1344,28 +1353,31 @@ class EverEvoStore:
         actual_gpu_s: float,
         *,
         charge_kind: str = "measured",
+        now_epoch: float | None = None,
         _conn: sqlite3.Connection | None = None,
     ) -> bool:
-        """Idempotently settle a budget charge once (subsequent calls with the same key are no-ops)."""
+        """Idempotently settle a budget charge once, attributing settled work to execution/settlement epoch!"""
         ck = str(charge_kind if charge_kind in ("measured", "estimated_lost") else "measured")
+        t_now = time.time() if now_epoch is None else float(now_epoch)
         with self.tx(_conn) as conn:
             row = conn.execute("SELECT settled FROM budget_ledger WHERE charge_key=?", (str(charge_key),)).fetchone()
             if row is None or int(row["settled"]) == 1:
                 return False
             conn.execute(
-                "UPDATE budget_ledger SET actual_gpu_s=?, settled=1, charge_kind=?, updated_utc=? WHERE charge_key=?",
-                (float(max(0.0, actual_gpu_s)), ck, utc_now(), str(charge_key)),
+                "UPDATE budget_ledger SET actual_gpu_s=?, settled=1, charge_kind=?, settled_epoch=?, updated_utc=? WHERE charge_key=?",
+                (float(max(0.0, actual_gpu_s)), ck, t_now, utc_now(), str(charge_key)),
             )
             return True
 
     def budget_summary(self, *, window_seconds: float | None = None, now_epoch: float | None = None) -> dict[str, dict[str, float]]:
+        """Summarize budget ledger using the EXACT same rolling-window rules as cap enforcement!"""
         conn = self._connect()
         try:
             where = ""
             params: list[Any] = []
             if window_seconds is not None and window_seconds > 0:
                 t_now = time.time() if now_epoch is None else float(now_epoch)
-                where = " WHERE created_epoch >= ?"
+                where = " WHERE (settled = 0 OR (CASE WHEN settled_epoch > 0 THEN settled_epoch ELSE created_epoch END) >= ?)"
                 params.append(max(0.0, t_now - float(window_seconds)))
             rows = conn.execute(
                 f"""
@@ -1454,8 +1466,9 @@ class EverEvoStore:
             conn = self._connect()
             try:
                 row = conn.execute(
-                    "SELECT MIN(created_epoch) AS oldest FROM budget_ledger WHERE created_epoch >= ? AND "
-                    "(CASE WHEN settled=1 THEN actual_gpu_s ELSE reserved_gpu_s END) > 0",
+                    "SELECT MIN(CASE WHEN settled_epoch > 0 THEN settled_epoch ELSE created_epoch END) AS oldest "
+                    "FROM budget_ledger WHERE settled = 1 AND actual_gpu_s > 0 AND "
+                    "(CASE WHEN settled_epoch > 0 THEN settled_epoch ELSE created_epoch END) >= ?",
                     (since_ep,),
                 ).fetchone()
             finally:
@@ -1545,6 +1558,7 @@ class EverEvoStore:
                 estimated_gpu_s=float(r["estimated_gpu_s"]),
                 now_epoch=t_now,
             )
+            charge_ep = min(t_now, float(r["lease_expires_epoch"])) if float(r["lease_expires_epoch"]) > 0.0 else t_now
             if self.fail_job(
                 str(r["job_id"]),
                 str(worker_id),
@@ -1553,6 +1567,7 @@ class EverEvoStore:
                 charge_kind="estimated_lost",
                 attempt_id=str(r["attempt_id"]),
                 now_epoch=t_now,
+                charge_epoch=charge_ep,
             ):
                 reclaimed.append(str(r["job_id"]))
         return reclaimed
@@ -1673,7 +1688,7 @@ class EverEvoStore:
                 )
                 if next_st == "failed":
                     # Permanently failed: zero out pending reservation so only actual attempt charges remain!
-                    self.settle_budget(f"job:{er['job_id']}", 0.0, _conn=conn)
+                    self.settle_budget(f"job:{er['job_id']}", 0.0, now_epoch=t_now, _conn=conn)
 
             where = ["status = 'pending'", "attempts < max_attempts"]
             params: list[Any] = []
@@ -1687,20 +1702,35 @@ class EverEvoStore:
                 params,
             ).fetchall()
             row = None
+            since_ep = (
+                max(0.0, t_now - float(act_pol.budget_window_seconds))
+                if (act_pol is not None and act_pol.budget_window_seconds > 0)
+                else 0.0
+            )
             for cand_r in cand_rows:
-                # Re-check budget caps before admitting ANY retry attempt!
-                if int(cand_r["attempts"]) >= 1 and act_pol is not None:
-                    ok_r, r_err = self._check_budget_caps(
-                        conn, bucket=str(cand_r["bucket"]), additional_gpu_s=0.0,
-                        budget_policy=act_pol, now_epoch=t_now,
-                    )
-                    if not ok_r:
-                        conn.execute(
-                            "UPDATE jobs SET status='failed', error_text=?, finished_epoch=?, updated_utc=? WHERE job_id=?",
-                            (f"retry_budget_cap_exceeded:{r_err}"[:1000], t_now, now_s, cand_r["job_id"]),
+                # Re-check budget caps before admitting ANY retry attempt OR any aged pending reservation!
+                if act_pol is not None:
+                    need_recheck = int(cand_r["attempts"]) >= 1
+                    if not need_recheck and since_ep > 0.0:
+                        res_row = conn.execute(
+                            "SELECT settled, created_epoch FROM budget_ledger WHERE charge_key=?",
+                            (f"job:{cand_r['job_id']}",),
+                        ).fetchone()
+                        if res_row is not None and int(res_row["settled"]) == 0 and float(res_row["created_epoch"]) < since_ep:
+                            need_recheck = True
+                    if need_recheck:
+                        ok_r, r_err = self._check_budget_caps(
+                            conn, bucket=str(cand_r["bucket"]), additional_gpu_s=0.0,
+                            budget_policy=act_pol, now_epoch=t_now,
                         )
-                        self.settle_budget(f"job:{cand_r['job_id']}", 0.0, _conn=conn)
-                        continue
+                        if not ok_r:
+                            tag = "retry_budget_cap_exceeded" if int(cand_r["attempts"]) >= 1 else "aged_reservation_budget_cap_exceeded"
+                            conn.execute(
+                                "UPDATE jobs SET status='failed', error_text=?, finished_epoch=?, updated_utc=? WHERE job_id=?",
+                                (f"{tag}:{r_err}"[:1000], t_now, now_s, cand_r["job_id"]),
+                            )
+                            self.settle_budget(f"job:{cand_r['job_id']}", 0.0, now_epoch=t_now, _conn=conn)
+                            continue
                 row = cand_r
                 break
             if row is None:
@@ -1803,6 +1833,7 @@ class EverEvoStore:
         charge_kind: str = "measured",
         attempt_id: str | None = None,
         now_epoch: float | None = None,
+        charge_epoch: float | None = None,
         _conn: sqlite3.Connection | None = None,
     ) -> bool:
         """Fenced failure: ONLY the current lease owner `(worker_id, attempt_id)` may release/fail the job!
@@ -1810,6 +1841,7 @@ class EverEvoStore:
         Atomically records actual failed GPU-seconds into `budget_ledger` under `attempt:{job_id}:a{attempts}`!
         """
         t_now = time.time() if now_epoch is None else float(now_epoch)
+        c_ep = t_now if charge_epoch is None else float(charge_epoch)
         now_s = utc_now()
         with self.tx(_conn) as conn:
             row = conn.execute(
@@ -1836,7 +1868,7 @@ class EverEvoStore:
                     job_id=str(job_id),
                     note=f"failed_attempt_{att_no}:{str(error_text)[:80]}",
                     charge_kind=charge_kind,
-                    now_epoch=t_now,
+                    now_epoch=c_ep,
                     _conn=conn,
                 )
             # Re-check all active rolling budget caps BEFORE keeping a retry reservation pending!
@@ -1866,7 +1898,7 @@ class EverEvoStore:
             )
             if next_st == "failed":
                 # Permanently failed: release the reserved estimate on `job:{job_id}` (actual attempts remain billed!)
-                self.settle_budget(f"job:{job_id}", 0.0, _conn=conn)
+                self.settle_budget(f"job:{job_id}", 0.0, now_epoch=t_now, _conn=conn)
             return True
 
     def _row_to_job(self, r: sqlite3.Row) -> dict[str, Any]:

@@ -834,6 +834,27 @@ def evaluate_validation_batch(
             if cp.get("stream_hash") and bp.get("stream_hash") and cp["stream_hash"] != bp["stream_hash"]:
                 missing_or_failed.append(f"stream_hash_mismatch:{h}:s{sd}")
                 continue
+            # Check within-pair evaluation world equality (seed_offset must match between candidate & control
+            # on the SAME host/cycle, while separate cycles/hosts may legitimately use distinct disjoint worlds!)
+            c_so = cp.get("seed_offset")
+            b_so = bp.get("seed_offset")
+            if (c_so is not None) != (b_so is not None):
+                missing_or_failed.append(f"pair_seed_offset_mismatch:{h}:s{sd}:{c_so}!={b_so}")
+                continue
+            if c_so is not None and b_so is not None and int(c_so) != int(b_so):
+                missing_or_failed.append(f"pair_seed_offset_mismatch:{h}:s{sd}:{c_so}!={b_so}")
+                continue
+            per_host_seed_offsets: dict[str, int] = dict(contract.get("per_host_expected_seed_offsets") or {})
+            exp_h_off = per_host_seed_offsets.get(h)
+            if exp_h_off is None and len(hosts) == 1 and contract.get("world_seed_offset") is not None:
+                exp_h_off = int(contract["world_seed_offset"])
+            if exp_h_off is not None:
+                if cp.get("seed_offset") is not None and int(cp["seed_offset"]) != int(exp_h_off):
+                    missing_or_failed.append(f"cand_seed_offset_mismatch:{h}:s{sd}:{cp['seed_offset']}!={exp_h_off}")
+                    continue
+                if bp.get("seed_offset") is not None and int(bp["seed_offset"]) != int(exp_h_off):
+                    missing_or_failed.append(f"ctrl_seed_offset_mismatch:{h}:s{sd}:{bp['seed_offset']}!={exp_h_off}")
+                    continue
             # Check comparability across candidate/control & across hosts!
             c_has_proto = bool(cp.get("steps") or cp.get("split") or cp.get("protocol_fingerprint"))
             b_has_proto = bool(bp.get("steps") or bp.get("split") or bp.get("protocol_fingerprint"))
@@ -1136,8 +1157,8 @@ class EverEvoQueueRunner:
                 actual_s = float(res.get("seconds", max(0.0, time.monotonic() - t_job0)))
                 trial_sec_reported = actual_s
 
-                # Recompute protocol identity from OBSERVED fields (strip planned fingerprint BEFORE merge!)
-                # and verify consistency against BOTH supplied fingerprint AND planned contract!
+                # Recompute protocol identity from OBSERVED fields (check mandatory live fields on RAW worker
+                # output BEFORE merging planned defaults, AND verify observed seed_offset against job plan!)
                 planned_proto = build_eval_protocol_contract(
                     split=str(pl.get("split", "smoke")),
                     steps=int(pl["steps"]),
@@ -1148,11 +1169,34 @@ class EverEvoQueueRunner:
                 )
                 planned_core = {k: v for k, v in planned_proto.items() if k != "protocol_fingerprint"}
                 raw_obs_proto = dict(res.get("protocol") or {})
-                merged_proto = {**planned_core, **raw_obs_proto}
+                is_live_trainer = (run_ever_evo_trial is _REAL_TRIAL_FN_EXEC)
+                if is_live_trainer:
+                    # Never backfill missing mandatory fields from planned_core!
+                    # Record explicit invalid sentinels (0 for missing positive ints, -1 for missing seed_offset,
+                    # "" for missing strings) so stored audit rows stay type-consistent without fabricating plan values.
+                    merged_proto = dict(raw_obs_proto)
+                    missing_live: list[str] = []
+                    for int_k in ("steps", "batch_size", "eval_n"):
+                        if int_k not in merged_proto or merged_proto[int_k] is None or merged_proto[int_k] == "":
+                            merged_proto[int_k] = 0
+                            missing_live.append(int_k)
+                    for str_k in ("eval_protocol_version", "split", "stream_hash"):
+                        if str_k not in merged_proto or merged_proto[str_k] is None:
+                            merged_proto[str_k] = ""
+                            missing_live.append(str_k)
+                    if "seed_offset" not in merged_proto or merged_proto["seed_offset"] is None or merged_proto["seed_offset"] == "":
+                        merged_proto["seed_offset"] = -1
+                        missing_live.append("seed_offset")
+                    if missing_live:
+                        merged_proto["missing_live_fields"] = missing_live
+                else:
+                    merged_proto = {**planned_core, **raw_obs_proto}
                 p_chk = verify_protocol_consistency(
                     merged_proto,
                     planned_proto,
-                    require_live_fields=(run_ever_evo_trial is _REAL_TRIAL_FN_EXEC),
+                    require_live_fields=is_live_trainer,
+                    expected_seed_offset=pl.get("seed_offset"),
+                    raw_observed_proto=raw_obs_proto,
                 )
                 merged_proto["protocol_fingerprint"] = p_chk["observed_fingerprint"]
                 res["protocol"] = merged_proto

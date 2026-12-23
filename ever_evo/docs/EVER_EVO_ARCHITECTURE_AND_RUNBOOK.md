@@ -1,16 +1,35 @@
 # NM Labs Ever_Evo -- Architecture, Migration Notes, Evidence Trail & Operations Runbook
 
-**Status:** Fourth-pass launch-hardened permanent evolutionary research infrastructure (`ever_evo_v4`, resolving all 6 P1/P2 findings from Astra's independent v3 launch review `ever_evo_v3_review.md` on top of all v1 and v2 fixes), built in isolated `ever_evo/` paths inside `igma` and packaged standalone in `WorkInProgress/ever_evo/`. **Continuous production launch on 4x H200 and all reserved holdout evaluations remain strictly on hold pending Astra's independent v4 re-review.** Existing Evo3-Evo10 scripts, live H200 Evo10 discovery, DeepSeek service configuration, and reserved holdouts (`evo8/final_test`, `evo10/transfer_test`, `host_evo6_middle`) were left completely untouched.
+**Status:** Fifth-pass launch-hardened permanent evolutionary research infrastructure (`ever_evo_v5`, resolving all 4 P1/P2 findings from Astra's independent v4 launch review `ever_evo_v4_review.md` on top of all v1, v2, and v3 fixes), built in isolated `ever_evo/` paths inside `igma` and packaged standalone in `WorkInProgress/ever_evo/`. **Bounded, supervised H200 calibration in a disposable workspace is cleared per Astra's v4 review; unattended production launch on 4x H200 and all reserved holdout evaluations remain strictly on hold pending Astra's independent v5 re-review.** Existing Evo3-Evo10 scripts, live H200 Evo10 discovery, DeepSeek service configuration, and reserved holdouts (`evo8/final_test`, `evo10/transfer_test`, `host_evo6_middle`) were left completely untouched.
 
 ---
 
 ## 1. Source Revisions & Review Fixes Verified
 
-- `igma`: `neon/hilbert-v28` (v1 `d9c165c` -> v2 `81289cb`/`3c6cba3` -> v3 `1d2f055` -> v4 hardening commit)
-- `igma-mechanisms`: read-only reviews & unchanged `scripts/check_ever_evo_review.py`, `check_ever_evo_v2_review.py`, and `check_ever_evo_v3_review.py`
-- `WorkInProgress`: `main` (v1 `011ccc0` -> v2 `18c5104`/`1922cc2` -> v3 `2c80b13` -> v4 standalone package)
+- `igma`: `neon/hilbert-v28` (v1 `d9c165c` -> v2 `81289cb`/`3c6cba3` -> v3 `1d2f055` -> v4 `2f85295` -> v5 hardening commit)
+- `igma-mechanisms`: read-only reviews & unchanged `scripts/check_ever_evo_review.py`, `check_ever_evo_v2_review.py`, `check_ever_evo_v3_review.py`, and `check_ever_evo_v4_review.py`
+- `WorkInProgress`: `main` (v1 `011ccc0` -> v2 `18c5104`/`1922cc2` -> v3 `2c80b13` -> v4 `5749719` -> v5 standalone package)
 
-### Summary of All 6 Astra v3 Launch-Review Fixes (v4)
+### Summary of All 4 Astra v4 Launch-Review Fixes (v5)
+
+| # | Severity | Astra v4 Finding | Ever_Evo v5 Fix & Verification |
+|---|---|---|---|
+| 1 | P1 | Interrupting after a round's research decision before persisting `review_state` caused a second review & promotion in the same round | Deterministically planned & persisted `round_review_plan_r{N}` (binding `triggered`, exact `cycle_index`/`cycle_id`, and frozen `evidence_snapshot_sha256` -- or explicitly preserving `triggered=False` no-review decisions) plus the queued `research_cycles` row atomically inside the round-commit transaction; recovery finishes or consumes that exact cycle and commits `serviced=True`, `review_state`, and `last_reconciled_round` inside ONE atomic transaction (`clean == interrupted`: `1` review, `39` jobs, `validated_specialist`; identical trajectory across all 4 interruption boundaries + no-review preservation) |
+| 2 | P1 | Pending reservations created before the 24-hour window aged out before execution/settlement, reporting `0.0s` in-window usage | Added `settled_epoch` to `budget_ledger`; unified rolling-window SQL across `_bucket_committed_in_window`, `budget_summary`, and `budget_window_status` so active unsettled reservations (`settled=0`) always count until settled/released and settled work is attributed to `settled_epoch`; added dispatch-time cap revalidation for aged pending reservations while preserving lease-expiry lost-work bounds (`rolling`: `charged_in_window=90.0`, `remaining=3510.0`, `new_full_cap_allowed=false`; retry across 24h boundary settles exactly once) |
+| 3 | P2 | Researcher outage during revision replayed the original critic on the unrevised proposal | Persisted exact Stage-1 revision cursor (`next_role`, `revision_index`, `revision_feedback`) alongside the cumulative token ledger on `EndpointUnavailableError`; resume requires completed `proposer(rev)` before `critic(rev)` and enforces cumulative `max_ai_revisions` (`revision`: `calls=["proposer0","critic0","proposer1","proposer1","critic1"]`, `first="queued"`, `after="running_trial"`, `jobs=4`) |
+| 4 | P2 | Omitted candidate `steps` backfilled from plan and `+5000` candidate `seed_offset` drift passed promotion under injected live worker faults | Verified all mandatory live protocol fields strictly on RAW worker output BEFORE any normalization (never backfilling missing values from `planned_core`), verified observed `seed_offset` against the job's frozen `seed_offset`, and enforced within-pair `seed_offset` equality in `evaluate_validation_batch` while continuing to allow separate cycles/hosts to use distinct disjoint worlds (`drift_steps`: `saved_values=[0, 1800]`, `stable=2`, `inconclusive_missing_runs`; `drift_seed_offset`: `saved_values=[2871000, 2876000]`, `stable=2`, `inconclusive_missing_runs`) |
+
+### Summary of All 5 Evo10-Discovery Scientific Additions (v5)
+
+| # | Requirement | Ever_Evo v5 Implementation & Verification |
+|---|---|---|
+| 1 | Preserve distinct register mechanisms (`Direct`, `Recurrent`, `Gated`) | Added three independently identifiable `experimental` candidate blueprints (`bp_adapter_direct_register_reader_v1`, `bp_adapter_recurrent_register_reader_v1`, `bp_adapter_gated_register_reader_v1`) plus `make_internal_register_recurrent_host(..., reader_mode=...)`; distinct canonical/executable hashes, lossless `0.0` expansion, causality + streaming + forced-open register proof, honest `approximation_note` provenance, and automatic exact `RegisterInterfaceGeneV10` recovery in `import_evo10_dev_archive` (strictly excluding `transfer_test/` & `final=True`) |
+| 2 | Extend QD niches without changing `Q` | Added `direct_retrieval`, `multihop_retrieval` (balanced Hop-1/Hop-2 CF BOTH), `knowledge_generalist` (5-task balance), and `memory_efficiency` (gated on meaningful retrieval quality to prevent 0-read gaming) alongside `overall`, `fast`, `compact_state`, `retrieval`, and per-host specialists; wired non-lexicographic rank-0 round-robin across niches into `select_parents_with_ancestry_cap` and `select_multiseed_confirmation_candidates` so strong multi-hop specialists survive despite weaker direct retrieval and overall `Q` |
+| 3 | Experimental evolvable `state_query_gate` | Added executable primitive `state_query_gate` (`query = q_token + sigmoid(gate_proj(...)) * q_state`) supporting `scalar` and `vector` modes, `both`/`token`/`state`/`external` gate sources, and evolvable `gate_bias_init` (default `-2.0`) plus optional `mutate_state_query_gate` (preserving ungated & token-only controls without forcing it into every architecture) |
+| 4 | Extend Neural Mechanic evidence (`ever_evo_packet_v3`) | Added compact `retrieval_and_specialist_evidence` & `overlooked_by_generalist` blocks exposing direct-vs-multihop trade-offs, H1CF/H2CF scores, query-state zeroing/shuffling causal probes, `bytes_read_per_tok` / `reads_per_eval_pos`, specialist niches, Evo10 dev recovered genes, and cross-host summaries while keeping sealed holdouts invisible |
+| 5 | Scientific independence & regression coverage | Imported only Evo10 dev records (`transfer_test/` & frozen Evo6 holdout untouched), kept all unconfirmed mechanisms `experimental`, preserved independent unweighted `primitive_scratch` and every-founder ancestry caps, and verified via `test_15_v5_evo10_register_blueprints_multihop_niches_gate_and_evidence` |
+
+### Summary of All 6 Earlier Astra v3 Launch-Review Fixes (Preserved & Re-Verified in v5)
 
 | # | Severity | Astra v3 Finding | Ever_Evo v4 Fix & Verification |
 |---|---|---|---|
@@ -204,9 +223,10 @@ CUDA_VISIBLE_DEVICES=4 python -u scripts/run_ever_evo.py bench-gpu --concurrenci
 ## 9. Honest Verification Accounting
 
 - **What actually ran:**
-  - Full `tests/test_ever_evo.py` (`13/13 OK`: all positive checks, all negative tests, v2 regressions, v3 P1/P2 regressions, bounded 4-GPU fault campaign, AND v4 P1/P2 regressions covering pre/post-expiry restart recovery, 2h vs 12h lease-bounded expiry billing, failed & passing cross-host transfers, protocol drift rejection, self-cross exclusion, and missing/mismatched solo checkpoints + exact ledger equality).
-  - ALL THREE unchanged Astra diagnostics against `WorkInProgress/ever_evo`:
-    - `scripts/check_ever_evo_v3_review.py` (`exit 0`, all 8/8 probes passing: `restart` blocked cleanly with `reported=[]` and zero round-2 advancement; `expiry` bounded at `1800.0s` `estimated_lost_gpu_s`, `committed=1890.0`, `leased_again=true`; `hosts` `second=negative_or_inconclusive`, `families=[]`, `next_scripted=hilbert_internal_reg`, `journal=[[gru, validated], [hilbert, dormant]]`; `drift` `inconclusive_missing_runs` with distinct recomputed fingerprints; `cross` `pairs=0, self_cross=0, using_sole_parent=4/8`; `eight` `max_same_parent=4, over_four=0`; `timing` `gap=0.0`; `missing` `status=failed, cached=false`).
+  - Full `tests/test_ever_evo.py` (`15/15 OK`: all positive checks, all negative tests, v2 regressions, v3 P1/P2 regressions, bounded 4-GPU fault campaign, v4 P1/P2 regressions, v5 P1/P2 audit regressions, AND v5 Evo10-discovery regressions covering the 3 distinct register blueprints, `state_query_gate` modes/sources/bias/gradients, multi-hop specialist survival in parent selection & confirmation, retrieval-gated `memory_efficiency`, Evo10 dev gene recovery with sealed `transfer_test/`, and extended `ever_evo_packet_v3` evidence).
+  - ALL FOUR unchanged Astra diagnostics against `WorkInProgress/ever_evo`:
+    - `scripts/check_ever_evo_v4_review.py` (`exit 0`, all 6/6 probes passing: `rolling` `charged_in_window=90.0`, `new_full_cap_allowed=false`; `revision` `calls=["proposer0","critic0","proposer1","proposer1","critic1"]`; `drift_steps` `saved_values=[0, 1800]`, `stable=2`, `verdict=inconclusive_missing_runs`; `drift_seed_offset` `saved_values=[2871000, 2876000]`, `stable=2`, `verdict=inconclusive_missing_runs`; `clean == interrupted` with `reconciled=4`, `jobs=39`, `research_calls=["cycle_001","cycle_001"]`, `reviews=[["completed","validated_specialist"]]`).
+    - `scripts/check_ever_evo_v3_review.py` (`exit 0`, all 8/8 probes passing).
     - `scripts/check_ever_evo_v2_review.py` (`exit 0`, all 13/13 probes passing).
     - `scripts/check_ever_evo_review.py` (`exit 0`, all v1 invariants preserved including `0/19` scorer parity and `mismatched_proposals=0`).
   - Full real Evo8 archive import reconciliation (`25,380` rows / `413` complete dev R2 / `26` sealed holdout files excluded) and top-10 ancestry audit (`1` effective lineage, shared crossover `293867eb` & `252a4327`).
@@ -214,8 +234,9 @@ CUDA_VISIBLE_DEVICES=4 python -u scripts/run_ever_evo.py bench-gpu --concurrenci
   - Complete CLI `demo-offline` 2-cycle run on CPU + disposable RTX 5000 Ada `bench-gpu` (`1 vs 2 vs 3`), `c=2` subprocess-pool production campaign timelines (`campaign_timeline_rtx5000_v2.json` and refreshed v4-ledger `campaign_timeline_rtx5000_v3.json` with `worker_lane_seconds == committed_lane_seconds`, `gap=0.0`), and RTX 5000 Ada `probe-feedback` runs (`1,800`-step causal aggregate interventions + v2 in-eval BSP `sham_max_abs_logit_diff=0.0` verification).
 - **What was simulated:**
   - Offline Neural Mechanic reasoning (`ScriptedResearcherClient`, strictly blocked from `journal_mode='live'`) and the isolated multi-host promotion fixture (`is_fixture=True`).
-  - 4-device multi-GPU work-stealing and integrated fault campaign (`test_07`, `test_12`) using simulated device ordinals on a 1-GPU laptop.
-- **What remains unverified pending H200 / Astra v4 re-review:**
-  - Disposable 4-GPU H200 concurrency calibration (`bench-gpu` & short 4-GPU campaign timeline on physical H200 slots `4,5,6,7`). Note that default `36,000` worker-lane-seconds covers ~75 minutes at 8 full lanes (`--budget-gpu-seconds` / `BUDGET_LANE_S` should be configured for the intended H200 shift duration or supervised rolling-window restart).
+  - 4-device multi-GPU work-stealing and integrated fault campaign (`test_07`, `test_12`, `test_14`) using simulated device ordinals on a 1-GPU laptop.
+- **What remains unverified pending H200 / Astra v5 re-review:**
+  - Disposable, supervised 4-GPU H200 calibration (`bench-gpu` & short 2-round disposable campaign on physical H200 slots `4,5,6,7` in a fresh disposable workspace, keeping results out of the production library). Note that default `36,000` worker-lane-seconds covers ~75 minutes at 8 full lanes (`--budget-gpu-seconds` / `BUDGET_LANE_S` should be configured for the intended H200 shift duration or supervised rolling-window restart).
+  - Unattended production launch on 4x H200 (held pending Astra's independent v5 re-review).
   - Importing the completed H200 Evo10 `runs/h200_evo10_interface_v3` dev run (live run untouched).
   - Optional full 1,800-step v2 in-eval BSP intended-slot counting on H200.

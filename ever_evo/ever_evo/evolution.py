@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 import copy
+import math
 import random
 import statistics
 from typing import Any
@@ -33,6 +34,9 @@ from ever_evo.db import EverEvoStore
 from ever_evo.graph_ir import (
     AVAILABLE_INTERNAL_HOSTS_V1,
     EXECUTABLE_MAX_ARITY_V1,
+    STATE_QUERY_GATE_BIAS_POOL_V1,
+    STATE_QUERY_GATE_MODES_V1,
+    STATE_QUERY_GATE_SOURCES_V1,
     BlueprintSpec,
     EverEvoGraph,
     GraphEdgeV1,
@@ -181,9 +185,40 @@ def build_measured_population_archive(
         q_vals = [float(r["metrics"].get("quality_q", 0.0)) for r in st]
         leg_vals = [float(r["metrics"].get("evo8_legacy_overall", 0.0)) for r in st]
         swap_vals = [float((r["metrics"].get("world_swap_probe") or {}).get("both_correct_frac", 0.0)) for r in st]
+        hop1_vals = [float((r["metrics"].get("hop2_cf_probe") or {}).get("hop1_cf_both_correct_frac", 0.0)) for r in st]
+        hop2_vals = [float((r["metrics"].get("hop2_cf_probe") or {}).get("hop2_cf_both_correct_frac", 0.0)) for r in st]
+        know_vals = [float(r["metrics"].get("knowledge_mean", 0.0)) for r in st]
+        know_min_vals = [
+            min((float(v) for v in (r["metrics"].get("knowledge_task_scores") or {}).values()), default=float(r["metrics"].get("knowledge_mean", 0.0)))
+            for r in st
+        ]
+        bytes_vals = [float((r["metrics"].get("reg_telemetry") or {}).get("bytes_read_per_tok", 0.0)) for r in st]
+        read_freq_vals = [float((r["metrics"].get("reg_telemetry") or {}).get("reads_per_eval_pos", 0.0)) for r in st]
+        b1_ms_vals = [float(r["cost"].get("batch1_decode_ms_per_tok", 0.0)) for r in st]
         tps_vals = [float(r["cost"].get("tokens_per_second", 0.0)) for r in st]
         st_vals = [float(r["cost"].get("total_state_floats", 0.0)) for r in st]
         p_vals = [float(r["cost"].get("parameters", 0.0)) for r in st]
+
+        swap_m = float(statistics.mean(swap_vals)) if swap_vals else 0.0
+        h1_m = float(statistics.mean(hop1_vals)) if hop1_vals else 0.0
+        h2_m = float(statistics.mean(hop2_vals)) if hop2_vals else 0.0
+        hm_mh = (2.0 * h1_m * h2_m / (h1_m + h2_m)) if (h1_m + h2_m) > 1e-9 else 0.0
+        mh_bal = 0.7 * hm_mh + 0.3 * (0.5 * (h1_m + h2_m))
+        know_m = float(statistics.mean(know_vals)) if know_vals else 0.0
+        know_min_m = float(statistics.mean(know_min_vals)) if know_min_vals else 0.0
+        know_gen = (0.7 * know_m + 0.3 * know_min_m) if know_m > 0.0 else 0.0
+        bpt_reg = float(statistics.mean(bytes_vals)) if bytes_vals else 0.0
+        rfreq_m = float(statistics.mean(read_freq_vals)) if read_freq_vals else 0.0
+        b1_ms_m = float(statistics.mean(b1_ms_vals)) if b1_ms_vals else 0.0
+        # Require meaningful retrieval performance BEFORE rewarding memory efficiency (prevents 0-read gaming!)
+        mem_eff_qualified = bool((swap_m >= 0.20) or (mh_bal >= 0.10) or (know_m >= 0.25))
+        if mem_eff_qualified:
+            k_qual = max(know_m, 0.5 * swap_m + 0.5 * mh_bal)
+            traffic_pen = math.log2(1.0 + max(bpt_reg, 64.0) / 1024.0)
+            lat_pen = 1.0 + max(b1_ms_m, 0.1) / 5.0
+            mem_eff = float(k_qual / max(1e-6, traffic_pen * lat_pen))
+        else:
+            mem_eff = 0.0
 
         has_failed_seed = len(fl) > 0
         entry = {
@@ -201,7 +236,17 @@ def build_measured_population_archive(
             "confirmed": (not has_failed_seed) and (len(stable_by_seed) >= int(min_seeds_confirmed)),
             "quality_q": float(statistics.mean(q_vals)) if q_vals else 0.0,
             "legacy_overall": float(statistics.mean(leg_vals)) if leg_vals else 0.0,
-            "swap_both": float(statistics.mean(swap_vals)) if swap_vals else 0.0,
+            "swap_both": swap_m,
+            "hop1_cf_both": h1_m,
+            "hop2_cf_both": h2_m,
+            "multihop_balanced": round(mh_bal, 6),
+            "knowledge_mean": know_m,
+            "knowledge_generalist_score": round(know_gen, 6),
+            "bytes_read_per_tok": round(bpt_reg, 2),
+            "reads_per_eval_pos": round(rfreq_m, 4),
+            "batch1_decode_ms": round(b1_ms_m, 4),
+            "memory_efficiency_qualified": mem_eff_qualified,
+            "memory_efficiency": round(mem_eff, 6),
             "tokens_per_second": float(statistics.mean(tps_vals)) if tps_vals else 0.0,
             "state_floats": int(round(statistics.mean(st_vals))) if st_vals else 0,
             "parameters": int(round(statistics.mean(p_vals))) if p_vals else 0,
@@ -225,6 +270,10 @@ def build_measured_population_archive(
         "fast": [],
         "compact_state": [],
         "retrieval": [],
+        "direct_retrieval": [],
+        "multihop_retrieval": [],
+        "knowledge_generalist": [],
+        "memory_efficiency": [],
     }
     if entries:
         tps_sorted = sorted(e["tokens_per_second"] for e in entries)
@@ -237,7 +286,28 @@ def build_measured_population_archive(
         comp_cands = [e for e in entries if e["state_floats"] <= max(st_cut, st_sorted[0])]
         niches["compact_state"] = sorted(comp_cands, key=lambda e: (-e["quality_q"], e["state_floats"], e["canonical_hash"]))[:4]
 
-        niches["retrieval"] = sorted(entries, key=lambda e: (-e["swap_both"], -e["quality_q"], e["canonical_hash"]))[:4]
+        direct_ranked = sorted(entries, key=lambda e: (-e["swap_both"], -e["quality_q"], e["canonical_hash"]))[:4]
+        niches["retrieval"] = list(direct_ranked)
+        niches["direct_retrieval"] = list(direct_ranked)
+
+        # Dedicated Evo10-inspired specialist niches (active as soon as any architecture shows signal!)
+        mh_cands = [e for e in entries if float(e.get("multihop_balanced", 0.0)) > 0.0]
+        niches["multihop_retrieval"] = sorted(
+            mh_cands,
+            key=lambda e: (-float(e["multihop_balanced"]), -float(e.get("knowledge_mean", 0.0)), -e["quality_q"], e["canonical_hash"]),
+        )[:4]
+
+        kg_cands = [e for e in entries if float(e.get("knowledge_generalist_score", 0.0)) > 0.0]
+        niches["knowledge_generalist"] = sorted(
+            kg_cands,
+            key=lambda e: (-float(e["knowledge_generalist_score"]), -float(e.get("knowledge_mean", 0.0)), -e["quality_q"], e["canonical_hash"]),
+        )[:4]
+
+        me_cands = [e for e in entries if bool(e.get("memory_efficiency_qualified")) and float(e.get("memory_efficiency", 0.0)) > 0.0]
+        niches["memory_efficiency"] = sorted(
+            me_cands,
+            key=lambda e: (-float(e["memory_efficiency"]), -float(e.get("knowledge_mean", 0.0)), -e["quality_q"], e["canonical_hash"]),
+        )[:4]
 
         # Per-host specialist niches
         by_host: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -309,10 +379,21 @@ def select_parents_with_ancestry_cap(
         for f in _founders_of(e):
             founder_counts[f] += 1
 
-    # 1) Guaranteed niche representation: overall leader first (guarantees performance sensitivity!),
-    #    then distinct top leaders of fast / compact_state / retrieval niches if they fit the founder cap!
+    # 1) Guaranteed non-lexicographic niche representation: overall leader first, then top active leaders
+    #    across multi-hop retrieval, direct retrieval, knowledge generalist, memory efficiency, fast, and compact_state!
+    #    Empty niches (when metrics are 0/absent) are skipped automatically so specialists NEVER starve or lose to direct-only bias.
     if niches:
-        for nname in ("overall", "fast", "compact_state", "retrieval"):
+        niche_priority = (
+            "overall",
+            "multihop_retrieval",
+            "direct_retrieval",
+            "knowledge_generalist",
+            "memory_efficiency",
+            "fast",
+            "compact_state",
+            "retrieval",
+        )
+        for nname in niche_priority:
             if len(selected) >= k:
                 break
             for cand in niches.get(nname, ()):
@@ -369,10 +450,27 @@ def select_multiseed_confirmation_candidates(
         return []
     out: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
+    # Non-lexicographic round-robin across niches: inspect rank 0 of EVERY active niche BEFORE rank 1,
+    # so a strong multi-hop / knowledge-generalist / memory-efficiency specialist is guaranteed confirmation
+    # even when multiple other architectures score higher on overall Q or direct retrieval alone!
+    niche_order = (
+        "overall",
+        "multihop_retrieval",
+        "direct_retrieval",
+        "knowledge_generalist",
+        "memory_efficiency",
+        "fast",
+        "compact_state",
+        "retrieval",
+    )
     ordered_candidates: list[tuple[str, dict[str, Any]]] = []
-    for nname in ("overall", "retrieval", "fast", "compact_state"):
-        for e in (archive.get("niches") or {}).get(nname, ()):
-            ordered_candidates.append((nname, e))
+    n_dict = archive.get("niches") or {}
+    max_depth = max((len(n_dict.get(nm, ())) for nm in niche_order), default=0)
+    for rank_i in range(max_depth):
+        for nname in niche_order:
+            nlist = n_dict.get(nname, ())
+            if rank_i < len(nlist):
+                ordered_candidates.append((nname, nlist[rank_i]))
     for e in (archive.get("entries") or []):
         ordered_candidates.append(("overall", e))
 
@@ -635,6 +733,7 @@ def mutate_graph_v1(
         "mutate_op",
         "mutate_delay",
         "mutate_bound_init",
+        "mutate_state_query_gate",
         "insert_primitive_node",
         "add_edge",
         "rewire_edge",
@@ -720,6 +819,85 @@ def mutate_graph_v1(
                         root_founders=parent.root_founders or (parent.canonical_hash[:12],),
                         metadata={**parent.metadata, "mutation": f"mutate_bound_init:{new_b}:{new_im}"},
                     )
+
+                elif mkind == "mutate_state_query_gate":
+                    # Optional experimental state-to-query gate evolution:
+                    # - If graph already has a `state_query_gate`, evolve its gate_mode (scalar/vector),
+                    #   gate_source (both/token/state/external), gate_bias_init, OR toggle back to ungated `add`!
+                    # - Otherwise, optionally splice a `state_query_gate` before an internal `reg_read` fed by
+                    #   a token/context stem (port 0) + delayed recurrent state (port 1). Never forced!
+                    sqg_idxs = [i for i in internal_idxs if nodes[i].op == "state_query_gate"]
+                    if sqg_idxs:
+                        idx = rng.choice(sqg_idxs)
+                        nd = nodes[idx]
+                        act = rng.choice(("mode", "source", "bias", "ungate"))
+                        if act == "ungate":
+                            nodes[idx] = GraphNodeV1(dim=nd.dim, op="add", bound=nd.bound, init_mode=nd.init_mode)
+                            new_edges = [
+                                GraphEdgeV1(e.src, e.dst, e.delay, e.etype, 0) if e.dst == idx else e
+                                for e in edges
+                            ]
+                            cand = EverEvoGraph(
+                                nodes=tuple(nodes), edges=tuple(new_edges),
+                                name=f"{parent.name}_ungate{idx}",
+                                parent_ids=(parent.canonical_hash,),
+                                root_founders=parent.root_founders or (parent.canonical_hash[:12],),
+                                metadata={**parent.metadata, "mutation": "mutate_state_query_gate:ungate"},
+                            )
+                        else:
+                            gm = rng.choice([m for m in STATE_QUERY_GATE_MODES_V1 if m != nd.gate_mode]) if act == "mode" else nd.gate_mode
+                            gs = rng.choice([s for s in STATE_QUERY_GATE_SOURCES_V1 if s != nd.gate_source]) if act == "source" else nd.gate_source
+                            gb = rng.choice([b for b in STATE_QUERY_GATE_BIAS_POOL_V1 if abs(b - nd.gate_bias_init) > 1e-6]) if act == "bias" else nd.gate_bias_init
+                            nodes[idx] = GraphNodeV1(
+                                dim=nd.dim, op="state_query_gate", bound=nd.bound, init_mode=nd.init_mode,
+                                gate_mode=gm, gate_source=gs, gate_bias_init=gb,
+                            )
+                            cand = EverEvoGraph(
+                                nodes=tuple(nodes), edges=tuple(edges),
+                                name=f"{parent.name}_sqg{idx}_{gm}_{gs}",
+                                parent_ids=(parent.canonical_hash,),
+                                root_founders=parent.root_founders or (parent.canonical_hash[:12],),
+                                metadata={**parent.metadata, "mutation": f"mutate_state_query_gate:{act}:{gm}:{gs}:{gb}"},
+                            )
+                    else:
+                        reg_idxs = [i for i in internal_idxs if nodes[i].op == "reg_read"]
+                        if not reg_idxs:
+                            continue
+                        r_idx = rng.choice(reg_idxs)
+                        in_reg = [ei for ei, e in enumerate(edges) if e.dst == r_idx and e.delay == 0]
+                        state_srcs = [i for i in internal_idxs if i != r_idx]
+                        if not in_reg or not state_srcs:
+                            continue
+                        e_pick = in_reg[0]
+                        oe = edges[e_pick]
+                        st_src = rng.choice(state_srcs)
+                        gm = rng.choice(STATE_QUERY_GATE_MODES_V1)
+                        gs = rng.choice(("both", "token", "state"))
+                        gb = rng.choice(STATE_QUERY_GATE_BIAS_POOL_V1)
+                        new_idx = N - 1
+                        new_nd = GraphNodeV1(
+                            dim=nodes[r_idx].dim, op="state_query_gate", bound="rmsnorm", init_mode="zeros",
+                            gate_mode=gm, gate_source=gs, gate_bias_init=gb,
+                        )
+                        out_nd = nodes[-1]
+                        nodes2 = nodes[:-1] + [new_nd, out_nd]
+                        remapped: list[GraphEdgeV1] = []
+                        for j, e in enumerate(edges):
+                            s = (e.src + 1) if e.src == N - 1 else e.src
+                            t = (e.dst + 1) if e.dst == N - 1 else e.dst
+                            if j == e_pick:
+                                remapped.append(GraphEdgeV1(s, new_idx, 0, "linear", 0))
+                                remapped.append(GraphEdgeV1(st_src, new_idx, 1, "linear", 1))
+                                remapped.append(GraphEdgeV1(new_idx, t, 0, "linear", 0))
+                            else:
+                                remapped.append(GraphEdgeV1(s, t, e.delay, e.etype, e.port))
+                        cand = EverEvoGraph(
+                            nodes=tuple(nodes2), edges=tuple(remapped),
+                            name=f"{parent.name}_ins_sqg_{gm}_{gs}",
+                            parent_ids=(parent.canonical_hash,),
+                            root_founders=parent.root_founders or (parent.canonical_hash[:12],),
+                            metadata={**parent.metadata, "mutation": f"mutate_state_query_gate:insert:{gm}:{gs}:{gb}"},
+                        )
 
                 elif mkind == "insert_primitive_node" and len(edges) >= 2:
                     # Split a zero-delay edge u -> v into u -> new_node -> v (strictly arity-preserving on v!)

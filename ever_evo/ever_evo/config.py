@@ -137,18 +137,37 @@ def verify_protocol_consistency(
     planned_proto: dict[str, Any] | None,
     *,
     require_live_fields: bool = False,
+    expected_seed_offset: int | None = None,
+    raw_observed_proto: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Recompute observed protocol identity and verify consistency against supplied & planned contracts."""
+    """Recompute observed protocol identity and verify consistency against supplied, raw, seed_offset & planned contracts."""
     obs = dict(observed_proto or {})
-    supplied_fp = str(obs.get("protocol_fingerprint") or "").strip()
+    raw_obs = dict(raw_observed_proto) if raw_observed_proto is not None else obs
+    supplied_fp = str(raw_obs.get("protocol_fingerprint") or obs.get("protocol_fingerprint") or "").strip()
     recomputed_obs_fp = protocol_fingerprint_from_dict(obs)
     planned_fp = protocol_fingerprint_from_dict(planned_proto) if planned_proto else ""
     errors: list[str] = []
 
     if require_live_fields:
+        # Check mandatory live fields strictly on the RAW worker result BEFORE any planned backfill!
         for req_k in ("eval_protocol_version", "split", "steps", "batch_size", "eval_n", "stream_hash"):
-            if obs.get(req_k) in (None, "", 0):
+            if raw_obs.get(req_k) in (None, "", 0):
                 errors.append(f"missing_mandatory_protocol_field:{req_k}")
+        if raw_obs.get("seed_offset") is None or raw_obs.get("seed_offset") == "":
+            errors.append("missing_mandatory_protocol_field:seed_offset")
+    if expected_seed_offset is not None:
+        raw_so = raw_obs.get("seed_offset")
+        if raw_so is None or raw_so == "":
+            if require_live_fields and "missing_mandatory_protocol_field:seed_offset" not in errors:
+                errors.append("missing_mandatory_protocol_field:seed_offset")
+        else:
+            try:
+                obs_off = int(raw_so)
+            except (TypeError, ValueError):
+                errors.append(f"invalid_seed_offset:{raw_so!r}")
+            else:
+                if obs_off != int(expected_seed_offset):
+                    errors.append(f"seed_offset_mismatch:planned={int(expected_seed_offset)}!=observed={obs_off}")
     if supplied_fp and supplied_fp != recomputed_obs_fp:
         errors.append(f"supplied_fingerprint_mismatch:supplied={supplied_fp[:12]}!=recomputed={recomputed_obs_fp[:12]}")
     if planned_fp and recomputed_obs_fp != planned_fp:

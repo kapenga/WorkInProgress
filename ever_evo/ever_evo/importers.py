@@ -329,6 +329,55 @@ def import_evo10_dev_archive(
             })
 
     inserted, skipped_existing = store.record_experiments_bulk(records)
+    # Recover exact Evo10 development interface genes (direct specialist vs multi-hop state-aware specialist)
+    # strictly from non-sealed dev rows so downstream blueprints & DeepSeek see exact bias/delay/dim genes!
+    by_iface: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for rec in records:
+        if not rec["stable"] or rec["mode"] != "learned_access":
+            continue
+        iface_obj = (rec.get("genome") or {}).get("interface")
+        if not isinstance(iface_obj, dict):
+            continue
+        ik = (str(rec["host_id"]), canonical_sha256(iface_obj))
+        by_iface.setdefault(ik, []).append(rec)
+
+    recovered_specialists: list[dict[str, Any]] = []
+    for (hid, _), grp in sorted(by_iface.items()):
+        iface_obj = dict((grp[0].get("genome") or {}).get("interface") or {})
+        q_m = sum(float(r["metrics"].get("quality_q", 0.0)) for r in grp) / len(grp)
+        know_m = sum(float(r["metrics"].get("knowledge_mean", 0.0)) for r in grp) / len(grp)
+        sw_m = sum(float((r["metrics"].get("world_swap_probe") or {}).get("both_correct_frac", 0.0)) for r in grp) / len(grp)
+        h1_m = sum(float((r["metrics"].get("hop2_cf_probe") or {}).get("hop1_cf_both_correct_frac", 0.0)) for r in grp) / len(grp)
+        h2_m = sum(float((r["metrics"].get("hop2_cf_probe") or {}).get("hop2_cf_both_correct_frac", 0.0)) for r in grp) / len(grp)
+        b_m = sum(float((r["metrics"].get("reg_telemetry") or {}).get("bytes_read_per_tok", 0.0)) for r in grp) / len(grp)
+        recovered_specialists.append({
+            "host_id": hid,
+            "arch_id": grp[0]["arch_id"],
+            "exp_ids": [r["exp_id"] for r in grp],
+            "n_seeds": len(grp),
+            "quality_q": round(q_m, 6),
+            "knowledge_mean": round(know_m, 6),
+            "direct_swap_both": round(sw_m, 6),
+            "hop1_cf_both": round(h1_m, 6),
+            "hop2_cf_both": round(h2_m, 6),
+            "bytes_read_per_tok": round(b_m, 2),
+            "interface_genes": iface_obj,
+        })
+    top_direct_evo10 = sorted(recovered_specialists, key=lambda x: (-x["direct_swap_both"], -x["quality_q"]))[:4]
+    top_multihop_evo10 = sorted(
+        [x for x in recovered_specialists if (x["hop1_cf_both"] + x["hop2_cf_both"]) > 0.0],
+        key=lambda x: (-(min(x["hop1_cf_both"], x["hop2_cf_both"]) + 0.5 * (x["hop1_cf_both"] + x["hop2_cf_both"])), -x["quality_q"]),
+    )[:4]
+    if recovered_specialists:
+        store.set_kv(
+            "evo10_dev_recovered_interfaces",
+            {
+                "batch_id": b_id,
+                "top_direct_specialists": top_direct_evo10,
+                "top_multihop_specialists": top_multihop_evo10,
+            },
+        )
+
     summary = {
         "available": True,
         "batch_id": b_id,
@@ -340,6 +389,8 @@ def import_evo10_dev_archive(
         "unstable_rows": int(unstable_cnt),
         "sealed_final_rows_skipped": int(skipped_sealed),
         "sealed_transfer_test_files_excluded": int(sealed_transfer_files),
+        "recovered_direct_specialists": len(top_direct_evo10),
+        "recovered_multihop_specialists": len(top_multihop_evo10),
     }
     store.record_import_reconciliation(b_id, "evo10", str(run_dir), summary)
     return summary

@@ -233,26 +233,30 @@ def run_research_cycle(
         return cyc
 
     # ------------------------------------------------------------------
-    # Stage 1: Two-Pass Local Neural Mechanic (+ Cumulative Outage Resume!)
+    # Stage 1: Two-Pass Local Neural Mechanic (+ Revision-Aware Outage Resume!)
     # ------------------------------------------------------------------
     if cyc["status"] == "queued":
         pkt = cyc["evidence_snapshot"]
-        # Resume strictly from persisted proposer reply & cumulative token ledger (NEVER regenerate or forget tokens!)
+        # Restore exact proposer/critic cursor, revision_index, outstanding feedback, and cumulative token ledger!
         proposal: dict[str, Any] = dict(cyc.get("proposal") or {})
         critique: dict[str, Any] = dict(cyc.get("critique") or {})
         prev_tc = dict(cyc.get("token_cost") or {})
         pass_logs: list[dict[str, Any]] = list(prev_tc.get("passes") or [])
         total_tokens = int(prev_tc.get("total_tokens", 0))
+        max_rev = max(0, int(cfg.budget.max_ai_revisions))
+        rev_idx = int(prev_tc.get("revision_index", 0))
+        if "next_role" in prev_tc:
+            next_role = str(prev_tc["next_role"])
+        else:
+            next_role = "critic" if (bool(proposal) and not bool(critique)) else "proposer"
+        revision_feedback: dict[str, Any] | None = prev_tc.get("revision_feedback")
         last_err = ""
         model_used = str(cyc["model_id"])
 
         for _attempt in range(max(1, cfg.budget.max_ai_retries + 1)):
             try:
-                revision_feedback: dict[str, Any] | None = None
-                for rev_idx in range(max(0, int(cfg.budget.max_ai_revisions)) + 1):
-                    # Reuse saved proposal on resume after a critic outage (zero duplicate proposer call!)
-                    need_proposer = not (rev_idx == 0 and revision_feedback is None and bool(proposal))
-                    if need_proposer:
+                while rev_idx <= max_rev:
+                    if next_role == "proposer":
                         if total_tokens >= int(cfg.budget.max_ai_tokens_per_review):
                             raise ValueError(
                                 f"token budget exceeded before proposer pass: {total_tokens} >= {cfg.budget.max_ai_tokens_per_review}"
@@ -272,36 +276,49 @@ def run_research_cycle(
                         total_tokens += t1
                         model_used = str((u1 or {}).get("model_id") or model_used)
                         pass_logs.append({"role": "proposer", "rev": rev_idx, "usage": u1})
+                        # Completed revised/initial proposal -> next required step is critic at this exact rev_idx!
+                        revision_feedback = None
+                        next_role = "critic"
 
-                    if proposal.get("action") == "abstain":
-                        critique = {"verdict": "abstain", "identified_confounders": [], "cheaper_falsification_test": "none"}
-                        break
-
-                    if total_tokens >= int(cfg.budget.max_ai_tokens_per_review):
-                        raise ValueError(
-                            f"token budget exceeded before critic pass: {total_tokens} >= {cfg.budget.max_ai_tokens_per_review}"
-                        )
-
-                    # Fresh-context critic pass (zero proposer scratchpad!)
-                    critique, u2 = client.chat_json(
-                        CRITIC_SYSTEM_PROMPT,
-                        {"evidence_packet": pkt, "proposal_to_critique": proposal, "cycle_id": cycle_id, "revision_index": rev_idx},
-                    )
-                    t2 = int((u2 or {}).get("total_tokens", 0))
-                    total_tokens += t2
-                    pass_logs.append({"role": "critic", "rev": rev_idx, "usage": u2, "verdict": critique.get("verdict")})
-
-                    if critique.get("verdict") == "revise" and rev_idx < int(cfg.budget.max_ai_revisions):
-                        if total_tokens >= int(cfg.budget.max_ai_tokens_per_review):
+                        if proposal.get("action") == "abstain":
+                            critique = {"verdict": "abstain", "identified_confounders": [], "cheaper_falsification_test": "none"}
                             break
-                        revision_feedback = critique
-                        continue
-                    break
+
+                    if next_role == "critic":
+                        if proposal.get("action") == "abstain":
+                            critique = {"verdict": "abstain", "identified_confounders": [], "cheaper_falsification_test": "none"}
+                            break
+                        if total_tokens >= int(cfg.budget.max_ai_tokens_per_review):
+                            raise ValueError(
+                                f"token budget exceeded before critic pass: {total_tokens} >= {cfg.budget.max_ai_tokens_per_review}"
+                            )
+
+                        # Fresh-context critic pass (zero proposer scratchpad!)
+                        critique, u2 = client.chat_json(
+                            CRITIC_SYSTEM_PROMPT,
+                            {"evidence_packet": pkt, "proposal_to_critique": proposal, "cycle_id": cycle_id, "revision_index": rev_idx},
+                        )
+                        t2 = int((u2 or {}).get("total_tokens", 0))
+                        total_tokens += t2
+                        pass_logs.append({"role": "critic", "rev": rev_idx, "usage": u2, "verdict": critique.get("verdict")})
+
+                        if critique.get("verdict") == "revise" and rev_idx < max_rev:
+                            if total_tokens >= int(cfg.budget.max_ai_tokens_per_review):
+                                break
+                            # Advance cursor strictly to proposer(rev_idx + 1) with persisted critic feedback!
+                            rev_idx += 1
+                            next_role = "proposer"
+                            revision_feedback = critique
+                            continue
+                        break
 
                 tok_cost = {
                     "passes": pass_logs,
                     "total_tokens": total_tokens,
                     "n_passes": len(pass_logs),
+                    "revision_index": rev_idx,
+                    "next_role": "done",
+                    "revision_feedback": None,
                 }
                 store.update_cycle(
                     cycle_id,
@@ -322,7 +339,14 @@ def run_research_cycle(
                     proposal=proposal,
                     critique=critique,
                     validation={"endpoint_deferred": str(exc)},
-                    token_cost={"passes": pass_logs, "total_tokens": total_tokens, "n_passes": len(pass_logs)},
+                    token_cost={
+                        "passes": pass_logs,
+                        "total_tokens": total_tokens,
+                        "n_passes": len(pass_logs),
+                        "next_role": next_role,
+                        "revision_index": rev_idx,
+                        "revision_feedback": revision_feedback,
+                    },
                 )
                 return store.get_cycle(cycle_id)  # type: ignore[return-value]
             except Exception as exc:
@@ -337,7 +361,13 @@ def run_research_cycle(
                 proposal=proposal,
                 critique=critique,
                 validation={"valid": False, "errors": [f"malformed_or_failed_response:{last_err}"]},
-                token_cost={"passes": pass_logs, "total_tokens": total_tokens, "n_passes": len(pass_logs)},
+                token_cost={
+                    "passes": pass_logs,
+                    "total_tokens": total_tokens,
+                    "n_passes": len(pass_logs),
+                    "next_role": next_role,
+                    "revision_index": rev_idx,
+                },
             )
             return store.get_cycle(cycle_id)  # type: ignore[return-value]
 
@@ -1215,25 +1245,100 @@ def run_continuous_campaign(
     blocked_round: int | None = None
     unreconciled_jobs_info: list[dict[str, Any]] = []
 
-    def _run_review_stage1_sync(cidx: int) -> tuple[ScriptedResearcherClient | LiveDeepSeekClient, dict[str, Any]]:
-        cli: ScriptedResearcherClient | LiveDeepSeekClient = (
-            LiveDeepSeekClient(eff_cfg.researcher) if eff_cfg.researcher.mode == "live_local" else ScriptedResearcherClient()
+    def _make_researcher_client() -> ScriptedResearcherClient | LiveDeepSeekClient:
+        return LiveDeepSeekClient(eff_cfg.researcher) if eff_cfg.researcher.mode == "live_local" else ScriptedResearcherClient()
+
+    def _plan_round_review(round_num: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Deterministically decide & snapshot this round's review plan BEFORE committing the round!
+
+        Preserves BOTH triggered reviews (binding exact `cycle_id`, `cycle_index`, and frozen
+        `evidence_snapshot_sha256` to the round) AND no-review decisions so restart recovery
+        NEVER double-triggers or retroactively triggers a review on recovered batch observations!
+        """
+        want_rev = (
+            enable_ai_review
+            and (not store.list_nonterminal_cycles())
+            and _should_trigger_review(store, eff_cfg, force=force_review_every_round)
         )
-        # Create frozen evidence snapshot synchronously BEFORE worker drain (zero race!)
-        tb = ResearchToolbox(store)
+        if not want_rev:
+            return {
+                "round": int(round_num),
+                "triggered": False,
+                "cycle_index": None,
+                "cycle_id": "",
+                "evidence_snapshot_sha256": "",
+                "serviced": True,
+            }, None
+        cidx = store.next_cycle_index()
         cid = f"cycle_{cidx:03d}"
-        if store.get_cycle(cid) is None:
-            pkt = tb.build_compact_evidence_packet(source_version="auto", top_motifs=4, include_exposure=False)
-            model_lbl = getattr(cli, "model_id", None) or getattr(eff_cfg.researcher, "model_id", None) or "local_deepseek"
-            store.create_or_get_cycle(
-                cycle_id=cid,
-                idempotency_key=f"{eff_cfg.journal_mode}:{cid}",
-                cycle_index=cidx,
-                model_id=str(model_lbl),
-                prompt_version=NEURAL_MECHANIC_PROMPT_VERSION,
-                evidence_snapshot=pkt,
-            )
-        return cli, {"cycle_index": cidx, "cycle_id": cid}
+        tb = ResearchToolbox(store)
+        pkt = tb.build_compact_evidence_packet(source_version="auto", top_motifs=4, include_exposure=False)
+        snap_sha = canonical_sha256(pkt)
+        return {
+            "round": int(round_num),
+            "triggered": True,
+            "cycle_index": int(cidx),
+            "cycle_id": cid,
+            "evidence_snapshot_sha256": snap_sha,
+            "serviced": False,
+        }, pkt
+
+    def _service_and_commit_round_watermark(
+        round_num: int,
+        review_plan: dict[str, Any],
+        *,
+        client_override: ScriptedResearcherClient | LiveDeepSeekClient | None = None,
+    ) -> str:
+        """Service (or consume already-terminal!) round-bound review plan and commit review_state + watermark ATOMICALLY!"""
+        plan_key = f"round_review_plan_r{round_num:03d}"
+        ai_status = "not_triggered"
+        if bool(review_plan.get("triggered")) and enable_ai_review:
+            cid = str(review_plan["cycle_id"])
+            cidx = int(review_plan["cycle_index"])
+            cyc_cur = store.get_cycle(cid)
+            if cyc_cur is not None and cyc_cur["status"] in ("completed", "rejected"):
+                # Already terminal before crash: consume decision idempotently with ZERO new reviews!
+                ai_status = str(cyc_cur["status"])
+            elif not (store.is_paused() or store.is_draining()):
+                cli = client_override or _make_researcher_client()
+                cyc_done = run_research_cycle(
+                    store, eff_cfg, cli, cycle_index=cidx, source_version="auto",
+                    steps=eff_steps, batch_size=eff_bs, eval_n=eval_n, seeds=eff_cfg.default_seeds,
+                    target_dim=dim, split=split, device_str=device_str, include_exposure=False,
+                    allow_simulated_devices=allow_simulated_devices,
+                )
+                ai_status = str(cyc_done["status"])
+            else:
+                ai_status = str(cyc_cur["status"]) if cyc_cur is not None else "paused"
+
+            is_terminal = ai_status in ("completed", "rejected")
+            if is_terminal:
+                bs_after = store.budget_summary(window_seconds=eff_budget.budget_window_seconds)
+                next_rs = {
+                    "last_review_eval_count": int(store.count_experiments(include_fixtures=False, include_sealed=False).get("total", 0)),
+                    "last_review_epoch": time.time(),
+                    "last_review_committed_s": sum(float(v["committed_gpu_s"]) for v in bs_after.values()),
+                    "last_serviced_cycle_id": cid,
+                    "last_serviced_round": int(round_num),
+                }
+                serviced_plan = {**review_plan, "serviced": True, "final_status": ai_status}
+                # ATOMIC COMMIT: serviced flag + review_state counters + last_reconciled_round watermark!
+                with store.tx() as conn:
+                    store.set_kv(plan_key, serviced_plan, _conn=conn)
+                    store.set_kv("review_state", next_rs, _conn=conn)
+                    store.set_kv("last_reconciled_round", int(round_num), _conn=conn)
+            elif not (store.is_paused() or store.is_draining()):
+                # Transient researcher outage: preserve serviced=False & do NOT prematurely advance review_state!
+                # The next round resumes this exact cycle_id and updates review_state when terminal.
+                with store.tx() as conn:
+                    store.set_kv(plan_key, {**review_plan, "serviced": False, "deferred_status": ai_status}, _conn=conn)
+                    store.set_kv("last_reconciled_round", int(round_num), _conn=conn)
+        else:
+            with store.tx() as conn:
+                if review_plan:
+                    store.set_kv(plan_key, {**review_plan, "serviced": True}, _conn=conn)
+                store.set_kv("last_reconciled_round", int(round_num), _conn=conn)
+        return ai_status
 
     def _enqueue_and_run_solo_retime(round_num: int, rd_jobs: list[dict[str, Any]]) -> list[str]:
         solo_retimed_ids: list[str] = []
@@ -1304,40 +1409,22 @@ def run_continuous_campaign(
                 for j in u_nonterm
             ]
             break
-        # All jobs of unfinished round `u_rd` are now terminal -> run its post-batch timing/review & advance watermark!
+        # All jobs of unfinished round `u_rd` are now terminal -> run its persisted solo timing + exact review plan!
         u_solo_ids = _enqueue_and_run_solo_retime(u_rd, u_jobs)
-        u_ai_status = "not_triggered"
-        if enable_ai_review and not (store.is_paused() or store.is_draining()):
+        u_plan = dict(store.get_kv(f"round_review_plan_r{u_rd:03d}", None) or {})
+        if not u_plan:
+            # Legacy DB without persisted round_review_plan: preserve conservative no-trigger unless nonterminal cycle exists
             nonterm_c = store.list_nonterminal_cycles()
             if nonterm_c:
-                cli_rec: ScriptedResearcherClient | LiveDeepSeekClient = (
-                    LiveDeepSeekClient(eff_cfg.researcher) if eff_cfg.researcher.mode == "live_local" else ScriptedResearcherClient()
-                )
-                for ncyc in nonterm_c:
-                    done_nc = run_research_cycle(
-                        store, eff_cfg, cli_rec, cycle_index=int(ncyc["cycle_index"]),
-                        source_version="auto", steps=eff_steps, batch_size=eff_bs, eval_n=eval_n,
-                        seeds=eff_cfg.default_seeds, target_dim=dim, split=split, device_str=device_str,
-                        include_exposure=False, allow_simulated_devices=allow_simulated_devices,
-                    )
-                    u_ai_status = str(done_nc["status"])
-            elif _should_trigger_review(store, eff_cfg, force=force_review_every_round):
-                next_cidx = store.next_cycle_index()
-                cli_u, _ = _run_review_stage1_sync(next_cidx)
-                done_u = run_research_cycle(
-                    store, eff_cfg, cli_u, cycle_index=next_cidx, source_version="auto",
-                    steps=eff_steps, batch_size=eff_bs, eval_n=eval_n, seeds=eff_cfg.default_seeds,
-                    target_dim=dim, split=split, device_str=device_str, include_exposure=False,
-                    allow_simulated_devices=allow_simulated_devices,
-                )
-                u_ai_status = str(done_u["status"])
-                bs_u = store.budget_summary(window_seconds=eff_budget.budget_window_seconds)
-                store.set_kv("review_state", {
-                    "last_review_eval_count": int(store.count_experiments(include_fixtures=False, include_sealed=False).get("total", 0)),
-                    "last_review_epoch": time.time(),
-                    "last_review_committed_s": sum(float(v["committed_gpu_s"]) for v in bs_u.values()),
-                })
-        store.set_kv("last_reconciled_round", u_rd)
+                u_plan = {
+                    "round": u_rd, "triggered": True,
+                    "cycle_index": int(nonterm_c[0]["cycle_index"]),
+                    "cycle_id": str(nonterm_c[0]["cycle_id"]),
+                    "serviced": False,
+                }
+            else:
+                u_plan = {"round": u_rd, "triggered": False, "cycle_index": None, "cycle_id": "", "serviced": True}
+        u_ai_status = _service_and_commit_round_watermark(u_rd, u_plan)
         completed_rounds.append({
             "round": u_rd,
             "recovered": True,
@@ -1360,16 +1447,31 @@ def run_continuous_campaign(
         if enable_ai_review:
             nonterm = store.list_nonterminal_cycles()
             if nonterm:
-                client: ScriptedResearcherClient | LiveDeepSeekClient = (
-                    LiveDeepSeekClient(eff_cfg.researcher) if eff_cfg.researcher.mode == "live_local" else ScriptedResearcherClient()
-                )
+                client = _make_researcher_client()
                 for ncyc in nonterm:
-                    run_research_cycle(
+                    cyc_res = run_research_cycle(
                         store, eff_cfg, client, cycle_index=int(ncyc["cycle_index"]),
                         source_version="auto", steps=eff_steps, batch_size=eff_bs, eval_n=eval_n,
                         seeds=eff_cfg.default_seeds, target_dim=dim, split=split, device_str=device_str,
                         include_exposure=False, allow_simulated_devices=allow_simulated_devices,
                     )
+                    if cyc_res["status"] in ("completed", "rejected"):
+                        bs_after = store.budget_summary(window_seconds=eff_budget.budget_window_seconds)
+                        next_rs = {
+                            "last_review_eval_count": int(store.count_experiments(include_fixtures=False, include_sealed=False).get("total", 0)),
+                            "last_review_epoch": time.time(),
+                            "last_review_committed_s": sum(float(v["committed_gpu_s"]) for v in bs_after.values()),
+                            "last_serviced_cycle_id": str(cyc_res["cycle_id"]),
+                            "last_serviced_round": int(rd - 1),
+                        }
+                        with store.tx() as conn:
+                            # Mark matching deferred round review plan as serviced atomically with review_state!
+                            for prev_r in range(max(1, rd - 3), rd):
+                                pk = f"round_review_plan_r{prev_r:03d}"
+                                pv = store.get_kv(pk, None, _conn=conn)
+                                if isinstance(pv, dict) and pv.get("cycle_id") == cyc_res["cycle_id"] and not pv.get("serviced"):
+                                    store.set_kv(pk, {**pv, "serviced": True, "final_status": str(cyc_res["status"])}, _conn=conn)
+                            store.set_kv("review_state", next_rs, _conn=conn)
 
         # 2) Build comparable, breeding-eligible population archive (excludes AI trials, controls & failed leaders!)
         seed_off = allocate_ever_evo_seed_offset(split, slot_index=0)
@@ -1504,23 +1606,40 @@ def run_continuous_campaign(
             if enable_ai_review and _should_trigger_review(store, eff_cfg, force=False):
                 bstat = store.budget_window_status(eff_budget, concurrency_per_gpu=eff_cfg.hardware.concurrent_jobs_per_gpu)
                 if float(bstat["ai_remaining_lane_seconds"]) >= est_job_s * len(eff_cfg.default_seeds) * 2:
-                    next_cidx = store.next_cycle_index()
-                    cli_fin, _ = _run_review_stage1_sync(next_cidx)
-                    run_research_cycle(
-                        store, eff_cfg, cli_fin, cycle_index=next_cidx, source_version="auto",
-                        steps=eff_steps, batch_size=eff_bs, eval_n=eval_n, seeds=eff_cfg.default_seeds,
-                        target_dim=dim, split=split, device_str=device_str, include_exposure=False,
-                        allow_simulated_devices=allow_simulated_devices,
-                    )
-                    bs_after = store.budget_summary(window_seconds=eff_budget.budget_window_seconds)
-                    store.set_kv("review_state", {
-                        "last_review_eval_count": int(store.count_experiments(include_fixtures=False, include_sealed=False).get("total", 0)),
-                        "last_review_epoch": time.time(),
-                        "last_review_committed_s": sum(float(v["committed_gpu_s"]) for v in bs_after.values()),
-                    })
+                    fin_plan, fin_pkt = _plan_round_review(rd)
+                    if fin_plan["triggered"] and fin_pkt is not None:
+                        cli_fin = _make_researcher_client()
+                        model_lbl = getattr(cli_fin, "model_id", None) or getattr(eff_cfg.researcher, "model_id", None) or "local_deepseek"
+                        store.create_or_get_cycle(
+                            cycle_id=str(fin_plan["cycle_id"]),
+                            idempotency_key=f"{eff_cfg.journal_mode}:{fin_plan['cycle_id']}",
+                            cycle_index=int(fin_plan["cycle_index"]),
+                            model_id=str(model_lbl),
+                            prompt_version=NEURAL_MECHANIC_PROMPT_VERSION,
+                            evidence_snapshot=fin_pkt,
+                        )
+                        run_research_cycle(
+                            store, eff_cfg, cli_fin, cycle_index=int(fin_plan["cycle_index"]), source_version="auto",
+                            steps=eff_steps, batch_size=eff_bs, eval_n=eval_n, seeds=eff_cfg.default_seeds,
+                            target_dim=dim, split=split, device_str=device_str, include_exposure=False,
+                            allow_simulated_devices=allow_simulated_devices,
+                        )
+                        bs_after = store.budget_summary(window_seconds=eff_budget.budget_window_seconds)
+                        store.set_kv("review_state", {
+                            "last_review_eval_count": int(store.count_experiments(include_fixtures=False, include_sealed=False).get("total", 0)),
+                            "last_review_epoch": time.time(),
+                            "last_review_committed_s": sum(float(v["committed_gpu_s"]) for v in bs_after.values()),
+                            "last_serviced_cycle_id": str(fin_plan["cycle_id"]),
+                        })
             break
 
-        # Prepare atomic round commit: charges + enqueued jobs + proposal counts + RNG checkpoint + round manifest!
+        # Plan this round's review decision (triggered + cycle_id + frozen snapshot OR preserved no-review!) BEFORE atomic commit!
+        round_review_plan, round_review_pkt = _plan_round_review(rd)
+        client_rev: ScriptedResearcherClient | LiveDeepSeekClient | None = (
+            _make_researcher_client() if round_review_plan["triggered"] else None
+        )
+
+        # Prepare atomic round commit: charges + jobs + optional queued review cycle + review_plan + counts + RNG + manifest!
         src_counts = dict(store.get_kv("proposal_source_counts", {}) or {})
         next_src_counts = dict(src_counts)
         for bj in active_jobs:
@@ -1532,6 +1651,7 @@ def run_continuous_campaign(
             "protocol_fingerprint": target_pf,
             "job_ids": [bj["job_id"] for bj in active_jobs],
             "canonical_hashes": [bj["payload"]["graph"]["canonical_hash"] for bj in active_jobs],
+            "review_plan": round_review_plan,
         }
 
         enqueued_ids: list[str] = []
@@ -1548,25 +1668,31 @@ def run_continuous_campaign(
                         payload=bj["payload"], _conn=conn,
                     ):
                         enqueued_ids.append(bj["job_id"])
+                if round_review_plan["triggered"] and round_review_pkt is not None:
+                    model_lbl = getattr(client_rev, "model_id", None) or getattr(eff_cfg.researcher, "model_id", None) or "local_deepseek"
+                    store.create_or_get_cycle(
+                        cycle_id=str(round_review_plan["cycle_id"]),
+                        idempotency_key=f"{eff_cfg.journal_mode}:{round_review_plan['cycle_id']}",
+                        cycle_index=int(round_review_plan["cycle_index"]),
+                        model_id=str(model_lbl),
+                        prompt_version=NEURAL_MECHANIC_PROMPT_VERSION,
+                        evidence_snapshot=round_review_pkt,
+                        _conn=conn,
+                    )
+                store.set_kv(f"round_review_plan_r{rd:03d}", round_review_plan, _conn=conn)
                 store.set_kv("proposal_source_counts", next_src_counts, _conn=conn)
                 store.set_kv("rng_state", next_rng_blob, _conn=conn)
                 store.save_snapshot(f"round_manifest_r{rd:03d}", "round_manifest", round_manifest, _conn=conn)
         except RuntimeError:
             break
 
-        # 4) Execute jobs asynchronously across ALL device workers AND run deterministic-snapshot AI Stage 1 concurrently!
-        ai_cycle_status = "not_triggered"
-        trigger_review = enable_ai_review and _should_trigger_review(store, eff_cfg, force=force_review_every_round)
-
-        if trigger_review:
-            next_cidx = store.next_cycle_index()
-            client_rev, _ = _run_review_stage1_sync(next_cidx)
-            # Run ONLY LLM Stage 1 (proposer + critic) concurrently with GPU worker drain -> ZERO DB race!
+        # 4) Execute jobs asynchronously across ALL device workers AND run frozen-snapshot AI Stage 1 concurrently!
+        if round_review_plan["triggered"] and client_rev is not None:
             with ThreadPoolExecutor(max_workers=1) as rev_ex:
                 rev_fut = rev_ex.submit(
                     run_research_cycle,
                     store, eff_cfg, client_rev,
-                    cycle_index=next_cidx, source_version="auto",
+                    cycle_index=int(round_review_plan["cycle_index"]), source_version="auto",
                     steps=eff_steps, batch_size=eff_bs, eval_n=eval_n,
                     seeds=eff_cfg.default_seeds, target_dim=dim, split=split,
                     device_str=device_str, include_exposure=False,
@@ -1574,29 +1700,11 @@ def run_continuous_campaign(
                     allow_simulated_devices=allow_simulated_devices,
                 )
                 pool_res = pool.drain_pending(kinds=("train_eval",))
-                rev_cyc = rev_fut.result()
-            ai_cycle_status = str(rev_cyc["status"])
-            # Now complete Stage 2 (atomic validate+reserve) -> Stage 3 (enqueue) -> Stage 4 (execute+decide) cleanly!
-            if ai_cycle_status == "critiqued" and not (store.is_paused() or store.is_draining()):
-                rev_done = run_research_cycle(
-                    store, eff_cfg, client_rev,
-                    cycle_index=next_cidx, source_version="auto",
-                    steps=eff_steps, batch_size=eff_bs, eval_n=eval_n,
-                    seeds=eff_cfg.default_seeds, target_dim=dim, split=split,
-                    device_str=device_str, include_exposure=False,
-                    allow_simulated_devices=allow_simulated_devices,
-                )
-                ai_cycle_status = str(rev_done["status"])
-            bs_after = store.budget_summary(window_seconds=eff_budget.budget_window_seconds)
-            store.set_kv("review_state", {
-                "last_review_eval_count": int(store.count_experiments(include_fixtures=False, include_sealed=False).get("total", 0)),
-                "last_review_epoch": time.time(),
-                "last_review_committed_s": sum(float(v["committed_gpu_s"]) for v in bs_after.values()),
-            })
+                _ = rev_fut.result()
         else:
             pool_res = pool.drain_pending(kinds=("train_eval",))
 
-        # 5) Reconcile terminal status of ALL enqueued jobs in this round before reporting completion!
+        # 5) Reconcile terminal status of ALL enqueued jobs in this round before completing review or advancing watermark!
         rd_jobs = store.list_jobs(batch_id=f"explore_r{rd:03d}")
         rd_by_id = {j["job_id"]: j for j in rd_jobs}
         nonterminal_ids = [
@@ -1623,7 +1731,9 @@ def run_continuous_campaign(
 
         # 6) Optional checkpoint-based solo finalist re-timing (`c=1`, budgeted & settled in ledger!)
         solo_retimed_ids = _enqueue_and_run_solo_retime(rd, rd_jobs)
-        store.set_kv("last_reconciled_round", rd)
+
+        # 7) Complete (or consume) this round's exact review plan + atomically commit review_state & watermark!
+        ai_cycle_status = _service_and_commit_round_watermark(rd, round_review_plan, client_override=client_rev)
 
         completed_rounds.append({
             "round": rd,
