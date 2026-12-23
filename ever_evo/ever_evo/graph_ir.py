@@ -1136,17 +1136,20 @@ class InternalRegReadNodeV1(nn.Module):
         self.use_pub_bus = bool(use_pub_bus)
         self.bus_window = max(1, int(bus_window)) if self.use_pub_bus else 0
         self.bus_extra = (self.bus_window * REG_KEY_DIM * 2) if self.use_pub_bus else 0
-        # Balance hidden-query and causal W=4 public-bus streams at equal unit RMS (prevents ||h_in||^2=dim
-        # from drowning out ||bus||^2=8 by 16-64x when fused in a single unnormalized linear layer!).
+        # Balance hidden-query and causal W=4 public-bus streams at equal unit RMS in FP32, with a
+        # learnable `h_scale` (init 0.25 when public bus is enabled so early queries lock onto the
+        # causal W=4 token bus cleanly while allowing state-informed/multi-hop readers to grow freely).
         self.h_proj = nn.Linear(self.in_dim, self.out_dim, bias=True)
-        self.h_norm = nn.RMSNorm(self.out_dim)
+        self.h_norm = nn.RMSNorm(self.out_dim, eps=1e-5)
         if self.use_pub_bus:
             self.bus_proj = nn.Linear(self.bus_extra, self.out_dim, bias=True)
-            self.bus_norm = nn.RMSNorm(self.out_dim)
+            self.bus_norm = nn.RMSNorm(self.out_dim, eps=1e-5)
+            self.h_scale = nn.Parameter(torch.tensor(0.25))
         else:
             self.bus_proj = None
             self.bus_norm = None
-        self.in_norm = nn.RMSNorm(self.out_dim)
+            self.h_scale = None
+        self.in_norm = nn.RMSNorm(self.out_dim, eps=1e-5)
         self.reader = SparseRegisterReadV9(self.out_dim, self.out_dim, bound=bound)
 
     def _forward_read_precomp(self, x: torch.Tensor, precomp: tuple[Any, ...]) -> torch.Tensor:
@@ -1210,22 +1213,30 @@ class InternalRegReadNodeV1(nn.Module):
         stats_acc: dict[str, Any] | None = None,
         precomp_train_store: tuple[Any, ...] | None = None,
     ) -> torch.Tensor:
-        xh = self.h_norm(self.h_proj(h_in))
-        if self.use_pub_bus and self.bus_proj is not None and self.bus_norm is not None:
-            if pub_bus_t is None:
-                bus_f = torch.zeros((h_in.shape[0], self.bus_extra), device=h_in.device, dtype=h_in.dtype)
+        out_dt = h_in.dtype
+        # Execute query projection & fusion in full FP32 (matching Evo10HostedModel / SparseRegisterReadV9)
+        # so 16-dim unit-sphere cosine addressing never suffers bf16 7-bit mantissa quantization noise!
+        with torch.amp.autocast("cuda", enabled=False):
+            hf = h_in.float()
+            xh = self.h_norm(self.h_proj(hf))
+            if self.use_pub_bus and self.bus_proj is not None and self.bus_norm is not None:
+                if pub_bus_t is None:
+                    bus_f = torch.zeros((hf.shape[0], self.bus_extra), device=hf.device, dtype=torch.float32)
+                else:
+                    bus_f = pub_bus_t.float()
+                    if bus_f.shape[-1] < self.bus_extra:
+                        pad = torch.zeros((bus_f.shape[0], self.bus_extra - bus_f.shape[-1]), device=bus_f.device, dtype=torch.float32)
+                        bus_f = torch.cat((pad, bus_f), dim=-1)
+                xb = self.bus_norm(self.bus_proj(bus_f))
+                hs = self.h_scale.float() if self.h_scale is not None else 1.0
+                x = self.in_norm(xb + hs * xh)
             else:
-                bus_f = pub_bus_t.to(dtype=h_in.dtype)
-                if bus_f.shape[-1] < self.bus_extra:
-                    pad = torch.zeros((bus_f.shape[0], self.bus_extra - bus_f.shape[-1]), device=bus_f.device, dtype=bus_f.dtype)
-                    bus_f = torch.cat((pad, bus_f), dim=-1)
-            xb = self.bus_norm(self.bus_proj(bus_f))
-            x = self.in_norm(xb + xh)
-        else:
-            x = self.in_norm(xh)
-        if self.training and (not disable_reads) and (stats_acc is None) and (precomp_train_store is not None):
-            return self._forward_read_precomp(x, precomp_train_store)
-        return self.reader.forward_read(x, world_store=world_store, world_ids=world_ids, disable_reads=disable_reads, stats_acc=stats_acc)
+                x = self.in_norm(xh)
+            if self.training and (not disable_reads) and (stats_acc is None) and (precomp_train_store is not None):
+                y = self._forward_read_precomp(x, precomp_train_store)
+            else:
+                y = self.reader.forward_read(x, world_store=world_store, world_ids=world_ids, disable_reads=disable_reads, stats_acc=stats_acc)
+        return y.to(out_dt)
 
 
 class StateQueryGateNodeV1(nn.Module):
@@ -1263,7 +1274,7 @@ class StateQueryGateNodeV1(nn.Module):
         self.gate_proj = nn.Linear(g_in_dim, g_out_dim, bias=True)
         nn.init.normal_(self.gate_proj.weight, std=0.02)
         nn.init.constant_(self.gate_proj.bias, self.gate_bias_init)
-        self.norm: nn.Module | None = nn.RMSNorm(self.dim) if self.bound == "rmsnorm" else None
+        self.norm: nn.Module | None = nn.RMSNorm(self.dim, eps=1e-5) if self.bound == "rmsnorm" else None
 
     def forward(
         self,
@@ -2033,7 +2044,7 @@ def build_seed_blueprint_library(dim: int = 128) -> list[BlueprintSpec]:
             "exit_node": 1,
             "nodes": [
                 {"dim": d, "op": "reg_read", "bound": "rmsnorm", "init_mode": "zeros", "use_pub_bus": True},
-                {"dim": d, "op": "gated_add", "bound": "rmsnorm", "init_mode": "zeros"},
+                {"dim": d, "op": "gated_add", "bound": "tanh_clamp", "init_mode": "zeros"},
             ],
             "edges": [
                 {"src": 1, "dst": 0, "delay": 1, "etype": "linear", "port": 0},   # recurrent feedback steers next address!
@@ -2160,7 +2171,7 @@ def build_seed_blueprint_library(dim: int = 128) -> list[BlueprintSpec]:
                 {"dim": d, "op": "linear", "bound": "none", "init_mode": "zeros"},                    # 0: token/host query stem
                 {"dim": d, "op": "add", "bound": "rmsnorm", "init_mode": "zeros"},                    # 1: ungated tok + prev_state query fusion
                 {"dim": d, "op": "reg_read", "bound": "rmsnorm", "init_mode": "zeros", "use_pub_bus": True},  # 2: BSP register lookup
-                {"dim": d, "op": "gated_add", "bound": "rmsnorm", "init_mode": "zeros"},              # 3: persistent recurrent adapter state
+                {"dim": d, "op": "gated_add", "bound": "tanh_clamp", "init_mode": "zeros"},           # 3: persistent recurrent adapter state (tanh_clamp avoids RMSNorm(0)^T grad overflow on legacy rows!)
             ],
             "edges": [
                 {"src": 0, "dst": 1, "delay": 0, "etype": "direct", "port": 0},
@@ -2221,7 +2232,7 @@ def build_seed_blueprint_library(dim: int = 128) -> list[BlueprintSpec]:
                     "gate_mode": "vector", "gate_source": "both", "gate_bias_init": -2.0,
                 },
                 {"dim": d, "op": "reg_read", "bound": "rmsnorm", "init_mode": "zeros", "use_pub_bus": True},
-                {"dim": d, "op": "gated_add", "bound": "rmsnorm", "init_mode": "zeros"},
+                {"dim": d, "op": "gated_add", "bound": "tanh_clamp", "init_mode": "zeros"},
             ],
             "edges": [
                 {"src": 0, "dst": 1, "delay": 0, "etype": "direct", "port": 0},   # q_token path

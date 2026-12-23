@@ -202,7 +202,7 @@ def main() -> int:
                     "legacy": m.get("evo8_legacy_overall"),
                     "knowledge": m.get("knowledge_mean"),
                     "swap_both": sw.get("both_correct_frac"),
-                    "unch_acc": sw.get("unchanged_acc"),
+                    "unch_acc": sw.get("unchanged_acc_mean", sw.get("unchanged_acc")),
                     "unch_flip": sw.get("unchanged_incorrect_flip_rate"),
                     "hop1_cf": ex_h["hop1_cf_both"],
                     "hop2_cf": ex_h["hop2_cf_both"],

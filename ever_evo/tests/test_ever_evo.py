@@ -2819,6 +2819,22 @@ class EverEvoTests(unittest.TestCase):
                     if p1.grad is not None and p2.grad is not None
                 )
                 self.assertLess(max_gd, 2e-4)
+
+            # 6) Full-horizon T=64 mixed legacy/knowledge gradient stability across ALL 4 hosts x ALL 4 reader modes!
+            #    Guards against RMSNorm(0)^64 -> Inf*0 = NaN on legacy rows (world_id = -1) in recurrent/gated adapters!
+            toks_64 = torch.randint(0, 64, (4, 64), dtype=torch.long)
+            wids_64 = torch.tensor([0, -1, 0, -1], dtype=torch.long)
+            for hk in AVAILABLE_INTERNAL_HOSTS_V1:
+                for rm in ("default", "direct", "recurrent", "gated"):
+                    g_64 = make_internal_register_recurrent_host(hk, dim=64, reader_mode=rm)
+                    m_64 = CompiledEverEvoModel(g_64, seed=6101).train()
+                    l_64 = m_64.forward_logits(toks_64, world_store=ws_cpu, world_ids=wids_64, force_fp32=True)
+                    l_64.sum().backward()
+                    nan_p = [
+                        n for n, p in m_64.named_parameters()
+                        if p.grad is not None and not bool(torch.isfinite(p.grad).all().item())
+                    ]
+                    self.assertEqual(nan_p, [], msg=f"NaN grad at T=64 on {hk}/{rm}: {nan_p[:5]}")
         finally:
             shutil.rmtree(td, ignore_errors=True)
 

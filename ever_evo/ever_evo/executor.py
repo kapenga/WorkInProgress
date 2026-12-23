@@ -365,7 +365,13 @@ def run_ever_evo_trial(
     net = CompiledEverEvoModel(graph, seed=int(seed)).to(device)
     params = [p for p in net.parameters() if p.requires_grad]
     tot_params = int(sum(p.numel() for p in net.parameters()))
-    opt = torch.optim.AdamW(params, lr=lr_peak, weight_decay=0.01)
+    opt = torch.optim.AdamW(
+        params,
+        lr=lr_peak,
+        betas=(0.9, 0.98),
+        weight_decay=0.01,
+        fused=(device.type == "cuda"),
+    )
 
     B = int(batches_cpu.shape[1])
     T = int(batches_cpu.shape[2])
