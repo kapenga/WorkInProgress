@@ -283,18 +283,18 @@ def import_evo10_dev_archive(
                 continue
             if not isinstance(row, dict):
                 continue
-            if bool(row.get("final", False)) or str(row.get("split", "")).lower() == "test":
+            if bool(row.get("final", False)) or str(row.get("split") or "").lower() == "test":
                 skipped_sealed += 1
                 continue
-            host_id = str(row.get("host_id", ""))
-            mode = str(row.get("mode", ""))
-            iface_id = str(row.get("interface_id", mode))
-            seed = int(row.get("seed", 0))
-            split = str(row.get("split", "dev"))
-            steps = int(row.get("steps", cfg.get("steps", 1800)))
+            host_id = str(row.get("host_id") or "")
+            mode = str(row.get("mode") or "")
+            iface_id = str(row.get("interface_id") or mode)
+            seed = int(row.get("seed") if row.get("seed") is not None else 0)
+            split = str(row.get("split") or "dev")
+            steps = int(row.get("steps") if row.get("steps") is not None else (cfg.get("steps") or 1800))
             arch_id = f"{host_id}__{mode}__{iface_id}"
             row_key = f"evo10:{arch_id}:st{steps}:s{seed}:{split}"
-            exp_id = f"evo10:{row.get('job_id', arch_id)}"
+            exp_id = f"evo10:{row.get('job_id') or arch_id}"
             stable = bool(row.get("stable", False))
             if not stable:
                 unstable_cnt += 1
@@ -304,17 +304,17 @@ def import_evo10_dev_archive(
             canon_hash = canonical_sha256({"host_id": host_id, "mode": mode, "interface": iface})
             protocol = {
                 "source_evo_version": "evo10",
-                "arena_version": str(row.get("arena_version") or cfg.get("arena_version", "evo10_nmlabs_register_interface_v2")),
-                "arena_mix": str(row.get("arena_mix") or cfg.get("arena_mix", "v5_reasoning")),
+                "arena_version": str(row.get("arena_version") or cfg.get("arena_version") or "evo10_nmlabs_register_interface_v2"),
+                "arena_mix": str(row.get("arena_mix") or cfg.get("arena_mix") or "v5_reasoning"),
                 "split": split,
                 "steps": steps,
-                "steps_done": int(row.get("steps_done", 0)),
-                "batch_size": int(cfg.get("batch_size", 128)),
-                "planned_dev_seeds": list(cfg.get("seeds", [4201, 4202])),
-                "train_precision": str(row.get("train_precision", "unknown")),
-                "eval_precision": str(row.get("eval_precision", "unknown")),
+                "steps_done": int(row.get("steps_done") or 0),
+                "batch_size": int(cfg.get("batch_size") or 128),
+                "planned_dev_seeds": list(cfg.get("seeds") or [4201, 4202]),
+                "train_precision": str(row.get("train_precision") or "unknown"),
+                "eval_precision": str(row.get("eval_precision") or "unknown"),
                 "allow_tf32": bool(row.get("allow_tf32", False)),
-                "device": str(row.get("device", "unknown")),
+                "device": str(row.get("device") or "unknown"),
                 "has_external_register": mode in ("learned_access", "pos_ctrl"),
                 "access_disabled": mode == "access_disabled",
             }
@@ -355,9 +355,9 @@ def import_evo10_dev_archive(
                 "rung": 2,
                 "seed": seed,
                 "stable": stable,
-                "quarantined": bool(row.get("failure_kind", "").startswith("worker_")),
+                "quarantined": bool(str(row.get("failure_kind") or "").startswith("worker_")),
                 "abort_reason": str(row.get("abort_reason") or ""),
-                "origin": str(row.get("origin", sub)),
+                "origin": str(row.get("origin") or sub),
                 "stage": sub,
                 "gen": int(row.get("gen", 0) or 0),
                 "anatomy_class": f"evo10_{host_id}",

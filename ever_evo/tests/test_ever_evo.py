@@ -2514,6 +2514,8 @@ class EverEvoTests(unittest.TestCase):
                     "interface_id": gene.canonical_key,
                     "split": "dev",
                     "stable": stable,
+                    "failure_kind": None,
+                    "abort_reason": None,
                     "seed": seed,
                     "steps": 1800,
                     "train_precision": train_precision,
