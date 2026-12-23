@@ -874,7 +874,7 @@ class LiveDeepSeekClient:
         # without clobbering specialized Scout/Post-Mortem/Tournament schemas!
         enriched = dict(user_payload)
         has_custom_schema = any(
-            k in enriched for k in ("scout_schema", "postmortem_schema", "tournament_critic_schema")
+            k in enriched for k in ("scout_schema", "postmortem_schema", "tournament_critic_schema", "r0_promoter_schema")
         )
         if not has_custom_schema:
             if "proposal_to_critique" in enriched:
@@ -2027,3 +2027,99 @@ def run_experiment_postmortem(
         tokens_used=tot_toks,
     )
     return {"status": "recorded" if ok else "already_recorded", "lesson_id": lesson_id, "tokens": tot_toks, "model_id": mid}
+
+
+R0_PROMOTER_SYSTEM_PROMPT = (
+    "You are the Rung-0 Alien Promoter at NM Labs. You inspect fast-screened Rung-0 candidate equations and "
+    "early loss/slope signals to nominate up to max_promote genuinely UNCONVENTIONAL / alien organisms for "
+    "FULL Rung-2 evaluation (1800 steps + full multi-axis + counterfactual review). Do NOT promote standard "
+    "conventional GRU/SiLU baselines (unbiased scalar selection already promotes them). Only organisms that "
+    "subsequently pass FULL Rung-2 evaluation may enter the mechanism_vault. Never invent candidate_ids; "
+    "return empty promote_ids=[] if nothing unusual stands out. Return ONLY JSON."
+)
+
+R0_PROMOTER_SCHEMA_V1: dict[str, Any] = {
+    "required_keys": ["promote_ids", "rationale_by_id"],
+    "max_promote": 2,
+    "constraints": [
+        "promote_ids must be a list of exact candidate_id strings from r0_candidates (NEVER invent!).",
+        "Prefer compact, non-GRU, unusual-op (complex_mul, min, max, cos, einstein, state_query_gate), or steep-slope alien candidates.",
+    ],
+}
+
+
+def run_r0_scout_promoter(
+    client: Any,
+    r0_candidates: list[dict[str, Any]],
+    *,
+    max_promote: int = 2,
+    timeout_seconds: float | None = 60.0,
+) -> dict[str, Any]:
+    """Ask DeepSeek on free GPUs 0-3 which fast-screened R0 alien candidates deserve FULL Rung-2 review!
+
+    Strict anti-conventionality & epistemic guards:
+      - Deterministically filters out `is_conventional_gru_organism(...) == True` before AND after LLM selection.
+      - NEVER writes unreviewed R0 organisms into `mechanism_vault` (Vault storage strictly requires Full R2!).
+      - 100% non-blocking on endpoint outage (returns `promote_ids=[]` cleanly).
+    """
+    elig: dict[str, dict[str, Any]] = {}
+    compact_cands: list[dict[str, Any]] = []
+    for c in r0_candidates:
+        cid = str(c.get("candidate_id") or c.get("exp_id") or "").strip()
+        if not cid:
+            continue
+        g = c.get("genome") or {}
+        st_f = int(c.get("state_floats", 0) or 0)
+        bt = float(c["bytes_read_per_tok"]) if c.get("bytes_read_per_tok") is not None else None
+        if is_conventional_gru_organism(g, state_floats=st_f, bytes_per_tok=bt):
+            continue
+        elig[cid] = c
+        compact_cands.append({
+            "candidate_id": cid,
+            "canonical_hash": str(c.get("canonical_hash") or ""),
+            "origin": str(c.get("origin") or ""),
+            "r0_final_loss": c.get("final_loss"),
+            "r0_loss_slope": c.get("loss_slope"),
+            "r0_swap_est": c.get("swap_both"),
+            "parameters": int(c.get("parameters", 0) or 0),
+            "state_floats": st_f,
+            "equations": _format_genome_equations(g),
+        })
+    if not compact_cands:
+        return {"status": "skipped_no_alien_r0_candidates", "promote_ids": [], "tokens": 0}
+
+    payload = {
+        "r0_promoter_schema": {**R0_PROMOTER_SCHEMA_V1, "max_promote": int(max_promote)},
+        "r0_candidates": compact_cands[:12],
+    }
+    try:
+        if isinstance(client, LiveDeepSeekClient):
+            resp, usage = client.chat_json(R0_PROMOTER_SYSTEM_PROMPT, payload, max_tokens=2048, timeout=timeout_seconds)
+        else:
+            resp, usage = client.chat_json(R0_PROMOTER_SYSTEM_PROMPT, payload, max_tokens=2048)
+    except (EndpointUnavailableError, MalformedResearcherResponseError, Exception) as exc:
+        return {
+            "status": "deferred",
+            "promote_ids": [],
+            "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+            "tokens": 0,
+        }
+
+    raw_ids = resp.get("promote_ids") if isinstance(resp, dict) else []
+    if not isinstance(raw_ids, list):
+        raw_ids = []
+    valid_ids: list[str] = []
+    for rid in raw_ids:
+        s = str(rid).strip()
+        if s in elig and s not in valid_ids:
+            valid_ids.append(s)
+        if len(valid_ids) >= max(1, int(max_promote)):
+            break
+    rationale = resp.get("rationale_by_id") if isinstance(resp, dict) and isinstance(resp.get("rationale_by_id"), dict) else {}
+    return {
+        "status": "completed",
+        "promote_ids": valid_ids,
+        "rationale_by_id": {k: str(rationale.get(k, ""))[:240] for k in valid_ids},
+        "tokens": int((usage or {}).get("total_tokens", 0) or 0),
+        "model_id": str((usage or {}).get("model_id") or getattr(client, "model_id", "") or "local_deepseek"),
+    }

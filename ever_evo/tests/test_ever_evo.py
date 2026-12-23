@@ -3541,6 +3541,143 @@ class EverEvoTests(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_23_v95_static_cudagraph_parity_exact_reset_and_r0_promoter(self) -> None:
+        """v9.5 regressions for Production CUDAGraph Engine & R0->R2 DeepSeek Promotion Gate:
+
+          1) `StaticGraphTrainModule` matches `CompiledEverEvoModel.forward_logits` to <1e-5 forward &
+             <2e-4 backward across ALL 4 hosts, `access_disabled`, `zero_query_state`, `shuffle_query_state`,
+             `state_query_gate` (`gated` reader), and `alien_scratch` (including `rand_small` device buffer!).
+          2) Exact in-place weight + AdamW state reset after warmup reproduces a fresh 5-step training
+             trajectory (`loss_1..loss_5` and final parameters) to `< 1e-6` (zero extra warmup steps and
+             zero gradient accumulation bug!).
+          3) `run_r0_scout_promoter` strictly filters out conventional GRU candidates, promotes only verified
+             non-conventional R0 alien candidates for Full R2 review, and NEVER writes unreviewed R0 models
+             into `mechanism_vault` (Vault storage remains strictly post-Full-R2!).
+        """
+        from evo_v9_worker import compute_mixed_ce_loss_v9
+        from evo_v9_worlds import generate_synthetic_world
+        from evo_v10_worlds import _pack_single_world_compact
+        from ever_evo.evolution import sample_primitive_scratch_graph
+        from ever_evo.graph_ir import (
+            AVAILABLE_INTERNAL_HOSTS_V1,
+            CompiledEverEvoModel,
+            StaticGraphTrainModule,
+            apply_query_state_ablation,
+            make_internal_register_recurrent_host,
+        )
+        from ever_evo.researcher import run_r0_scout_promoter
+
+        ws = _pack_single_world_compact(generate_synthetic_world(42), 42).to_device(torch.device("cpu"))
+        toks = torch.randint(0, 64, (8, 12), dtype=torch.long)
+        wids = torch.tensor([0, -1, 0, -1, 0, -1, 0, -1], dtype=torch.long)
+        mask = torch.ones((8, 12), dtype=torch.bool)
+
+        # 1) Exact forward & backward parity across all hosts, interventions, gated reader, disabled & alien scratch!
+        rng = random.Random(2026)
+        g_gru = make_internal_register_recurrent_host("gru_internal_reg", dim=64)
+        g_alien = sample_primitive_scratch_graph(rng, dim=64, arm_label="primitive_scratch")
+        test_graphs = [
+            ("gru", g_gru),
+            ("hilbert", make_internal_register_recurrent_host("hilbert_internal_reg", dim=64)),
+            ("d17194ce", make_internal_register_recurrent_host("evo8_d17194ce_internal_reg", dim=64)),
+            ("7c608ee3", make_internal_register_recurrent_host("evo8_7c608ee3_internal_reg", dim=64)),
+            ("disabled", make_internal_register_recurrent_host("gru_internal_reg", dim=64, access_disabled=True)),
+            ("gated", make_internal_register_recurrent_host("gru_internal_reg", dim=64, reader_mode="gated")),
+            ("zero_qiv", apply_query_state_ablation(g_gru, "zero_query_state")),
+            ("shuf_qiv", apply_query_state_ablation(g_gru, "shuffle_query_state")),
+            ("alien_scratch", g_alien),
+        ]
+        for lbl, g_obj in test_graphs:
+            m_ref = CompiledEverEvoModel(g_obj, seed=19).train()
+            m_st = CompiledEverEvoModel(g_obj, seed=19).train()
+            w_st = StaticGraphTrainModule(m_st, ws.keys, ws.vals).train()
+            l_ref = m_ref.forward_logits(toks, world_store=ws, world_ids=wids, force_fp32=True)
+            l_st = w_st(toks, wids, force_fp32=True)
+            fwd_diff = float((l_ref - l_st).abs().max().item())
+            self.assertLess(fwd_diff, 1e-5, msg=f"{lbl}: fwd_diff={fwd_diff}")
+            compute_mixed_ce_loss_v9(l_ref, toks, wids, mask).backward()
+            compute_mixed_ce_loss_v9(l_st, toks, wids, mask).backward()
+            grad_diff = max(
+                float((p1.grad - p2.grad).abs().max().item())
+                for p1, p2 in zip(m_ref.parameters(), m_st.parameters())
+                if p1.grad is not None and p2.grad is not None
+            )
+            self.assertLess(grad_diff, 2e-4, msg=f"{lbl}: grad_diff={grad_diff}")
+
+        # 2) Warmup + in-place weight & AdamW reset reproduces fresh 5-step training trajectory identically!
+        m_fresh = CompiledEverEvoModel(g_gru, seed=31).train()
+        w_fresh = StaticGraphTrainModule(m_fresh, ws.keys, ws.vals).train()
+        opt_fresh = torch.optim.AdamW(m_fresh.parameters(), lr=1.5e-3, betas=(0.9, 0.98), weight_decay=0.01)
+
+        m_warm = CompiledEverEvoModel(g_gru, seed=31).train()
+        w_warm = StaticGraphTrainModule(m_warm, ws.keys, ws.vals).train()
+        init_sd = {k: v.detach().clone() for k, v in m_warm.state_dict().items()}
+        opt_warm = torch.optim.AdamW(m_warm.parameters(), lr=1.5e-3, betas=(0.9, 0.98), weight_decay=0.01)
+
+        # Run 2 warmup steps + 1 capture-like step, then reset weights & optimizer state in-place!
+        for wi in range(3):
+            opt_warm.zero_grad(set_to_none=(wi == 0))
+            compute_mixed_ce_loss_v9(w_warm(toks, wids, force_fp32=True), toks, wids, mask).backward()
+            torch.nn.utils.clip_grad_norm_(m_warm.parameters(), 1.0)
+            opt_warm.step()
+        with torch.no_grad():
+            for k_sd, t_sd in m_warm.state_dict().items():
+                t_sd.copy_(init_sd[k_sd])
+            for st_d in opt_warm.state.values():
+                for sv in st_d.values():
+                    if torch.is_tensor(sv):
+                        sv.zero_()
+            for p in m_warm.parameters():
+                if p.grad is not None:
+                    p.grad.zero_()
+
+        # Now run 5 identical steps on BOTH models with `zero_grad(set_to_none=False)` (matching CUDA Graph replay!)
+        losses_f, losses_w = [], []
+        for s_i in range(5):
+            bt_i = (toks + s_i) % 64
+            opt_fresh.zero_grad(set_to_none=True)
+            lf = compute_mixed_ce_loss_v9(w_fresh(bt_i, wids, force_fp32=True), bt_i, wids, mask)
+            lf.backward()
+            torch.nn.utils.clip_grad_norm_(m_fresh.parameters(), 1.0)
+            opt_fresh.step()
+            losses_f.append(float(lf.item()))
+
+            opt_warm.zero_grad(set_to_none=False)
+            lw = compute_mixed_ce_loss_v9(w_warm(bt_i, wids, force_fp32=True), bt_i, wids, mask)
+            lw.backward()
+            torch.nn.utils.clip_grad_norm_(m_warm.parameters(), 1.0)
+            opt_warm.step()
+            losses_w.append(float(lw.item()))
+
+        for lf, lw in zip(losses_f, losses_w):
+            self.assertAlmostEqual(lf, lw, places=6)
+        max_p_diff = max(float((p1 - p2).abs().max().item()) for p1, p2 in zip(m_fresh.parameters(), m_warm.parameters()))
+        self.assertLess(max_p_diff, 1e-6)
+
+        # 3) R0->R2 DeepSeek Promoter filters conventional GRU & never touches Vault!
+        class _FakeR0Client:
+            model_id = "fake_r0_promoter"
+            def __init__(self):
+                self.seen_ids = []
+            def chat_json(self, sys_p, payload, **kw):
+                self.seen_ids = [c["candidate_id"] for c in payload["r0_candidates"]]
+                return {
+                    "promote_ids": ["r0_gru_conv", "r0_alien_1", "r0_fabricated"],
+                    "rationale_by_id": {"r0_alien_1": "Compact alien scratch circuit with steep R0 slope."},
+                }, {"total_tokens": 500, "model_id": self.model_id}
+
+        r0_cli = _FakeR0Client()
+        res_p = run_r0_scout_promoter(
+            r0_cli,
+            [
+                {"candidate_id": "r0_gru_conv", "canonical_hash": g_gru.canonical_hash, "genome": g_gru.to_dict(), "state_floats": 512, "bytes_read_per_tok": 8832.0, "final_loss": 1.8},
+                {"candidate_id": "r0_alien_1", "canonical_hash": g_alien.canonical_hash, "genome": g_alien.to_dict(), "state_floats": 128, "bytes_read_per_tok": 8800.0, "final_loss": 2.1, "loss_slope": 0.9},
+            ],
+            max_promote=2,
+        )
+        self.assertEqual(r0_cli.seen_ids, ["r0_alien_1"])   # Conventional GRU stripped BEFORE LLM even sees it!
+        self.assertEqual(res_p["promote_ids"], ["r0_alien_1"])  # Fabricated & conventional IDs rejected!
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

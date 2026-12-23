@@ -1376,7 +1376,7 @@ def run_continuous_campaign(
     eff_max_conf = (
         max(0, int(confirmations_per_round))
         if confirmations_per_round is not None
-        else max(1, min(3, round_target_jobs // 5))
+        else max(1, min(6, round_target_jobs // 5))
     )
     prof_key = f"{str(device_str).split(':')[0]}_d{int(dim)}_b{eff_bs}"
 

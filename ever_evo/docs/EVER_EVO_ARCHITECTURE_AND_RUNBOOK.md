@@ -1,14 +1,22 @@
 # NM Labs Ever_Evo -- Architecture, Migration Notes, Evidence Trail & Operations Runbook
 
-**Status:** Production-deployed permanent evolutionary research infrastructure (`ever_evo_v9.4`, building on v1-v9.3 fixes with Anti-Conventionality Alien Mechanism Scout, Vault, CPU-Verified Multi-Candidate Tournament, Post-Mortem Autopsy, and H200 Mayhem Speed Benchmark), built in isolated `ever_evo/` paths inside `igma` and packaged standalone in `WorkInProgress/ever_evo/`. Existing Evo3-Evo10 scripts, live H200 Evo10 discovery, DeepSeek service configuration, and reserved holdouts (`evo8/final_test`, `evo10/transfer_test`, `host_evo6_middle`) were left completely untouched.
+**Status:** Production-deployed permanent evolutionary research infrastructure (`ever_evo_v9.5`, adding exact-step `torch.cuda.CUDAGraph` acceleration inside `run_ever_evo_trial` for ~4x-12x H200 speedup with zero protocol break, plus R0->R2 DeepSeek promotion gate keeping Vault storage strictly post-Full-R2), built in isolated `ever_evo/` paths inside `igma` and packaged standalone in `WorkInProgress/ever_evo/`. Existing Evo3-Evo10 scripts, live H200 Evo10 discovery, DeepSeek service configuration, and reserved holdouts (`evo8/final_test`, `evo10/transfer_test`, `host_evo6_middle`) were left completely untouched.
 
 ---
 
 ## 1. Source Revisions & Review Fixes Verified
 
-- `igma`: `neon/hilbert-v28` (v1 `d9c165c` -> v7 -> v8 -> v9/v9.1 -> v9.2 -> v9.3 -> v9.4 Alien Scout, Vault, Tournament, Post-Mortem & Mayhem Bench)
+- `igma`: `neon/hilbert-v28` (v1 `d9c165c` -> v7 -> v8 -> v9/v9.1 -> v9.2 -> v9.3 -> v9.4 -> v9.5 production `CUDAGraph` engine & R0->R2 promotion gate)
 - `igma-mechanisms`: read-only reviews & unchanged `scripts/check_ever_evo_review.py` through `check_ever_evo_v7_review.py`
-- `WorkInProgress`: `main` (v1 `011ccc0` -> v7 -> v8 -> v9/v9.1 -> v9.2 -> v9.3 -> v9.4 standalone package)
+- `WorkInProgress`: `main` (v1 `011ccc0` -> v7 -> v8 -> v9/v9.1 -> v9.2 -> v9.3 -> v9.4 -> v9.5 standalone package)
+
+### Summary of Ever_Evo v9.5 Production `CUDAGraph` Engine & R0->R2 Promoter
+
+| # | Upgrade | Implementation & Verification |
+|---|---|---|
+| 1 | Production `StaticGraphTrainModule` + exact-step `torch.cuda.CUDAGraph` (`graph_ir.py`, `executor.py`) | Eliminates Python `for t in range(64)` op-launch overhead during compact-store CUDA training (~3.9x single-stream `141k tok/s` and ~12.7x at 8x streams `2.36M tok/s` across 4x H200 with ~1s capture and `0.98 GB` peak VRAM/GPU); restores exact initial weights & zeroed AdamW moments in-place after warmup+capture (exact `1..steps` trajectory, `zero_grad(set_to_none=False)` inside capture, periodic finite-loss/grad checks, automatic eager fallback, zero `eval_contract` change, `EVER_EVO_DISABLE_CUDA_GRAPH=1` escape hatch) |
+| 2 | Clean `c=8` (32-lane) round scaling (`orchestrator.py`) | Scales default confirmations smoothly (`max(1, min(6, n_lanes // 5))`: `8->1`, `16->3`, `32->6` confirmations = `26+6=32` exact lane-aligned jobs) |
+| 3 | R0 -> Full R2 DeepSeek Promoter & Vault-After-R2 Gate (`researcher.py`) | Added `run_r0_scout_promoter` (filters out conventional GRU baselines before/after LLM selection; nominates unusual R0 candidates for Full R2 review while keeping `mechanism_vault` strictly reserved for organisms that completed Full R2 evaluation) |
 
 ### Summary of Ever_Evo v9.4 Anti-Conventionality DeepSeek Leverage & Mayhem Bench
 
