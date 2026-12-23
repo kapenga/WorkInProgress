@@ -155,11 +155,14 @@ CRITIC_SCHEMA_V2: dict[str, Any] = {
     "verdicts": ["approve", "revise", "reject", "abstain"],
     "scheduler_execution_contract": SCHEDULER_EXECUTION_CONTRACT_V2,
     "decision_rubric": (
-        "Return verdict='approve' when the blueprint is structurally valid/minimal, cites ONLY real resolvable_exp_ids, "
-        "acknowledges ancestry/capacity confounders honestly, targets an unrelated host, and defines a clear falsification "
-        "criterion testable by scheduler_execution_contract (note: observational confounders in historical data are expected "
-        "and are the REASON to run a matched transplant, not a reason to block a valid transplant!). Return 'revise' ONLY "
-        "for fixable wiring/citation/protocol mismatches; return 'reject' for fabricated/defective/duplicate proposals. Keep concise."
+        "Return verdict='approve' when: (a) for propose_blueprint/request_experiment, the blueprint is structurally valid/minimal, "
+        "cites ONLY real resolvable_exp_ids, acknowledges ancestry/capacity confounders honestly, targets an unrelated host, and "
+        "defines a clear falsification criterion testable by scheduler_execution_contract; OR (b) for request_ablation, "
+        "ablation_kind is in ('disable_reads', 'bypass_node', 'zero_query_state', 'shuffle_query_state') (no blueprint dict needed), "
+        "cites ONLY real resolvable_exp_ids, targets a valid allowed_host, and defines a clear causal falsification criterion. "
+        "(Note: observational confounders in historical data are expected and are the REASON to run a matched transplant or causal "
+        "ablation, not a reason to block a valid test!) Return 'revise' ONLY on revision_index==0 for fixable wiring/citation/protocol "
+        "mismatches; on revision_index>=1, commit decisively to 'approve' or 'reject' rather than returning 'revise' again. Keep concise."
     ),
 }
 

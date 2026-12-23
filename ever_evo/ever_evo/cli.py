@@ -111,6 +111,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--concurrency", type=int, default=None, help="Override calibrated concurrent_jobs_per_gpu")
     p_run.add_argument("--rounds", type=int, default=0, help="0 = continuous persistent scheduler until drain/pause/budget; >0 = bounded rounds")
     p_run.add_argument("--proposals-per-round", type=int, default=None)
+    p_run.add_argument("--confirmations-per-round", type=int, default=None, help="Override multi-seed confirmation slots per round (default auto-scales to 3 on 16 lanes, 1 on 8 lanes)")
     p_run.add_argument("--steps", type=int, default=1800)
     p_run.add_argument("--batch-size", type=int, default=128)
     p_run.add_argument("--eval-n", type=int, default=32)
@@ -248,6 +249,7 @@ def main(argv: list[str] | None = None) -> int:
             steps=args.steps, batch_size=args.batch_size, eval_n=args.eval_n, dim=args.dim, split=args.split,
             enable_ai_review=(not args.no_ai_review),
             proposals_per_round=args.proposals_per_round,
+            confirmations_per_round=args.confirmations_per_round,
         )
         print(json.dumps(res, indent=2))
         return 0

@@ -1221,6 +1221,7 @@ def run_continuous_campaign(
     enable_ai_review: bool = True,
     force_review_every_round: bool = False,
     proposals_per_round: int | None = None,
+    confirmations_per_round: int | None = None,
     allow_simulated_devices: bool = False,
     use_subprocesses: bool | None = None,
 ) -> dict[str, Any]:
@@ -1268,7 +1269,12 @@ def run_continuous_campaign(
         allow_simulated_devices=allow_simulated_devices,
         use_subprocesses=use_subprocesses,
     )
-    eff_n_props = int(proposals_per_round) if proposals_per_round is not None else max(4, len(pool.slots))
+    round_target_jobs = max(4, len(pool.slots))
+    eff_max_conf = (
+        max(0, int(confirmations_per_round))
+        if confirmations_per_round is not None
+        else max(1, min(3, round_target_jobs // 5))
+    )
     prof_key = f"{str(device_str).split(':')[0]}_d{int(dim)}_b{eff_bs}"
 
     # Initialize review baseline clock if first run
@@ -1524,19 +1530,86 @@ def run_continuous_campaign(
             store, policy=eff_cfg.campaign, eligible_for_breeding_only=True, target_protocol_fingerprint=target_pf
         )
         confirm_cursor = int(store.get_kv("confirm_niche_cursor", 0) or 0)
-        confirm_cands = select_multiseed_confirmation_candidates(
-            archive, target_seeds=eff_cfg.default_seeds, max_promote=1,
-            store=store, arena_mix=eff_cfg.arena_mix, default_seed_offset=seed_off,
-            start_cursor=confirm_cursor,
+        confirm_cands = (
+            select_multiseed_confirmation_candidates(
+                archive, target_seeds=eff_cfg.default_seeds, max_promote=eff_max_conf,
+                store=store, arena_mix=eff_cfg.arena_mix, default_seed_offset=seed_off,
+                start_cursor=confirm_cursor,
+            )
+            if eff_max_conf > 0
+            else []
         )
 
+        # Build deduplicated confirmation jobs FIRST so lane-aligned rounds size new proposals to
+        # `round_target_jobs - len(confirm_jobs)` (e.g. 13 new + 3 confirm = 16 exact jobs on 16 lanes,
+        # eliminating the 17th-job single-lane tail straggler wave!).
+        want_ckpt = bool(eff_cfg.hardware.retime_finalists_solo and (ex.run_ever_evo_trial is ex._REAL_TRIAL_FN_EXEC))
+        confirm_jobs: list[dict[str, Any]] = []
+        confirm_charges: list[dict[str, Any]] = []
+        for c_idx, cc in enumerate(confirm_cands):
+            ent = cc["entry"]
+            c_proto = cc.get("protocol") or {}
+            c_steps = int(c_proto.get("steps") or eff_steps)
+            c_bs = int(c_proto.get("batch_size") or eff_bs)
+            c_eval_n = int(c_proto.get("eval_n") or eval_n)
+            c_split = str(c_proto.get("split") or split)
+            c_mix = str(c_proto.get("arena_mix") or eff_cfg.arena_mix)
+            c_soff = int(c_proto.get("seed_offset") or seed_off)
+            for msd in cc["missing_seeds"][:1]:
+                jid = f"cfm_r{rd:03d}_{c_idx}_{ent['canonical_hash'][:8]}_s{msd}"
+                ev_sig = compute_eval_contract_sha256(
+                    ent["canonical_hash"],
+                    seed=int(msd), steps=c_steps, batch_size=c_bs, eval_n=c_eval_n,
+                    split=c_split, seed_offset=c_soff, arena_mix=c_mix,
+                )
+                if store.has_eval_signature(ev_sig, include_failed=True):
+                    continue
+                confirm_charges.append({
+                    "charge_key": f"job:{jid}",
+                    "bucket": "validation",
+                    "reserved_gpu_s": est_job_s,
+                    "job_id": jid,
+                    "note": f"round {rd} multiseed confirm ({cc['niche']}) seed {msd}",
+                })
+                confirm_jobs.append({
+                    "job_id": jid,
+                    "bucket": "validation",
+                    "priority": 25,
+                    "eval_contract_sha256": ev_sig,
+                    "allow_duplicate_eval": False,
+                    "strategy": "multiseed_confirmation",
+                    "next_confirm_cursor": int(cc["next_cursor"]),
+                    "payload": {
+                        "exp_id": f"ee:{jid}",
+                        "host_id": ent["host_id"],
+                        "role": "multiseed_confirmation",
+                        "origin": f"confirm_r{rd}:{cc['niche']}",
+                        "stage": "confirmation",
+                        "gen": rd,
+                        "seed": int(msd),
+                        "steps": c_steps,
+                        "batch_size": c_bs,
+                        "eval_n": c_eval_n,
+                        "split": c_split,
+                        "arena_mix": c_mix,
+                        "seed_offset": c_soff,
+                        "save_checkpoint": bool(want_ckpt),
+                        "graph": ent["graph"].to_dict(),
+                    },
+                })
+
         # 3) Generate genuinely evolving proposals (avoid both stable AND known-unstable hashes!)
+        eff_n_props_rd = (
+            int(proposals_per_round)
+            if proposals_per_round is not None
+            else max(1, round_target_jobs - len(confirm_jobs))
+        )
         existing_hashes = (
             {e["canonical_hash"] for e in archive["entries"]}
             | {e["canonical_hash"] for e in archive.get("unstable_entries", [])}
         )
         props = build_evolution_proposals(
-            store, rng, dim=dim, n_proposals=eff_n_props, policy=eff_cfg.campaign,
+            store, rng, dim=dim, n_proposals=eff_n_props_rd, policy=eff_cfg.campaign,
             avoid_hashes=existing_hashes, host_offset=(rd - 1),
             target_protocol_fingerprint=target_pf,
         )
@@ -1544,7 +1617,6 @@ def run_continuous_campaign(
         # Build candidate round batch
         batch_jobs: list[dict[str, Any]] = []
         batch_charges: list[dict[str, Any]] = []
-        want_ckpt = bool(eff_cfg.hardware.retime_finalists_solo and (ex.run_ever_evo_trial is ex._REAL_TRIAL_FN_EXEC))
 
         for idx_p, prop in enumerate(props):
             g: EverEvoGraph = prop["graph"]
@@ -1591,58 +1663,8 @@ def run_continuous_campaign(
                 },
             })
 
-        # Add comparable multi-seed confirmation job(s) bound strictly to the candidate's OWN discovery protocol!
-        for c_idx, cc in enumerate(confirm_cands):
-            ent = cc["entry"]
-            c_proto = cc.get("protocol") or {}
-            c_steps = int(c_proto.get("steps") or eff_steps)
-            c_bs = int(c_proto.get("batch_size") or eff_bs)
-            c_eval_n = int(c_proto.get("eval_n") or eval_n)
-            c_split = str(c_proto.get("split") or split)
-            c_mix = str(c_proto.get("arena_mix") or eff_cfg.arena_mix)
-            c_soff = int(c_proto.get("seed_offset") or seed_off)
-            for msd in cc["missing_seeds"][:1]:
-                jid = f"cfm_r{rd:03d}_{c_idx}_{ent['canonical_hash'][:8]}_s{msd}"
-                ev_sig = compute_eval_contract_sha256(
-                    ent["canonical_hash"],
-                    seed=int(msd), steps=c_steps, batch_size=c_bs, eval_n=c_eval_n,
-                    split=c_split, seed_offset=c_soff, arena_mix=c_mix,
-                )
-                if store.has_eval_signature(ev_sig, include_failed=True):
-                    continue
-                batch_charges.append({
-                    "charge_key": f"job:{jid}",
-                    "bucket": "validation",
-                    "reserved_gpu_s": est_job_s,
-                    "job_id": jid,
-                    "note": f"round {rd} multiseed confirm ({cc['niche']}) seed {msd}",
-                })
-                batch_jobs.append({
-                    "job_id": jid,
-                    "bucket": "validation",
-                    "priority": 25,
-                    "eval_contract_sha256": ev_sig,
-                    "allow_duplicate_eval": False,
-                    "strategy": "multiseed_confirmation",
-                    "next_confirm_cursor": int(cc["next_cursor"]),
-                    "payload": {
-                        "exp_id": f"ee:{jid}",
-                        "host_id": ent["host_id"],
-                        "role": "multiseed_confirmation",
-                        "origin": f"confirm_r{rd}:{cc['niche']}",
-                        "stage": "confirmation",
-                        "gen": rd,
-                        "seed": int(msd),
-                        "steps": c_steps,
-                        "batch_size": c_bs,
-                        "eval_n": c_eval_n,
-                        "split": c_split,
-                        "arena_mix": c_mix,
-                        "seed_offset": c_soff,
-                        "save_checkpoint": bool(want_ckpt),
-                        "graph": ent["graph"].to_dict(),
-                    },
-                })
+        batch_charges.extend(confirm_charges)
+        batch_jobs.extend(confirm_jobs)
 
         # Select affordable subset within rolling budget (preserving >=15% exploration floor & 10% AI review room!)
         active_charges, active_jobs = _fit_affordable_round_batch(store, eff_budget, batch_charges, batch_jobs)

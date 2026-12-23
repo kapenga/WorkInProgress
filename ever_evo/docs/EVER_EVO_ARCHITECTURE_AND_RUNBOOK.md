@@ -1,14 +1,23 @@
 # NM Labs Ever_Evo -- Architecture, Migration Notes, Evidence Trail & Operations Runbook
 
-**Status:** Production-deployed permanent evolutionary research infrastructure (`ever_evo_v9.2`, building on v1-v9.1 fixes and Astra's live H200 DeepSeek recommendations), built in isolated `ever_evo/` paths inside `igma` and packaged standalone in `WorkInProgress/ever_evo/`. Existing Evo3-Evo10 scripts, live H200 Evo10 discovery, DeepSeek service configuration, and reserved holdouts (`evo8/final_test`, `evo10/transfer_test`, `host_evo6_middle`) were left completely untouched.
+**Status:** Production-deployed permanent evolutionary research infrastructure (`ever_evo_v9.3`, building on v1-v9.2 fixes and Astra's live H200 Round-12 recommendations), built in isolated `ever_evo/` paths inside `igma` and packaged standalone in `WorkInProgress/ever_evo/`. Existing Evo3-Evo10 scripts, live H200 Evo10 discovery, DeepSeek service configuration, and reserved holdouts (`evo8/final_test`, `evo10/transfer_test`, `host_evo6_middle`) were left completely untouched.
 
 ---
 
 ## 1. Source Revisions & Review Fixes Verified
 
-- `igma`: `neon/hilbert-v28` (v1 `d9c165c` -> v7 -> v8 -> v9/v9.1 -> v9.2 DeepSeek allowance, prompt deduplication & executable query-state ablations)
+- `igma`: `neon/hilbert-v28` (v1 `d9c165c` -> v7 -> v8 -> v9/v9.1 -> v9.2 -> v9.3 lane-aligned 13+3 rounds, pre-answer traffic & diversity telemetry)
 - `igma-mechanisms`: read-only reviews & unchanged `scripts/check_ever_evo_review.py` through `check_ever_evo_v7_review.py`
-- `WorkInProgress`: `main` (v1 `011ccc0` -> v7 -> v8 -> v9/v9.1 -> v9.2 standalone package)
+- `WorkInProgress`: `main` (v1 `011ccc0` -> v7 -> v8 -> v9/v9.1 -> v9.2 -> v9.3 standalone package)
+
+### Summary of Ever_Evo v9.3 Live-H200 Scheduling, Telemetry & Diversity Upgrades (Astra Round-12 Review)
+
+| # | Recommendation | Ever_Evo v9.3 Implementation & Verification |
+|---|---|---|
+| 1 | Eliminate the 17-job vs 16-lane single-straggler wave (`Avg Lanes = 9.05/16`) and speed up confirmation | Aligned default round batches cleanly to `len(pool.slots)` (`orchestrator.py`, `cli.py`, `start_ever_evo.sh`): auto-scales confirmations to `3` on 16 lanes (`13 new + 3 confirm = 16 exact jobs`), `2` on 12 lanes (`10+2`), and `1` on 8 lanes (`7+1`), filling remaining slots on Round 1 (`16+0=16`) with new proposals and rotating `confirm_niche_cursor` across 3 distinct niches/round (`--confirmations-per-round` / `CONFIRMATIONS_PER_ROUND` override supported) |
+| 2 | Distinguish genuine pre-answer selective skipping from post-answer padding skipping | Persisted `pre_answer_bytes_per_pos` and `post_answer_pad_bytes_per_pos` (already computed by `evaluate_knowledge_suite_v9`) into `metrics["reg_telemetry"]` (`executor.py`) and rendered `B/PreB` in `scripts/dashboard_ever_evo.py` |
+| 3 | Monitor premature family/founder convergence in Mission Control | Added `POPULATION DIVERSITY & FAMILY CONVERGENCE` section to `scripts/dashboard_ever_evo.py` reporting: (a) Top-20 & Confirmed effective independent founder count (`N_eff` inverse Simpson index + convergence warning), (b) component enrichment (Confirmed & Top-20 vs population), (c) best confirmed (`Sd>=2`) & 1-seed `Q` per recurrent component family (`gru`, `hilbert_delta`, `evo8_gated_bilinear`, `evo8_d17194ce`, `alien_scratch`), plus NM Labs `<1M` milestone tracker & DeepSeek paired delta summary |
+| 4 | Unblock Fresh-Context Critic approvals on valid `request_ablation` cycles (`cycle_004`) | Clarified `CRITIC_SCHEMA_V2["decision_rubric"]` (`researcher.py`) so valid `request_ablation` proposals (`disable_reads`, `bypass_node`, `zero_query_state`, `shuffle_query_state`) require no `blueprint` dict and `revision_index>=1` commits decisively to `approve` or `reject` |
 
 ### Summary of Ever_Evo v9.2 Live-H200 DeepSeek & Ablation Upgrades (Astra Recommendations)
 

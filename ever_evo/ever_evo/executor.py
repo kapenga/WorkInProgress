@@ -664,6 +664,8 @@ def run_ever_evo_trial(
             "reg_telemetry": {
                 "bytes_read_per_tok": float(k_tel.get("bytes_read_per_tok", 0.0)),
                 "reads_per_eval_pos": float(k_tel.get("reads_per_eval_pos", 0.0)),
+                "pre_answer_bytes_per_pos": float(k_tel.get("pre_answer_bytes_per_pos", 0.0)),
+                "post_answer_pad_bytes_per_pos": float(k_tel.get("post_answer_pad_bytes_per_pos", 0.0)),
             },
             **(
                 {"query_state_interventions": query_state_interventions}

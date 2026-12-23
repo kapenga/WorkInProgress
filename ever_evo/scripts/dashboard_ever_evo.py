@@ -170,7 +170,7 @@ def _load_snapshot(db_path: Path) -> dict[str, Any]:
             dict(r)
             for r in con.execute(
                 "SELECT exp_id, arch_id, canonical_hash, seed, stable, quarantined, abort_reason, "
-                "origin, stage, host_id, mode, genome_json, metrics_json, cost_json, created_utc "
+                "origin, stage, host_id, mode, root_founders_json, genome_json, metrics_json, cost_json, created_utc "
                 "FROM experiments WHERE source_version='ever_evo' AND is_fixture=0 AND is_sealed_holdout=0 "
                 "ORDER BY created_utc ASC, exp_id ASC"
             )
@@ -227,6 +227,150 @@ def _load_snapshot(db_path: Path) -> dict[str, Any]:
         con.close()
 
 
+def _extract_arch_features(genome: dict[str, Any], host_id: str) -> tuple[set[str], set[str]]:
+    """Extract (component_and_op_tags, recurrent_families) from a saved Ever_Evo genome dict."""
+    tags: set[str] = set()
+    families: set[str] = set()
+
+    def _walk(nodes_list: list[dict[str, Any]]) -> None:
+        for nd in nodes_list:
+            op = str(nd.get("op", ""))
+            if op == "component":
+                cid = str(nd.get("component_id") or "")
+                if "gru" in cid:
+                    tags.add("gru")
+                    families.add("gru")
+                if "hilbert_delta" in cid:
+                    tags.add("hilbert_delta")
+                    families.add("hilbert_delta")
+                if "gated_bilinear" in cid:
+                    tags.add("evo8_gated_bilinear")
+                    families.add("evo8_gated_bilinear")
+                if "d17194ce" in cid:
+                    tags.add("evo8_d17194ce")
+                    families.add("evo8_d17194ce")
+                if "minmax" in cid:
+                    tags.add("evo8_minmax")
+                if "direct_register_reader" in cid:
+                    tags.add("direct_rd")
+                if "recurrent_register_reader" in cid:
+                    tags.add("recurrent_rd")
+                if "gated_register_reader" in cid:
+                    tags.add("gated_rd")
+                cspec = nd.get("component_spec")
+                if isinstance(cspec, dict) and isinstance(cspec.get("nodes"), list):
+                    _walk(cspec["nodes"])
+            elif op not in ("input", "output", ""):
+                tags.add(op)
+                if op in ("min", "max"):
+                    tags.add("min_max")
+
+    _walk(genome.get("nodes") or [])
+    if not families:
+        if host_id == "gru_internal_reg":
+            families.add("gru")
+            tags.add("gru")
+        elif host_id == "hilbert_internal_reg":
+            families.add("hilbert_delta")
+            tags.add("hilbert_delta")
+        elif host_id == "evo8_7c608ee3_internal_reg":
+            families.add("evo8_gated_bilinear")
+            tags.add("evo8_gated_bilinear")
+        elif host_id == "evo8_d17194ce_internal_reg":
+            families.add("evo8_d17194ce")
+            tags.add("evo8_d17194ce")
+        else:
+            families.add("alien_scratch")
+    return tags, families
+
+
+def _compute_diversity_metrics(ee_archs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute Astra's 3 convergence diagnostics: Top-20 N_eff founders, component enrichment, per-family Q."""
+    def _founder_stats(subset: list[dict[str, Any]]) -> dict[str, Any]:
+        if not subset:
+            return {"n": 0, "unique_founders": 0, "effective_founders": 0.0, "top_founder": "-", "top_share": 0.0}
+        weights: dict[str, float] = defaultdict(float)
+        for it in subset:
+            fset = sorted({str(f) for f in (it.get("founders") or []) if str(f)}) or [str(it["hash"])[:12]]
+            w = 1.0 / float(len(fset))
+            for f in fset:
+                weights[f] += w
+        tot = sum(weights.values())
+        if tot <= 0.0:
+            return {"n": len(subset), "unique_founders": 0, "effective_founders": 0.0, "top_founder": "-", "top_share": 0.0}
+        probs = sorted(((f, v / tot) for f, v in weights.items()), key=lambda kv: (-kv[1], kv[0]))
+        hhi = sum(p * p for _, p in probs)
+        n_eff = (1.0 / hhi) if hhi > 0.0 else 0.0
+        return {
+            "n": len(subset),
+            "unique_founders": len(probs),
+            "effective_founders": round(n_eff, 2),
+            "top_founder": probs[0][0][:12],
+            "top_share": round(probs[0][1], 4),
+        }
+
+    top20 = sorted(ee_archs, key=lambda x: (-x["q"], -x["swap"], x["hash"]))[:20]
+    confirmed = [x for x in ee_archs if int(x["n_seeds"]) >= 2]
+
+    tracked_tags = (
+        "gru",
+        "hilbert_delta",
+        "evo8_gated_bilinear",
+        "evo8_d17194ce",
+        "silu",
+        "convex_lerp",
+        "complex_mul",
+        "state_query_gate",
+        "min_max",
+    )
+    n_pop = max(1, len(ee_archs))
+    n_t20 = max(1, len(top20))
+    n_cnf = len(confirmed)
+    enrichment: list[dict[str, Any]] = []
+    for tg in tracked_tags:
+        p_cnt = sum(1 for x in ee_archs if tg in x["tags"])
+        t_cnt = sum(1 for x in top20 if tg in x["tags"])
+        c_cnt = sum(1 for x in confirmed if tg in x["tags"])
+        if p_cnt == 0 and t_cnt == 0 and c_cnt == 0:
+            continue
+        p_rate = p_cnt / n_pop
+        t_rate = t_cnt / n_t20
+        c_rate = (c_cnt / n_cnf) if n_cnf > 0 else None
+        enrichment.append({
+            "tag": tg,
+            "pop_rate": p_rate,
+            "top20_rate": t_rate,
+            "conf_rate": c_rate,
+            "top20_ratio": (t_rate / p_rate) if p_rate > 0 else 0.0,
+            "conf_ratio": ((c_rate / p_rate) if (c_rate is not None and p_rate > 0) else None),
+        })
+    enrichment.sort(key=lambda x: (-(x["conf_rate"] if x["conf_rate"] is not None else x["top20_rate"]), -x["top20_ratio"], x["tag"]))
+
+    family_order = ("gru", "hilbert_delta", "evo8_gated_bilinear", "evo8_d17194ce", "alien_scratch")
+    by_family: list[dict[str, Any]] = []
+    for fam in family_order:
+        f_pop = [x for x in ee_archs if fam in x["families"]]
+        f_cnf = [x for x in f_pop if int(x["n_seeds"]) >= 2]
+        f_s1 = [x for x in f_pop if int(x["n_seeds"]) == 1]
+        best_c = max(f_cnf, key=lambda x: (x["q"], x["swap"])) if f_cnf else None
+        best_1 = max(f_s1, key=lambda x: (x["q"], x["swap"])) if f_s1 else None
+        by_family.append({
+            "family": fam,
+            "n_pop": len(f_pop),
+            "n_conf": len(f_cnf),
+            "best_conf": best_c,
+            "best_s1": best_1,
+        })
+
+    return {
+        "top20_founders": _founder_stats(top20),
+        "confirmed_founders": _founder_stats(confirmed),
+        "n_confirmed": n_cnf,
+        "enrichment": enrichment,
+        "by_family": by_family,
+    }
+
+
 def _aggregate_ee(ee_rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], Counter[str]]:
     by_hash: dict[str, list[dict[str, Any]]] = defaultdict(list)
     aborts: Counter[str] = Counter()
@@ -236,6 +380,7 @@ def _aggregate_ee(ee_rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
         m = json.loads(r["metrics_json"] or "{}")
         c = json.loads(r["cost_json"] or "{}")
         g = json.loads(r["genome_json"] or "{}")
+        rfs = json.loads(r.get("root_founders_json") or "[]")
         sw = m.get("world_swap_probe") or {}
         ex_h = extract_hop2_cf_scores(m.get("hop2_cf_probe"))
         rt = m.get("reg_telemetry") or {}
@@ -245,6 +390,7 @@ def _aggregate_ee(ee_rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
         if h1 is not None and h2 is not None and (h1 + h2) > 1e-9:
             hm = 2.0 * h1 * h2 / (h1 + h2)
             mh_bal = 0.7 * hm + 0.3 * (0.5 * (h1 + h2))
+        tags, families = _extract_arch_features(g, str(r.get("host_id") or ""))
         item = {
             "exp_id": r["exp_id"],
             "arch_id": r["arch_id"],
@@ -253,7 +399,11 @@ def _aggregate_ee(ee_rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
             "stable": bool(r["stable"]),
             "abort": str(r["abort_reason"] or ""),
             "origin": str(r["origin"] or ""),
+            "host_id": str(r.get("host_id") or ""),
             "mode": str(r["mode"] or ""),
+            "founders": [str(f) for f in rfs if str(f)] or [str(r["canonical_hash"])[:12]],
+            "tags": tags,
+            "families": families,
             "q": float(m["quality_q"]) if m.get("quality_q") is not None else None,
             "leg": float(m["evo8_legacy_overall"]) if m.get("evo8_legacy_overall") is not None else None,
             "know": float(m["knowledge_mean"]) if m.get("knowledge_mean") is not None else None,
@@ -264,6 +414,7 @@ def _aggregate_ee(ee_rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
             "h2": h2,
             "mh_bal": mh_bal,
             "btok": float(rt["bytes_read_per_tok"]) if rt.get("bytes_read_per_tok") is not None else None,
+            "pre_btok": float(rt["pre_answer_bytes_per_pos"]) if rt.get("pre_answer_bytes_per_pos") is not None else None,
             "rpos": float(rt["reads_per_eval_pos"]) if rt.get("reads_per_eval_pos") is not None else None,
             "params": int(c.get("parameters") or 0),
             "state": int(c.get("total_state_floats") or 0),
@@ -318,11 +469,15 @@ def _aggregate_ee(ee_rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
             "h2": h2_m,
             "mh_bal": mh_m,
             "btok": _avg("btok"),
+            "pre_btok": _avg("pre_btok"),
             "rpos": _avg("rpos"),
             "params": vals[-1]["params"],
             "state": vals[-1]["state"],
             "tps": _avg("tps") or 0.0,
             "dna": vals[-1]["dna"],
+            "founders": sorted({f for x in vals for f in x["founders"]}),
+            "tags": set().union(*(x["tags"] for x in vals)),
+            "families": set().union(*(x["families"] for x in vals)),
             "is_scratch": any("primitive_scratch" in x["origin"] for x in vals),
         })
     return archs, parsed_rows, aborts
@@ -442,27 +597,60 @@ def render_dashboard(workspace: Path, *, journal_mode: str = "live", use_color: 
         f"DeepSeek Cycles={c.bold(str(len(cycles)))}"
     )
 
-    # Yardsticks & Specialist Hall of Fame
+    # Yardsticks & NM Labs Milestone Tracker
     lines.append("")
-    lines.append(c.bold("  --- REFERENCE YARDSTICKS (EVO10 H200) ---"))
+    lines.append(c.bold("  --- REFERENCE YARDSTICKS (EVO10 H200) & MILESTONE ---"))
     lines.append(
         "  Evo5 Gen27 D192 (2-Hop Record): Q=47.7% | Know=59.3% | Swap=80.2% | H1/H2CF=52.0%/58.0% | P=2.38M S=1024 | 11.0k tok/s"
     )
     lines.append(
         "  Evo10 Direct Specialist       : Q=42.3% | Know=39.4% | Swap=94.0% | H1/H2CF= 2.0%/ 2.0% | P=2.38M S=1024 | 15.0k tok/s"
     )
+    ms_hits = [
+        x for x in ee_archs
+        if int(x["n_seeds"]) >= 2 and int(x["params"]) < 1_000_000
+        and x["q"] >= 0.42 and x["swap"] >= 0.85
+        and (x["h1"] or 0.0) >= 0.60 and (x["h2"] or 0.0) >= 0.60
+    ]
+    if ms_hits:
+        best_ms = max(ms_hits, key=lambda x: (x["q"], x["mh_bal"]))
+        lines.append(
+            c.green(
+                f"  Milestone (<1M, Sd>=2, Q>=42%, Swap>=85%, H1&H2>=60%): ACHIEVED ({len(ms_hits)})! "
+                f"Leader={best_ms['exp_id'].replace('ee:', '')[:20]} Q={_fmt_pct(best_ms['q'])} "
+                f"Swap={_fmt_pct(best_ms['swap'])} CF={_fmt_pct(best_ms['h1'])}/{_fmt_pct(best_ms['h2'])}"
+            )
+        )
+    else:
+        sub1m = [x for x in ee_archs if int(x["params"]) < 1_000_000 and x["mh_bal"] > 0.0]
+        if sub1m:
+            def _ms_gap(x: dict[str, Any]) -> float:
+                return (
+                    max(0.0, 0.42 - x["q"]) * 2.0
+                    + max(0.0, 0.85 - x["swap"])
+                    + max(0.0, 0.60 - (x["h1"] or 0.0))
+                    + max(0.0, 0.60 - (x["h2"] or 0.0))
+                )
+            cl = min(sub1m, key=lambda x: (_ms_gap(x), -int(x["n_seeds"]), -x["q"]))
+            lines.append(
+                f"  Milestone (<1M, Sd>=2, Q>=42%, Swap>=85%, H1&H2>=60%): Closest={cl['exp_id'].replace('ee:', '')[:20]} "
+                f"(Sd={cl['n_seeds']}) Q={_fmt_pct(cl['q']).strip()} Swap={_fmt_pct(cl['swap']).strip()} "
+                f"CF={_fmt_pct(cl['h1']).strip()}/{_fmt_pct(cl['h2']).strip()} P={_fmt_k(cl['params'])}"
+            )
 
     def _render_table(title: str, items: list[dict[str, Any]], *, badge_fn=None) -> None:
         lines.append("")
         lines.append(c.bold(f"  --- {title} ---"))
-        hdr = f"  {'#':>2} {'Arch / Exp':<20} {'Sd':>2} {'Q':>6} {'Leg':>6} {'Know':>6} {'Swap':>6} {'H1/H2 CF':>13} {'B/tok':>6} {'P/S':>11} {'tok/s':>6} {'Strategy / DNA'}"
+        hdr = f"  {'#':>2} {'Arch / Exp':<20} {'Sd':>2} {'Q':>6} {'Leg':>6} {'Know':>6} {'Swap':>6} {'H1/H2 CF':>13} {'B/PreB':>9} {'P/S':>11} {'tok/s':>6} {'Strategy / DNA'}"
         lines.append(c.dim(hdr))
         if not items:
             lines.append("     (none yet)")
             return
         for i, it in enumerate(items, 1):
             cf_s = f"{_fmt_pct(it['h1'], 6)}/{_fmt_pct(it['h2'], 6)}"
-            bt_s = f"{it['btok']:6.0f}" if it["btok"] is not None else "    --"
+            b_part = f"{it['btok']:4.0f}" if it["btok"] is not None else "  --"
+            p_part = f"{it['pre_btok']:4.0f}" if it.get("pre_btok") is not None else "  --"
+            bt_s = f"{b_part}/{p_part}"
             ps_s = f"{_fmt_k(it['params'])}/{it['state']}"
             badge = badge_fn(it) if badge_fn else ""
             if (it["h1"] or 0.0) >= 0.52 and (it["h2"] or 0.0) >= 0.58:
@@ -513,6 +701,46 @@ def render_dashboard(workspace: Path, *, journal_mode: str = "live", use_color: 
         badge_fn=lambda it: c.magenta(f"[{it.get('_tag', '')}]"),
     )
 
+    # Population Diversity, Founder Independence & Per-Family Progress (Astra's 3 convergence diagnostics)
+    div = _compute_diversity_metrics(ee_archs)
+    t20f = div["top20_founders"]
+    cnff = div["confirmed_founders"]
+    lines.append("")
+    lines.append(c.bold("  --- POPULATION DIVERSITY & FAMILY CONVERGENCE ---"))
+    conv_flag = ""
+    if t20f["n"] >= 8 and (t20f["effective_founders"] < 3.0 or t20f["top_share"] > 0.50):
+        conv_flag = "  " + c.yellow("[CONVERGENCE WARNING]")
+    neff_s = f"{t20f['effective_founders']:.2f}"
+    lines.append(
+        f"  Top-20 Independent Founders : N_eff={c.bold(neff_s)} "
+        f"(unique={t20f['unique_founders']}/{t20f['n']}, top1={t20f['top_founder']} {t20f['top_share']*100:.0f}%)"
+        f"  |  Confirmed (Sd>=2, n={div['n_confirmed']}): N_eff={cnff['effective_founders']:.2f} "
+        f"(unique={cnff['unique_founders']}){conv_flag}"
+    )
+    if div["enrichment"]:
+        enr_parts = []
+        for en in div["enrichment"][:6]:
+            if en["conf_rate"] is not None:
+                enr_parts.append(
+                    f"{en['tag']}: Cnf={en['conf_rate']*100:.0f}%/T20={en['top20_rate']*100:.0f}% vs Pop={en['pop_rate']*100:.0f}% ({en['top20_ratio']:.1f}x)"
+                )
+            else:
+                enr_parts.append(
+                    f"{en['tag']}: T20={en['top20_rate']*100:.0f}% vs Pop={en['pop_rate']*100:.0f}% ({en['top20_ratio']:.1f}x)"
+                )
+        lines.append("  Component Enrichment        : " + " | ".join(enr_parts[:3]))
+        if len(enr_parts) > 3:
+            lines.append("                                " + " | ".join(enr_parts[3:6]))
+    lines.append(c.dim(f"  {'Recurrent Family':<21} {'Pop':>4} {'Cnf':>4}  {'Best Confirmed Q (Sd>=2, Swap / H1-H2CF)':<41} {'Best 1-Seed Q (Swap / H1-H2CF)'}"))
+    for fb in div["by_family"]:
+        def _fmt_fam_best(it: dict[str, Any] | None) -> str:
+            if it is None:
+                return "--"
+            return f"{_fmt_pct(it['q']).strip()} (Sw={_fmt_pct(it['swap']).strip()} CF={_fmt_pct(it['h1']).strip()}/{_fmt_pct(it['h2']).strip()})"
+        lines.append(
+            f"  {fb['family']:<21} {fb['n_pop']:>4} {fb['n_conf']:>4}  {_fmt_fam_best(fb['best_conf']):<41} {_fmt_fam_best(fb['best_s1'])}"
+        )
+
     # Live DeepSeek Neural Mechanic Lab Notebook
     lines.append("")
     lines.append(c.bold("  --- LIVE DEEPSEEK NEURAL MECHANIC REVIEWS ---"))
@@ -538,9 +766,16 @@ def render_dashboard(workspace: Path, *, journal_mode: str = "live", use_color: 
             toks = int(tc.get("total_tokens", 0) or 0)
             errs = val.get("errors") or []
             err_s = f" | err={errs[0][:50]}" if errs else ""
+            pair_s = ""
+            ch_ph = ((dec.get("current_host_decision") or {}).get("per_host") or {}).get(host) or (dec.get("per_host") or {}).get(host)
+            if isinstance(ch_ph, dict) and ch_ph.get("paired_delta_q_mean") is not None:
+                dq = float(ch_ph["paired_delta_q_mean"]) * 100.0
+                dleg = float(ch_ph.get("paired_delta_legacy_mean") or 0.0) * 100.0
+                csw = float(ch_ph.get("cand_swap_both_mean") or 0.0) * 100.0
+                pair_s = f" | dQ={dq:+.1f}pp dLeg={dleg:+.1f}pp Sw={csw:.0f}%"
             lines.append(
                 f"  {c.bold(cy['cycle_id'])} [{st_col}] {cy['model_id']} ({_fmt_k(toks)} tok) | "
-                f"{act}: {pname} -> {host} | critic={cver} | decision={dver}{err_s}"
+                f"{act}: {pname} -> {host} | critic={cver} | decision={dver}{pair_s}{err_s}"
             )
 
     # Promoted / non-initial blueprints

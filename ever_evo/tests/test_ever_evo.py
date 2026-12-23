@@ -1537,7 +1537,8 @@ class EverEvoTests(unittest.TestCase):
 
             clean_snap = _run_campaign_mode("clean")
             self.assertEqual(clean_snap["reconciled"], 5)
-            self.assertEqual(clean_snap["jobs_through_r4"], 39)
+            # Lane-aligned 8-lane rounds: R1(8) + R2(7+1=8) + R3(7+1=8) + R4(7+1=8) + AI cycle_001(4) = 36 exact jobs!
+            self.assertEqual(clean_snap["jobs_through_r4"], 36)
             self.assertEqual(clean_snap["calls"], ["cycle_001", "cycle_001"])
             self.assertEqual(clean_snap["cycles"], [("cycle_001", "completed", "validated_specialist", "gru_internal_reg")])
             for fault_mode in ("before_dispatch", "before_review_state", "before_watermark", "no_review_r3"):
@@ -3088,6 +3089,146 @@ class EverEvoTests(unittest.TestCase):
             rse_after = pkt_after["retrieval_and_specialist_evidence"]
             self.assertEqual(rse_after["query_state_causal_interventions_status"], "measured")
             self.assertTrue(rse_after["query_state_causal_interventions_dev_measured"])
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_21_v93_lane_aligned_rounds_preanswer_traffic_critic_rubric_and_diversity_dashboard(self) -> None:
+        """v9.3 regressions for Astra's Round-12 live H200 recommendations:
+
+          1) Lane-aligned round allocation on 16 lanes (`c=4` x 4 GPUs):
+             - Round 1 (0 confirmations available): 16 new + 0 confirm = 16 exact jobs;
+             - Round 2+ (3 confirmations available): 13 new + 3 confirm = 16 exact jobs (zero 17th-job tail wave!),
+               advancing `confirm_niche_cursor` across 3 distinct niches per round (`overall`, `multihop_retrieval`, `direct_retrieval`).
+          2) `run_ever_evo_trial` logs `pre_answer_bytes_per_pos` and `post_answer_pad_bytes_per_pos` inside `reg_telemetry`.
+          3) `CRITIC_SCHEMA_V2` explicitly guides approval of valid `request_ablation` proposals without a `blueprint` dict
+             and instructs decisive approve/reject on `revision_index >= 1`.
+          4) `dashboard_ever_evo.py` computes and renders Astra's 3 diversity/convergence diagnostics:
+             - Top-20 effective independent founder count (`N_eff`) and convergence warning;
+             - Component enrichment (Confirmed & Top-20 vs Population);
+             - Best confirmed (`Sd>=2`) & 1-seed `Q` per recurrent component family;
+             - Pre-answer traffic (`B/PreB`) and NM Labs `<1M` milestone tracker.
+        """
+        from dataclasses import replace as dc_replace
+        import importlib.util
+        from ever_evo.config import EVER_EVO_EVAL_PROTOCOL_VERSION, EverEvoConfig, HARDWARE_PRESETS
+        import ever_evo.executor as ex
+        from ever_evo.graph_ir import make_internal_register_recurrent_host
+        from ever_evo.orchestrator import run_continuous_campaign
+        from ever_evo.researcher import CRITIC_SCHEMA_V2
+
+        # 1) Critic rubric covers request_ablation & decisive revision_index >= 1
+        rub = str(CRITIC_SCHEMA_V2["decision_rubric"])
+        self.assertIn("request_ablation", rub)
+        self.assertIn("zero_query_state", rub)
+        self.assertIn("revision_index>=1", rub)
+
+        td = Path(tempfile.mkdtemp(prefix="ee_v93_"))
+        try:
+            # 2) Lane-aligned 16-lane (4 GPUs x c=4) campaign: R1 = 16 new, R2 = 13 new + 3 confirm = 16 exact!
+            hw16 = dc_replace(HARDWARE_PRESETS["h200_4gpu_shared"], concurrent_jobs_per_gpu=4)
+            cfg = EverEvoConfig(workspace_dir=str(td / "ws16"), journal_mode="offline_demo", hardware=hw16)
+            st = EverEvoStore(cfg.db_path(), journal_mode="offline_demo")
+
+            def _sim_trial(g, **kw):
+                proto = {
+                    "split": kw["split"], "steps": kw["steps"], "batch_size": kw["batch_size"],
+                    "seed_offset": kw["seed_offset"], "arena_mix": kw["arena_mix"], "eval_n": kw["eval_n"],
+                    "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION, "stream_hash": f"sh_{kw['seed']}",
+                }
+                eid = str(kw["exp_id"])
+                idx_p = 0
+                if "_p" in eid:
+                    try:
+                        idx_p = int(eid.split("_p")[1][:2])
+                    except ValueError:
+                        idx_p = 0
+                is_mh = (idx_p == 1)
+                is_dir = (idx_p == 2)
+                return {
+                    "exp_id": eid,
+                    "canonical_hash": g.canonical_hash,
+                    "seed": int(kw["seed"]),
+                    "arch_id": f"EE_{g.canonical_hash[:12]}",
+                    "role": kw["role"],
+                    "seconds": 5.0,
+                    "stable": True,
+                    "protocol": proto,
+                    "metrics": {
+                        "quality_q": 0.43 if idx_p == 0 else (0.38 if is_mh else 0.35 + 0.002 * idx_p),
+                        "evo8_legacy_overall": 0.39,
+                        "knowledge_mean": 0.59 if is_mh else 0.45,
+                        "world_swap_probe": {"both_correct_frac": 0.94 if is_dir else 0.86},
+                        "hop2_cf_probe": {
+                            "hop1_only_cf": {"both_correct_frac": 0.64 if is_mh else 0.20, "n_pairs": 64},
+                            "hop2_only_cf": {"both_correct_frac": 0.66 if is_mh else 0.22, "n_pairs": 64},
+                        },
+                        "reg_telemetry": {
+                            "bytes_read_per_tok": 4200.0 if is_mh else 8800.0,
+                            "reads_per_eval_pos": 0.50 if is_mh else 1.0,
+                            "pre_answer_bytes_per_pos": 3950.0 if is_mh else 8750.0,
+                            "post_answer_pad_bytes_per_pos": 4450.0 if is_mh else 8850.0,
+                        },
+                    },
+                    "cost": {
+                        "parameters": 320_000,
+                        "total_state_floats": 256,
+                        "tokens_per_second": 30_000.0,
+                        "batch1_decode_ms_per_tok": 2.0,
+                    },
+                }
+
+            with patch.object(ex, "run_ever_evo_trial", _sim_trial):
+                run_continuous_campaign(
+                    st, cfg, max_rounds=3, steps=1800, batch_size=128, eval_n=64, dim=128, split="dev",
+                    device_str="cuda", allow_simulated_devices=True, enable_ai_review=False,
+                )
+
+            r1_jobs = st.list_jobs(batch_id="explore_r001")
+            r2_jobs = st.list_jobs(batch_id="explore_r002")
+            r3_jobs = st.list_jobs(batch_id="explore_r003")
+            self.assertEqual(len(r1_jobs), 16)
+            self.assertEqual(len(r2_jobs), 16)
+            self.assertEqual(len(r3_jobs), 16)
+            r2_conf = [j for j in r2_jobs if j["payload"].get("role") == "multiseed_confirmation"]
+            r2_new = [j for j in r2_jobs if j["payload"].get("role") != "multiseed_confirmation"]
+            r3_conf = [j for j in r3_jobs if j["payload"].get("role") == "multiseed_confirmation"]
+            self.assertEqual((len(r2_new), len(r2_conf)), (13, 3))
+            self.assertEqual(len(r3_conf), 3)
+            r2_origins = [j["payload"]["origin"] for j in r2_conf]
+            r3_origins = [j["payload"]["origin"] for j in r3_conf]
+            self.assertEqual(r2_origins, ["confirm_r2:overall", "confirm_r2:multihop_retrieval", "confirm_r2:direct_retrieval"])
+            self.assertEqual(r3_origins[0], "confirm_r3:knowledge_generalist")
+            # Across Rounds 2+3 (6 confirmations), >=5 distinct niches rotate cleanly without starving any specialist!
+            distinct_niches = {o.split(":", 1)[1] for o in (r2_origins + r3_origins)}
+            self.assertGreaterEqual(len(distinct_niches), 5)
+
+            # 3) Real executor logs `pre_answer_bytes_per_pos` & `post_answer_pad_bytes_per_pos`!
+            g_small = make_internal_register_recurrent_host("gru_internal_reg", dim=64)
+            tr = ex.run_ever_evo_trial(
+                g_small, seed=6101, steps=1, batch_size=8, eval_n=2, split="smoke",
+                seed_offset=3_100_000, device_str="cpu", exp_id="ee:v93_pre_traffic",
+                stream_cache_dir=td / "cache",
+            )
+            self.assertTrue(tr["stable"])
+            rt = tr["metrics"]["reg_telemetry"]
+            self.assertIn("pre_answer_bytes_per_pos", rt)
+            self.assertIn("post_answer_pad_bytes_per_pos", rt)
+
+            # 4) Dashboard diversity metrics, family table, pre-answer traffic, and milestone render cleanly!
+            dash_path = Path(__file__).resolve().parent.parent / "scripts" / "dashboard_ever_evo.py"
+            spec = importlib.util.spec_from_file_location("dashboard_ever_evo_mod", str(dash_path))
+            assert spec is not None and spec.loader is not None
+            dash_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(dash_mod)
+            rendered = dash_mod.render_dashboard(Path(cfg.workspace_dir), journal_mode="offline_demo", use_color=False)
+            self.assertIn("POPULATION DIVERSITY & FAMILY CONVERGENCE", rendered)
+            self.assertIn("Top-20 Independent Founders : N_eff=", rendered)
+            self.assertIn("Component Enrichment", rendered)
+            self.assertIn("Recurrent Family", rendered)
+            self.assertIn("alien_scratch", rendered)
+            self.assertIn("B/PreB", rendered)
+            self.assertIn("3950", rendered)
+            self.assertIn("Milestone (<1M, Sd>=2, Q>=42%, Swap>=85%, H1&H2>=60%)", rendered)
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
