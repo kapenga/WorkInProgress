@@ -144,6 +144,7 @@ def build_measured_population_archive(
     pol = policy or CampaignPolicy()
     rows = store.query_experiments(
         source_version="ever_evo",
+        rung=2,
         stable_only=False,
         include_fixtures=False,
         include_sealed_holdouts=False,

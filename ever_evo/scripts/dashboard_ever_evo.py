@@ -171,7 +171,7 @@ def _load_snapshot(db_path: Path) -> dict[str, Any]:
             for r in con.execute(
                 "SELECT exp_id, arch_id, canonical_hash, seed, stable, quarantined, abort_reason, "
                 "origin, stage, host_id, mode, root_founders_json, genome_json, metrics_json, cost_json, created_utc "
-                "FROM experiments WHERE source_version='ever_evo' AND is_fixture=0 AND is_sealed_holdout=0 "
+                "FROM experiments WHERE source_version='ever_evo' AND rung=2 AND is_fixture=0 AND is_sealed_holdout=0 "
                 "ORDER BY created_utc ASC, exp_id ASC"
             )
         ]
@@ -618,10 +618,24 @@ def render_dashboard(workspace: Path, *, journal_mode: str = "live", use_color: 
         f"Exp={_fmt_k(bud_by_b['exploration'])}  Evo={_fmt_k(bud_by_b['evolution'])}  "
         f"AI={_fmt_k(bud_by_b['ai_trial'])}/{_fmt_k(ai_cap)}  |  Aborts: {abort_str}"
     )
+    n_ee_r0 = int(snap["exp_counts"].get("ever_evo_r0", 0) or 0)
+    r0_fun = kv.get("last_r0_funnel_status") if isinstance(kv.get("last_r0_funnel_status"), dict) else None
+    r0_extra = f"  |  R0 Screened={c.bold(str(n_ee_r0))}" if n_ee_r0 > 0 else ""
+    if r0_fun and int(r0_fun.get("enqueued", 0) or 0) > 0:
+        r0_extra += (
+            f" (r{r0_fun.get('round')}: {r0_fun.get('stable')}/{r0_fun.get('enqueued')}->"
+            f"prom={r0_fun.get('n_promoted')} in {r0_fun.get('elapsed_s', 0)}s)"
+        )
+    recent_waves = [
+        int((json.loads(r.get("cost_json") or "{}") or {}).get("wave_streams", 0) or 0)
+        for r in snap["ee_rows"][-8:]
+        if int((json.loads(r.get("cost_json") or "{}") or {}).get("wave_streams", 0) or 0) > 1
+    ]
+    wave_tag = f"  |  GPU Wave={c.green(f'1proc x {max(recent_waves)}streams')}" if recent_waves else ""
     lines.append(
-        f"  Census: Ever_Evo={c.bold(str(n_ee_done))} ({len(ee_archs)} unique stable)  |  "
+        f"  Census: Ever_Evo R2={c.bold(str(n_ee_done))} ({len(ee_archs)} unique stable){r0_extra}  |  "
         f"Evo10={snap['exp_counts'].get('evo10_r2', 0)}  |  Evo8 R2={snap['exp_counts'].get('evo8_r2', 0)}  |  "
-        f"DeepSeek Cycles={c.bold(str(len(cycles)))}"
+        f"DeepSeek Cycles={c.bold(str(len(cycles)))}{wave_tag}"
     )
 
     # Yardsticks & NM Labs Milestone Tracker

@@ -3678,6 +3678,209 @@ class EverEvoTests(unittest.TestCase):
         self.assertEqual(r0_cli.seen_ids, ["r0_alien_1"])   # Conventional GRU stripped BEFORE LLM even sees it!
         self.assertEqual(res_p["promote_ids"], ["r0_alien_1"])  # Fabricated & conventional IDs rejected!
 
+    def test_24_v96_inprocess_gpu_wave_grouping_r0_funnel_and_rung_isolation(self) -> None:
+        """v9.6 regressions for In-Process Multi-Stream GPU Wave & Optional R0->DeepSeek->R2 Funnel:
+
+          1) `MultiDeviceWorkerPool._run_subprocess_pool` groups 4 GPUs x c=8 (32 lanes) into EXACTLY
+             4 OS subprocesses (1 per physical GPU, each running `run_gpu_wave_worker_loop` with 8 lane
+             worker_ids), reclaims ALL 8 lanes on a crashed GPU process, keeps `retime_solo` strictly solo
+             (`c=1`), and honors `EVER_EVO_DISABLE_INPROCESS_WAVE=1`.
+          2) Real CPU `run_ever_evo_trial(..., eval_mode='r0_screen')` runs fast screening cleanly and
+             records `loss_slope`, `world_swap_probe`, `hop2_cf_probe`, `pre_answer_bytes_per_pos`,
+             `cuda_graph_error`, and `wave_streams`.
+          3) Bounded campaign with `r0_screen_per_round=4, r0_max_promote_per_round=2` runs R0 -> DeepSeek
+             promoter -> Full R2 cleanly: R0 rows stay strictly at `rung=0`, NEVER leak into R2 breeding
+             archive, `mechanism_vault`, review trigger counts, or Mission Control R2 leaderboards, while
+             promoted R0 candidates enter Full R2 and `dashboard_ever_evo` renders `R0 Screened=` cleanly.
+        """
+        from dataclasses import replace as dc_replace
+        import os
+        import subprocess
+        from unittest.mock import patch
+        from ever_evo import executor as ex
+        from ever_evo.config import EverEvoConfig, HARDWARE_PRESETS
+        from ever_evo.evolution import build_measured_population_archive, sample_primitive_scratch_graph
+        from ever_evo.orchestrator import _should_trigger_review, run_continuous_campaign
+        from ever_evo.researcher import build_round_scout_digest
+        from ever_evo.scheduler import MultiDeviceWorkerPool
+        import dashboard_ever_evo as dash
+
+        td = Path(tempfile.mkdtemp(prefix="ever_evo_v96_"))
+        try:
+            # 1) Verify per-GPU wave subprocess grouping (4 GPUs x c=8 -> 4 OS processes, not 32!) + crash reclamation!
+            hw8 = dc_replace(HARDWARE_PRESETS["h200_4gpu_shared"], concurrent_jobs_per_gpu=8)
+            cfg_w = EverEvoConfig(workspace_dir=str(td / "wave_grp"), journal_mode="offline_demo", hardware=hw8)
+            st_w = EverEvoStore(cfg_w.db_path(), journal_mode="offline_demo")
+            pool_w = MultiDeviceWorkerPool(st_w, cfg_w, device_str="cuda", allow_simulated_devices=True, use_subprocesses=True)
+            self.assertEqual(len(pool_w.slots), 32)
+
+            spawned_calls: list[dict[str, Any]] = []
+            class _FakeProc:
+                def __init__(self, rc: int):
+                    self.returncode = rc
+                def poll(self):
+                    return self.returncode
+                def terminate(self):
+                    pass
+                def wait(self, timeout=None):
+                    return self.returncode
+
+            def _fake_popen(cmd, env=None, stdout=None, stderr=None, text=True):
+                pl_arg = json.loads(cmd[3])
+                spawned_calls.append({"script": cmd[2], "payload": pl_arg, "cuda_vis": (env or {}).get("CUDA_VISIBLE_DEVICES")})
+                # Simulate GPU 4 process crashing (rc=1) while GPUs 5,6,7 succeed (rc=0)!
+                rc = 1 if int(pl_arg.get("phys_slot", -1)) == 4 else 0
+                return _FakeProc(rc)
+
+            # Lease 2 synthetic jobs on GPU 4 lanes (c0 and c5) so we verify ALL GPU 4 lanes get reclaimed on crash!
+            g_tmp = make_internal_register_recurrent_host("gru_internal_reg", dim=64)
+            for l_i in (0, 5):
+                st_w.enqueue_job(
+                    job_id=f"j_g4_c{l_i}", kind="train_eval", bucket="exploration",
+                    batch_id="b_g4", estimated_gpu_s=10.0, payload={"graph": g_tmp.to_dict()},
+                )
+                st_w.lease_next_job(f"worker_gpu4_c{l_i}", lease_ttl_seconds=300.0, kinds=("train_eval",))
+
+            with patch.object(subprocess, "Popen", side_effect=_fake_popen):
+                sums = pool_w._run_subprocess_pool(pool_w.slots, max_jobs_per_worker=10, kinds=("train_eval",))
+
+            self.assertEqual(len(spawned_calls), 4)  # 4 GPU processes, NOT 32!
+            self.assertEqual(sorted(c["cuda_vis"] for c in spawned_calls), ["4", "5", "6", "7"])
+            for c_call in spawned_calls:
+                self.assertIn("run_gpu_wave_worker_loop", c_call["script"])
+                self.assertEqual(len(c_call["payload"]["worker_ids"]), 8)
+            self.assertEqual(len(sums), 32)
+            self.assertTrue(all(s["inprocess_wave_group"] and s["wave_group_size"] == 8 for s in sums))
+            g4_sums = [s for s in sums if s["physical_gpu_slot"] == 4]
+            self.assertEqual(len(g4_sums), 8)
+            self.assertTrue(all(s["returncode"] == 1 for s in g4_sums))
+            self.assertEqual(sorted(g4_sums[0]["reclaimed_jobs"]), ["j_g4_c0", "j_g4_c5"])
+
+            # Solo retime MUST remain ungrouped (`c=1`), and EVER_EVO_DISABLE_INPROCESS_WAVE=1 disables grouping!
+            spawned_calls.clear()
+            with patch.object(subprocess, "Popen", side_effect=_fake_popen):
+                sums_solo = pool_w._run_subprocess_pool([pool_w.slots[0]], max_jobs_per_worker=4, kinds=("retime_solo",))
+            self.assertEqual(len(spawned_calls), 1)
+            self.assertIn("EverEvoQueueRunner", spawned_calls[0]["script"])
+            self.assertFalse(sums_solo[0]["inprocess_wave_group"])
+
+            spawned_calls.clear()
+            with patch.dict(os.environ, {"EVER_EVO_DISABLE_INPROCESS_WAVE": "1"}), \
+                 patch.object(subprocess, "Popen", side_effect=_fake_popen):
+                _ = pool_w._run_subprocess_pool(pool_w.slots[:8], max_jobs_per_worker=4, kinds=("train_eval",))
+            self.assertEqual(len(spawned_calls), 8)  # 8 separate processes when wave disabled
+
+            # 2) Real CPU `eval_mode='r0_screen'` trial check!
+            g_al = sample_primitive_scratch_graph(random.Random(96), dim=64, arm_label="primitive_scratch")
+            r0_real = ex.run_ever_evo_trial(
+                g_al, seed=6101, steps=4, batch_size=32, eval_n=8,
+                stream_cache_dir=td / "sc_r0", split="smoke", device_str="cpu",
+                exp_id="ee:r0_real_smoke", role="r0_primitive_scratch", eval_mode="r0_screen",
+            )
+            self.assertTrue(r0_real["stable"], msg=r0_real.get("abort_reason"))
+            self.assertEqual(r0_real["protocol"]["eval_mode"], "r0_screen")
+            self.assertIn("loss_slope", r0_real["metrics"])
+            self.assertIn("pre_answer_bytes_per_pos", r0_real["metrics"]["reg_telemetry"])
+            self.assertEqual(r0_real["cost"]["wave_streams"], 1)
+            self.assertEqual(r0_real["cost"]["cuda_graph_error"], "")
+
+            # 3) Full R0 -> DeepSeek Promoter -> Full R2 funnel + strict Rung-0 isolation!
+            cfg_f = EverEvoConfig(
+                workspace_dir=str(td / "r0_funnel"),
+                journal_mode="offline_demo",
+                hardware=HARDWARE_PRESETS["cpu_dev"],
+            )
+            st_f = EverEvoStore(cfg_f.db_path(), journal_mode="offline_demo")
+
+            def _mock_trial_r0_r2(g, **kw):
+                is_r0 = str(kw.get("role", "")).startswith("r0_") or int(kw["steps"]) <= 12
+                return {
+                    "exp_id": kw["exp_id"],
+                    "arch_id": f"EE_{g.canonical_hash[:12]}",
+                    "canonical_hash": g.canonical_hash,
+                    "role": kw["role"],
+                    "seed": int(kw["seed"]),
+                    "stable": True,
+                    "abort_reason": "",
+                    "seconds": 0.5 if is_r0 else 2.0,
+                    "protocol": {
+                        "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION,
+                        "split": kw["split"],
+                        "arena_mix": kw["arena_mix"],
+                        "steps": int(kw["steps"]),
+                        "batch_size": int(kw["batch_size"]),
+                        "eval_n": int(kw["eval_n"]),
+                        "seed_offset": int(kw["seed_offset"]),
+                        "stream_hash": f"sh_{kw['seed']}_{kw['steps']}",
+                        "eval_mode": "r0_screen" if is_r0 else "full",
+                    },
+                    "metrics": {
+                        "quality_q": 0.36 if not is_r0 else 0.25,
+                        "evo8_legacy_overall": 0.30,
+                        "knowledge_mean": 0.45,
+                        "init_loss": 3.5,
+                        "final_loss": 1.9,
+                        "loss_slope": 1.6,
+                        "world_swap_probe": {"both_correct_frac": 0.72, "unchanged_incorrect_flip_rate": 0.05},
+                        "hop2_cf_probe": {"hop1_only_cf": {"both_correct_frac": 0.40}, "hop2_only_cf": {"both_correct_frac": 0.45}},
+                        "reg_telemetry": {"bytes_read_per_tok": 8500.0, "reads_per_eval_pos": 0.95, "pre_answer_bytes_per_pos": 8400.0},
+                    },
+                    "cost": {"parameters": 180_000, "total_state_floats": 256, "tokens_per_second": 90_000.0, "wave_streams": 8},
+                }
+
+            prom_calls: list[int] = []
+            def _mock_r0_prom(client, cands, *, max_promote=2, timeout_seconds=60.0):
+                prom_calls.append(len(cands))
+                picks = [c["candidate_id"] for c in cands[:max_promote]]
+                return {"status": "completed", "promote_ids": picks, "tokens": 420, "model_id": "mock_ds"}
+
+            with patch.object(ex, "run_ever_evo_trial", _mock_trial_r0_r2), \
+                 patch("ever_evo.orchestrator.run_r0_scout_promoter", side_effect=_mock_r0_prom):
+                run_continuous_campaign(
+                    st_f, cfg_f, max_rounds=1, device_str="cpu",
+                    steps=60, batch_size=32, eval_n=16, dim=64, split="smoke",
+                    enable_ai_review=False,
+                    proposals_per_round=4, confirmations_per_round=0,
+                    r0_screen_per_round=4, r0_screen_steps=10, r0_max_promote_per_round=2,
+                )
+
+            cnts = st_f.count_experiments(include_fixtures=False, include_sealed=False)
+            self.assertEqual(cnts.get("ever_evo_r0", 0), 4)
+            self.assertEqual(cnts.get("ever_evo_r2", 0), 4)
+            self.assertEqual(len(prom_calls), 1)
+            r0_stat = st_f.get_kv("last_r0_funnel_status")
+            self.assertIsNotNone(r0_stat)
+            self.assertEqual(r0_stat["enqueued"], 4)
+            self.assertGreaterEqual(r0_stat["n_promoted"], 1)
+
+            # Promoted R0 winners ran at Full R2 (`r0_deepseek_promoted`), while R0 rows stay isolated!
+            r2_jobs = st_f.list_jobs(batch_id="explore_r001")
+            self.assertTrue(any(j["payload"]["role"] == "r0_deepseek_promoted" for j in r2_jobs))
+            arch_r2 = build_measured_population_archive(st_f)
+            r0_hashes_only = {
+                r["canonical_hash"] for r in st_f.query_experiments(source_version="ever_evo", rung=0)
+            } - {
+                r["canonical_hash"] for r in st_f.query_experiments(source_version="ever_evo", rung=2)
+            }
+            self.assertTrue(len(r0_hashes_only) >= 2)
+            self.assertFalse(any(e["canonical_hash"] in r0_hashes_only for e in arch_r2["entries"]))
+
+            # Vault NEVER populated from R0, and R0 rows do NOT falsely trigger review!
+            self.assertEqual(st_f.list_vault_entries(), [])
+            dig = build_round_scout_digest(st_f, round_num=1)
+            self.assertFalse(any(c["canonical_hash"] in r0_hashes_only for c in dig["candidates"]))
+            st_f.set_kv("review_state", {"last_review_eval_count": 4, "last_review_epoch": time.time(), "last_review_committed_s": 0.0})
+            # Even though 4 R0 rows exist (`total=8`), non-R0 count is 4 == last_review_eval_count -> MUST NOT trigger!
+            self.assertFalse(_should_trigger_review(st_f, cfg_f, force=False))
+
+            # Mission Control renders R0 Screened & GPU Wave tag cleanly with strict R2 leaderboards!
+            dash_txt = dash.render_dashboard(Path(cfg_f.workspace_dir), journal_mode="offline_demo", use_color=False)
+            self.assertIn("Ever_Evo R2=4", dash_txt)
+            self.assertIn("R0 Screened=4", dash_txt)
+            self.assertIn("GPU Wave=1proc x 8streams", dash_txt)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

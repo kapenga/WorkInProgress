@@ -240,6 +240,7 @@ def _measure_batch1_decode_ms(net: CompiledEverEvoModel, world_store, device: to
 
 
 _EVAL_SUITE_CACHE: dict[tuple, tuple[dict[str, Any], dict[str, Any]]] = {}
+_EVAL_STORE_DEVICE_CACHE: dict[tuple, Any] = {}
 _EVAL_CACHE_LOCK = threading.Lock()
 
 
@@ -269,8 +270,27 @@ def _get_cached_eval_suites(
             )
             if len(_EVAL_SUITE_CACHE) > 8:
                 _EVAL_SUITE_CACHE.clear()
+                _EVAL_STORE_DEVICE_CACHE.clear()
             _EVAL_SUITE_CACHE[key] = (eb, ls)
         return _EVAL_SUITE_CACHE[key]
+
+
+def _get_cached_know_store(
+    split: str,
+    eval_n: int,
+    seed_offset: int,
+    include_4mb: bool,
+    arena_mix: str,
+    eval_bundle: dict[str, Any],
+    device: torch.device,
+) -> Any:
+    dkey = (str(split), int(eval_n), int(seed_offset), bool(include_4mb), str(arena_mix), str(device))
+    with _EVAL_CACHE_LOCK:
+        if dkey not in _EVAL_STORE_DEVICE_CACHE:
+            if len(_EVAL_STORE_DEVICE_CACHE) > 12:
+                _EVAL_STORE_DEVICE_CACHE.clear()
+            _EVAL_STORE_DEVICE_CACHE[dkey] = eval_bundle["pack"].to_device(device)
+        return _EVAL_STORE_DEVICE_CACHE[dkey]
 
 
 def _resolve_strict_device(device_str: str) -> torch.device:
@@ -348,258 +368,52 @@ def _eval_frozen_query_state_interventions(
     return out
 
 
-def run_ever_evo_trial(
-    graph: EverEvoGraph,
+def _evaluate_and_package_trial(
     *,
+    net: CompiledEverEvoModel,
+    graph: EverEvoGraph,
     seed: int,
     steps: int,
-    batch_size: int,
+    steps_done: int,
+    req_bs: int,
+    B: int,
+    T: int,
     eval_n: int,
-    stream_cache_dir: Path,
-    split: str = "smoke",
-    arena_mix: str = "v5_reasoning",
-    lr_peak: float = 1.5e-3,
-    device_str: str = "cpu",
-    include_4mb: bool = False,
-    seed_offset: int | None = None,
-    exp_id: str = "",
-    role: str = "candidate",
-    heartbeat_fn: Callable[[], None] | None = None,
-    heartbeat_every: int = 25,
-    save_checkpoint_path: Path | None = None,
+    split: str,
+    arena_mix: str,
+    eff_seed_offset: int,
+    seed_check: dict[str, Any],
+    stream_hash: str,
+    use_amp: bool,
+    device: torch.device,
+    eval_bundle: dict[str, Any],
+    legacy_suite: dict[str, Any],
+    know_store: Any,
+    tot_params: int,
+    useful_frac: float,
+    init_loss: float,
+    final_loss: float,
+    abort_reason: str,
+    t0: float,
+    setup_sec: float,
+    train_sec: float,
+    used_cuda_graph: bool,
+    cg_capture_sec: float,
+    cg_error: str,
+    wave_streams: int,
+    exp_id: str,
+    role: str,
+    heartbeat_fn: Callable[[], None] | None,
+    save_checkpoint_path: Path | None,
+    eval_mode: str = "full",
 ) -> dict[str, Any]:
-    """Train and evaluate an `EverEvoGraph` from fresh weights using the exact reference scorer."""
-    t0 = time.monotonic()
-    device = _resolve_strict_device(device_str)
+    """Shared reference evaluation + packaging for both single-slot and multi-stream GPU wave trials.
 
-    # Resolve & strictly validate disjoint Ever_Evo seed namespace BEFORE instantiating ANY worlds!
-    eff_seed_offset = (
-        allocate_ever_evo_seed_offset(split, slot_index=0)
-        if (seed_offset is None or int(seed_offset) == 0)
-        else int(seed_offset)
-    )
-    seed_check = validate_derived_seeds_disjoint(split, eff_seed_offset)
-
-    # Verify graph statically before compiling
-    v_rep = verify_graph_v1(
-        graph,
-        CampaignPolicy(
-            require_feedback_cycle=False,
-            require_reachable_external_read=False,
-        ),
-    )
-    if not v_rep["valid"]:
-        return {
-            "exp_id": exp_id or f"ee_{graph.canonical_hash[:10]}_s{seed}",
-            "arch_id": f"EE_{graph.canonical_hash[:12]}",
-            "canonical_hash": graph.canonical_hash,
-            "role": role,
-            "seed": int(seed),
-            "stable": False,
-            "abort_reason": f"invalid_graph:{v_rep['errors']}",
-            "seconds": round(time.monotonic() - t0, 4),
-            "metrics": {},
-            "cost": {},
-        }
-
-    # Race-safe stream cache build/load; supports tiny smoke batch_size (<32) by slicing a 32-row stream cleanly!
-    req_bs = max(1, int(batch_size))
-    stream_bs = max(32, ((req_bs + 15) // 16) * 16)
-    lock_key = f"s{int(seed)}_st{int(steps)}_bs{stream_bs}_{arena_mix}"
-    with _stream_cache_file_lock(Path(stream_cache_dir), lock_key):
-        batches_cpu, wids_cpu, masks_cpu, train_pack, stream_hash = build_or_load_stream_v10(
-            Path(stream_cache_dir), seed=int(seed), steps=int(steps), batch_size=int(stream_bs), arena_mix=arena_mix,
-        )
-    if req_bs < stream_bs:
-        batches_cpu = batches_cpu[:, :req_bs]
-        wids_cpu = wids_cpu[:, :req_bs]
-        masks_cpu = masks_cpu[:, :req_bs]
-    train_store = train_pack.to_device(device)
-
-    eval_bundle, legacy_suite = _get_cached_eval_suites(split, eval_n, eff_seed_offset, include_4mb, arena_mix)
-    know_store = eval_bundle["pack"].to_device(device)
-
-    net = CompiledEverEvoModel(graph, seed=int(seed)).to(device)
-    params = [p for p in net.parameters() if p.requires_grad]
-    tot_params = int(sum(p.numel() for p in net.parameters()))
-    opt = torch.optim.AdamW(
-        params,
-        lr=lr_peak,
-        betas=(0.9, 0.98),
-        weight_decay=0.01,
-        fused=(device.type == "cuda"),
-    )
-
-    B = int(batches_cpu.shape[1])
-    T = int(batches_cpu.shape[2])
-    useful_frac = float(masks_cpu.mean())
-    steps_done = 0
-    init_loss = 0.0
-    final_loss = 0.0
-    abort_reason = ""
-    nonfin_skips = 0
-    use_amp = device.type == "cuda"
-
-    lr_sched = make_lr_schedule_v4(int(steps), lr_peak, torch.device("cpu"))
-    setup_sec = max(0.0, time.monotonic() - t0)
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
-    t_train0 = time.monotonic()
-    net.train()
-
-    # Exact-step CUDA Graph acceleration on compact-store CUDA runs (~4x single-stream, ~12x multi-stream H200 speedup!).
-    # Preserves EXACT fresh initial weights & zeroed AdamW moments after 2-step stream warmup + capture (zero extra steps!),
-    # checks loss/grad finiteness periodically without per-step sync stalls, and falls back seamlessly to eager if capture fails!
-    used_cuda_graph = False
-    cg_capture_sec = 0.0
-    can_try_cg = (
-        device.type == "cuda"
-        and int(steps) >= 8
-        and (train_store.n_l0 * train_store.n_l1) <= 128
-        and len(params) > 0
-        and os.environ.get("EVER_EVO_DISABLE_CUDA_GRAPH", "0") != "1"
-    )
-    if can_try_cg:
-        init_sd_cg = {k: v.detach().clone() for k, v in net.state_dict().items()}
-        try:
-            if hasattr(torch.autograd.graph, "set_warn_on_accumulate_grad_stream_mismatch"):
-                torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False)
-            t_cg0 = time.monotonic()
-            wrap_cg = StaticGraphTrainModule(net, train_store.keys, train_store.vals).to(device).train()
-            batches_gpu = torch.as_tensor(batches_cpu, device=device, dtype=torch.long)
-            wids_gpu = torch.as_tensor(wids_cpu, device=device, dtype=torch.long)
-            masks_gpu = torch.as_tensor(masks_cpu, device=device, dtype=torch.bool)
-            lr_sched_gpu = lr_sched.to(device=device, dtype=torch.float32)
-
-            s_bt = batches_gpu[0].clone()
-            s_bw = wids_gpu[0].clone()
-            s_bm = masks_gpu[0].clone()
-            lr_buf = lr_sched_gpu[0].clone()
-            opt_cg = torch.optim.AdamW(
-                params,
-                lr=lr_buf,
-                betas=(0.9, 0.98),
-                weight_decay=0.01,
-                fused=True,
-                capturable=True,
-            )
-
-            cap_stream = torch.cuda.Stream(device=device)
-            cap_stream.wait_stream(torch.cuda.current_stream(device))
-            with torch.cuda.stream(cap_stream):
-                for _w_i in range(2):
-                    opt_cg.zero_grad(set_to_none=(_w_i == 0))
-                    lo_w = wrap_cg(s_bt, s_bw)
-                    loss_w = compute_mixed_ce_loss_v9(lo_w, s_bt, s_bw, s_bm)
-                    loss_w.backward()
-                    torch.nn.utils.clip_grad_norm_(params, 1.0)
-                    opt_cg.step()
-            torch.cuda.current_stream(device).wait_stream(cap_stream)
-            torch.cuda.synchronize(device)
-
-            # Verify finite warmup BEFORE committing to CUDA Graph (if step-0 blows up, let eager handle exact abort/skips!)
-            if not math.isfinite(float(loss_w.item())):
-                raise RuntimeError("nonfinite_warmup_fallback_to_eager")
-
-            cg = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(cg, stream=cap_stream):
-                opt_cg.zero_grad(set_to_none=False)
-                lo_g = wrap_cg(s_bt, s_bw)
-                loss_buf = compute_mixed_ce_loss_v9(lo_g, s_bt, s_bw, s_bm)
-                loss_buf.backward()
-                gn_buf = torch.nn.utils.clip_grad_norm_(params, 1.0)
-                opt_cg.step()
-            torch.cuda.current_stream(device).wait_stream(cap_stream)
-            torch.cuda.synchronize(device)
-
-            # Restore EXACT initial fresh weights & zeroed AdamW state IN-PLACE (preserving captured CUDA pointers!)
-            with torch.no_grad():
-                for k_sd, t_sd in net.state_dict().items():
-                    t_sd.copy_(init_sd_cg[k_sd])
-                for st_d in opt_cg.state.values():
-                    for sv in st_d.values():
-                        if torch.is_tensor(sv):
-                            sv.zero_()
-                for p in params:
-                    if p.grad is not None:
-                        p.grad.zero_()
-            torch.cuda.synchronize(device)
-            cg_capture_sec = round(time.monotonic() - t_cg0, 4)
-            used_cuda_graph = True
-
-            # Execute EXACTLY `1..steps` training steps via pure GPU replay!
-            check_steps = {1, 5, 10, 40, 90, int(steps)}
-            for st in range(1, int(steps) + 1):
-                if heartbeat_fn is not None and (st == 1 or (st % max(1, int(heartbeat_every)) == 0)):
-                    heartbeat_fn()
-                s_bt.copy_(batches_gpu[st - 1])
-                s_bw.copy_(wids_gpu[st - 1])
-                s_bm.copy_(masks_gpu[st - 1])
-                lr_buf.copy_(lr_sched_gpu[st - 1])
-                cg.replay()
-                steps_done = st
-                if (st in check_steps) or (st % 50 == 0):
-                    lv = float(loss_buf.item())
-                    gnv = float(gn_buf.item())
-                    if st == 1:
-                        init_loss = lv
-                    if not math.isfinite(lv):
-                        abort_reason = "nan_loss"
-                        break
-                    if not math.isfinite(gnv):
-                        abort_reason = "nan_grad_repeated"
-                        break
-                    final_loss = lv
-        except Exception:
-            # Seamless clean fallback: restore exact initial weights & run standard eager loop!
-            used_cuda_graph = False
-            steps_done = 0
-            init_loss = 0.0
-            final_loss = 0.0
-            abort_reason = ""
-            with torch.no_grad():
-                for k_sd, t_sd in net.state_dict().items():
-                    t_sd.copy_(init_sd_cg[k_sd])
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
-
-    if not used_cuda_graph:
-        for st in range(1, int(steps) + 1):
-            if heartbeat_fn is not None and (st == 1 or (st % max(1, int(heartbeat_every)) == 0)):
-                heartbeat_fn()
-            lr_now = float(lr_sched[st - 1].item())
-            for pg in opt.param_groups:
-                pg["lr"] = lr_now
-            bt = torch.as_tensor(batches_cpu[st - 1], device=device, dtype=torch.long)
-            bw = torch.as_tensor(wids_cpu[st - 1], device=device, dtype=torch.long)
-            bm = torch.as_tensor(masks_cpu[st - 1], device=device, dtype=torch.bool)
-
-            opt.zero_grad(set_to_none=True)
-            logits = net.forward_logits(bt, world_store=train_store, world_ids=bw, force_fp32=(not use_amp))
-            loss = compute_mixed_ce_loss_v9(logits, bt, bw, bm)
-            lv = float(loss.item())
-            if st == 1:
-                init_loss = lv
-            if not math.isfinite(lv):
-                abort_reason = "nan_loss"
-                break
-            loss.backward()
-            gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
-            if not bool(torch.isfinite(gn).item()):
-                nonfin_skips += 1
-                opt.zero_grad(set_to_none=True)
-                if nonfin_skips >= 5:
-                    abort_reason = "nan_grad_repeated"
-                    break
-                continue
-            opt.step()
-            final_loss = lv
-            steps_done = st
-
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
-    train_sec = max(1e-6, time.monotonic() - t_train0)
-    tps = float((steps_done * B * T) / train_sec)
+    `eval_mode="full"` runs the exact multi-axis Rung-2 reference scorer (100% identical to v9.5).
+    `eval_mode="r0_screen"` runs a fast ~1-2s screening probe (knowledge + 1-pair world swap + hop2_cf + loss slope)
+    strictly tagged for Rung-0 screening (`rung=0`), never entering Rung-2 leaderboards or `mechanism_vault`.
+    """
+    tps = float((steps_done * B * T) / max(1e-6, train_sec))
     useful_tps = tps * useful_frac
     proto_contract = build_eval_protocol_contract(
         split=split,
@@ -621,6 +435,7 @@ def run_ever_evo_trial(
         "device_str": str(device),
         "stream_hash": stream_hash,
         "weights_reused": False,
+        "eval_mode": str(eval_mode),
     }
 
     if abort_reason:
@@ -642,14 +457,111 @@ def run_ever_evo_trial(
                 "tokens_per_second": round(tps, 2),
                 "setup_seconds": round(setup_sec, 4),
                 "train_seconds": round(train_sec, 4),
+                "used_cuda_graph": bool(used_cuda_graph),
+                "cuda_graph_capture_seconds": float(cg_capture_sec),
+                "cuda_graph_error": str(cg_error),
+                "wave_streams": int(wave_streams),
             },
         }
 
-    # --- Full Multi-Axis Reference Scorer & Causal Evaluation ---
     t_eval0 = time.monotonic()
     net.eval()
     if heartbeat_fn is not None:
         heartbeat_fn()
+
+    # Fast Rung-0 screening mode (~1-2s eval): knowledge + 1-pair swap + hop2_cf + loss slope
+    if str(eval_mode) == "r0_screen":
+        k_acc, k_tel = evaluate_knowledge_suite_v9(
+            net, eval_bundle["suite"], know_store, device, batch_size=min(64, max(8, B)), tasks=KNOWLEDGE_TASKS_V9
+        )
+        know_nonfin = bool(k_tel.get("nonfinite", False))
+        max_psi_k = float(k_tel.get("max_abs_psi", 0.0))
+        if know_nonfin or (not math.isfinite(max_psi_k)) or max_psi_k >= 200.0:
+            reason = "eval_nonfinite" if (know_nonfin or not math.isfinite(max_psi_k)) else "eval_state_blowup"
+            return {
+                "exp_id": exp_id or f"ee_{graph.canonical_hash[:10]}_s{seed}",
+                "arch_id": f"EE_{graph.canonical_hash[:12]}",
+                "canonical_hash": graph.canonical_hash,
+                "role": role,
+                "seed": int(seed),
+                "stable": False,
+                "abort_reason": reason,
+                "steps_done": steps_done,
+                "seconds": round(time.monotonic() - t0, 4),
+                "protocol": proto_full,
+                "metrics": {
+                    "init_loss": round(init_loss, 5),
+                    "final_loss": round(final_loss, 5),
+                    "max_abs_psi": float(max_psi_k) if math.isfinite(max_psi_k) else 999.0,
+                    "knowledge_nonfinite": know_nonfin,
+                },
+                "cost": {
+                    "parameters": tot_params,
+                    "total_state_floats": int(net.total_state_floats),
+                    "tokens_per_second": round(tps, 2),
+                    "setup_seconds": round(setup_sec, 4),
+                    "train_seconds": round(train_sec, 4),
+                    "used_cuda_graph": bool(used_cuda_graph),
+                    "cuda_graph_capture_seconds": float(cg_capture_sec),
+                    "cuda_graph_error": str(cg_error),
+                    "wave_streams": int(wave_streams),
+                },
+            }
+        sp_list = eval_bundle.get("swap_bench_pairs") or []
+        swap_probe = eval_world_swap_extended_v10(net, sp_list[0], device) if sp_list else {}
+        hop2_probe = eval_second_hop_counterfactual_v10(net, eval_bundle["hop2_cf"], device)
+        k_mean = float(sum(float(v) for v in k_acc.values()) / max(1, len(k_acc)))
+        eval_sec = max(0.0, time.monotonic() - t_eval0)
+        total_sec = max(1e-6, time.monotonic() - t0)
+        e2e_tps = float((steps_done * B * T) / total_sec)
+        loss_slope = round(float(init_loss - final_loss), 5)
+        return {
+            "exp_id": exp_id or f"ee_{graph.canonical_hash[:10]}_s{seed}",
+            "arch_id": f"EE_{graph.canonical_hash[:12]}",
+            "canonical_hash": graph.canonical_hash,
+            "role": role,
+            "seed": int(seed),
+            "stable": True,
+            "abort_reason": "",
+            "steps_done": steps_done,
+            "seconds": round(total_sec, 4),
+            "protocol": proto_full,
+            "metrics": {
+                "quality_q": round(k_mean, 6),
+                "knowledge_mean": round(k_mean, 6),
+                "knowledge_task_scores": {tname: round(float(tv), 6) for tname, tv in sorted(k_acc.items())},
+                "init_loss": round(init_loss, 5),
+                "final_loss": round(final_loss, 5),
+                "loss_slope": loss_slope,
+                "max_abs_psi": round(float(max_psi_k), 4),
+                "world_swap_probe": swap_probe,
+                "hop2_cf_probe": hop2_probe,
+                "reg_telemetry": {
+                    "bytes_read_per_tok": float(k_tel.get("bytes_read_per_tok", 0.0)),
+                    "reads_per_eval_pos": float(k_tel.get("reads_per_eval_pos", 0.0)),
+                    "pre_answer_bytes_per_pos": float(k_tel.get("pre_answer_bytes_per_pos", 0.0)),
+                    "post_answer_pad_bytes_per_pos": float(k_tel.get("post_answer_pad_bytes_per_pos", 0.0)),
+                },
+            },
+            "cost": {
+                "parameters": tot_params,
+                "total_state_floats": int(net.total_state_floats),
+                "combined_live_state_bytes": int(net.combined_live_state_bytes),
+                "tokens_per_second": round(tps, 2),
+                "useful_tokens_per_second": round(useful_tps, 2),
+                "end_to_end_tokens_per_second": round(e2e_tps, 2),
+                "setup_seconds": round(setup_sec, 4),
+                "train_seconds": round(train_sec, 4),
+                "eval_seconds": round(eval_sec, 4),
+                "seconds": round(total_sec, 4),
+                "used_cuda_graph": bool(used_cuda_graph),
+                "cuda_graph_capture_seconds": float(cg_capture_sec),
+                "cuda_graph_error": str(cg_error),
+                "wave_streams": int(wave_streams),
+            },
+        }
+
+    # --- Full Multi-Axis Reference Scorer & Causal Evaluation (Rung 2) ---
     leg_metrics, leg_tel = _eval_legacy_suite_compact(net, legacy_suite, device, batch_size=min(64, max(8, B)))
     leg_axes = score_axes_v5(leg_metrics, arena_mix=arena_mix)
 
@@ -687,6 +599,10 @@ def run_ever_evo_trial(
                 "tokens_per_second": round(tps, 2),
                 "setup_seconds": round(setup_sec, 4),
                 "train_seconds": round(train_sec, 4),
+                "used_cuda_graph": bool(used_cuda_graph),
+                "cuda_graph_capture_seconds": float(cg_capture_sec),
+                "cuda_graph_error": str(cg_error),
+                "wave_streams": int(wave_streams),
             },
         }
 
@@ -738,7 +654,6 @@ def run_ever_evo_trial(
         tmp_ckpt.replace(ckpt_p)
         saved_ckpt_str = str(ckpt_p)
 
-    # Record ALL individual task scores cleanly!
     legacy_task_scores = {
         tname: {
             "accuracy": round(float(tv.get("accuracy", 0.0)), 6),
@@ -806,11 +721,680 @@ def run_ever_evo_trial(
             "seconds": round(total_sec, 4),
             "used_cuda_graph": bool(used_cuda_graph),
             "cuda_graph_capture_seconds": float(cg_capture_sec),
+            "cuda_graph_error": str(cg_error),
+            "wave_streams": int(wave_streams),
         },
     }
     if saved_ckpt_str:
         out_trial["checkpoint_path"] = saved_ckpt_str
     return out_trial
+
+
+def run_ever_evo_trial(
+    graph: EverEvoGraph,
+    *,
+    seed: int,
+    steps: int,
+    batch_size: int,
+    eval_n: int,
+    stream_cache_dir: Path,
+    split: str = "smoke",
+    arena_mix: str = "v5_reasoning",
+    lr_peak: float = 1.5e-3,
+    device_str: str = "cpu",
+    include_4mb: bool = False,
+    seed_offset: int | None = None,
+    exp_id: str = "",
+    role: str = "candidate",
+    heartbeat_fn: Callable[[], None] | None = None,
+    heartbeat_every: int = 25,
+    save_checkpoint_path: Path | None = None,
+    eval_mode: str = "full",
+    disable_cuda_graph: bool = False,
+) -> dict[str, Any]:
+    """Train and evaluate an `EverEvoGraph` from fresh weights using the exact reference scorer."""
+    t0 = time.monotonic()
+    device = _resolve_strict_device(device_str)
+
+    # Resolve & strictly validate disjoint Ever_Evo seed namespace BEFORE instantiating ANY worlds!
+    eff_seed_offset = (
+        allocate_ever_evo_seed_offset(split, slot_index=0)
+        if (seed_offset is None or int(seed_offset) == 0)
+        else int(seed_offset)
+    )
+    seed_check = validate_derived_seeds_disjoint(split, eff_seed_offset)
+
+    # Verify graph statically before compiling
+    v_rep = verify_graph_v1(
+        graph,
+        CampaignPolicy(
+            require_feedback_cycle=False,
+            require_reachable_external_read=False,
+        ),
+    )
+    if not v_rep["valid"]:
+        return {
+            "exp_id": exp_id or f"ee_{graph.canonical_hash[:10]}_s{seed}",
+            "arch_id": f"EE_{graph.canonical_hash[:12]}",
+            "canonical_hash": graph.canonical_hash,
+            "role": role,
+            "seed": int(seed),
+            "stable": False,
+            "abort_reason": f"invalid_graph:{v_rep['errors']}",
+            "seconds": round(time.monotonic() - t0, 4),
+            "metrics": {},
+            "cost": {},
+        }
+
+    # Race-safe stream cache build/load; supports tiny smoke batch_size (<32) by slicing a 32-row stream cleanly!
+    req_bs = max(1, int(batch_size))
+    stream_bs = max(32, ((req_bs + 15) // 16) * 16)
+    lock_key = f"s{int(seed)}_st{int(steps)}_bs{stream_bs}_{arena_mix}"
+    with _stream_cache_file_lock(Path(stream_cache_dir), lock_key):
+        batches_cpu, wids_cpu, masks_cpu, train_pack, stream_hash = build_or_load_stream_v10(
+            Path(stream_cache_dir), seed=int(seed), steps=int(steps), batch_size=int(stream_bs), arena_mix=arena_mix,
+        )
+    if req_bs < stream_bs:
+        batches_cpu = batches_cpu[:, :req_bs]
+        wids_cpu = wids_cpu[:, :req_bs]
+        masks_cpu = masks_cpu[:, :req_bs]
+    train_store = train_pack.to_device(device)
+
+    eval_bundle, legacy_suite = _get_cached_eval_suites(split, eval_n, eff_seed_offset, include_4mb, arena_mix)
+    know_store = _get_cached_know_store(split, eval_n, eff_seed_offset, include_4mb, arena_mix, eval_bundle, device)
+
+    net = CompiledEverEvoModel(graph, seed=int(seed)).to(device)
+    params = [p for p in net.parameters() if p.requires_grad]
+    tot_params = int(sum(p.numel() for p in net.parameters()))
+    opt = torch.optim.AdamW(
+        params,
+        lr=lr_peak,
+        betas=(0.9, 0.98),
+        weight_decay=0.01,
+        fused=(device.type == "cuda"),
+    )
+
+    B = int(batches_cpu.shape[1])
+    T = int(batches_cpu.shape[2])
+    useful_frac = float(masks_cpu.mean())
+    steps_done = 0
+    init_loss = 0.0
+    final_loss = 0.0
+    abort_reason = ""
+    nonfin_skips = 0
+    use_amp = device.type == "cuda"
+
+    lr_sched = make_lr_schedule_v4(int(steps), lr_peak, torch.device("cpu"))
+    setup_sec = max(0.0, time.monotonic() - t0)
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    t_train0 = time.monotonic()
+    net.train()
+
+    # Exact-step CUDA Graph acceleration on compact-store CUDA runs (~4x single-stream, ~12x multi-stream H200 speedup!).
+    used_cuda_graph = False
+    cg_capture_sec = 0.0
+    cg_error = ""
+    can_try_cg = (
+        (not disable_cuda_graph)
+        and device.type == "cuda"
+        and int(steps) >= 8
+        and (train_store.n_l0 * train_store.n_l1) <= 128
+        and len(params) > 0
+        and os.environ.get("EVER_EVO_DISABLE_CUDA_GRAPH", "0") != "1"
+    )
+    if can_try_cg:
+        init_sd_cg = {k: v.detach().clone() for k, v in net.state_dict().items()}
+        try:
+            if hasattr(torch.autograd.graph, "set_warn_on_accumulate_grad_stream_mismatch"):
+                torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False)
+            t_cg0 = time.monotonic()
+            wrap_cg = StaticGraphTrainModule(net, train_store.keys, train_store.vals).to(device).train()
+            batches_gpu = torch.as_tensor(batches_cpu, device=device, dtype=torch.long)
+            wids_gpu = torch.as_tensor(wids_cpu, device=device, dtype=torch.long)
+            masks_gpu = torch.as_tensor(masks_cpu, device=device, dtype=torch.bool)
+            lr_sched_gpu = lr_sched.to(device=device, dtype=torch.float32)
+
+            s_bt = batches_gpu[0].clone()
+            s_bw = wids_gpu[0].clone()
+            s_bm = masks_gpu[0].clone()
+            lr_buf = lr_sched_gpu[0].clone()
+            opt_cg = torch.optim.AdamW(
+                params,
+                lr=lr_buf,
+                betas=(0.9, 0.98),
+                weight_decay=0.01,
+                fused=True,
+                capturable=True,
+            )
+
+            cap_stream = torch.cuda.Stream(device=device)
+            cap_stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(cap_stream):
+                for _w_i in range(2):
+                    opt_cg.zero_grad(set_to_none=(_w_i == 0))
+                    lo_w = wrap_cg(s_bt, s_bw)
+                    loss_w = compute_mixed_ce_loss_v9(lo_w, s_bt, s_bw, s_bm)
+                    loss_w.backward()
+                    torch.nn.utils.clip_grad_norm_(params, 1.0)
+                    opt_cg.step()
+            torch.cuda.current_stream(device).wait_stream(cap_stream)
+            torch.cuda.synchronize(device)
+
+            if not math.isfinite(float(loss_w.item())):
+                raise RuntimeError("nonfinite_warmup_fallback_to_eager")
+
+            cg = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cg, stream=cap_stream):
+                opt_cg.zero_grad(set_to_none=False)
+                lo_g = wrap_cg(s_bt, s_bw)
+                loss_buf = compute_mixed_ce_loss_v9(lo_g, s_bt, s_bw, s_bm)
+                loss_buf.backward()
+                gn_buf = torch.nn.utils.clip_grad_norm_(params, 1.0)
+                opt_cg.step()
+            torch.cuda.current_stream(device).wait_stream(cap_stream)
+            torch.cuda.synchronize(device)
+
+            with torch.no_grad():
+                for k_sd, t_sd in net.state_dict().items():
+                    t_sd.copy_(init_sd_cg[k_sd])
+                for st_d in opt_cg.state.values():
+                    for sv in st_d.values():
+                        if torch.is_tensor(sv):
+                            sv.zero_()
+                for p in params:
+                    if p.grad is not None:
+                        p.grad.zero_()
+            torch.cuda.synchronize(device)
+            cg_capture_sec = round(time.monotonic() - t_cg0, 4)
+            used_cuda_graph = True
+
+            check_steps = {1, 5, 10, 40, 90, int(steps)}
+            for st in range(1, int(steps) + 1):
+                if heartbeat_fn is not None and (st == 1 or (st % max(1, int(heartbeat_every)) == 0)):
+                    heartbeat_fn()
+                s_bt.copy_(batches_gpu[st - 1])
+                s_bw.copy_(wids_gpu[st - 1])
+                s_bm.copy_(masks_gpu[st - 1])
+                lr_buf.copy_(lr_sched_gpu[st - 1])
+                cg.replay()
+                steps_done = st
+                if (st in check_steps) or (st % 50 == 0):
+                    lv = float(loss_buf.item())
+                    gnv = float(gn_buf.item())
+                    if st == 1:
+                        init_loss = lv
+                    if not math.isfinite(lv):
+                        abort_reason = "nan_loss"
+                        break
+                    if not math.isfinite(gnv):
+                        abort_reason = "nan_grad_repeated"
+                        break
+                    final_loss = lv
+            del cg, opt_cg, wrap_cg, batches_gpu, wids_gpu, masks_gpu, lr_sched_gpu
+        except Exception as cg_exc:
+            cg_error = f"{type(cg_exc).__name__}: {cg_exc}"[:200]
+            used_cuda_graph = False
+            steps_done = 0
+            init_loss = 0.0
+            final_loss = 0.0
+            abort_reason = ""
+            with torch.no_grad():
+                for k_sd, t_sd in net.state_dict().items():
+                    t_sd.copy_(init_sd_cg[k_sd])
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+
+    if not used_cuda_graph:
+        for st in range(1, int(steps) + 1):
+            if heartbeat_fn is not None and (st == 1 or (st % max(1, int(heartbeat_every)) == 0)):
+                heartbeat_fn()
+            lr_now = float(lr_sched[st - 1].item())
+            for pg in opt.param_groups:
+                pg["lr"] = lr_now
+            bt = torch.as_tensor(batches_cpu[st - 1], device=device, dtype=torch.long)
+            bw = torch.as_tensor(wids_cpu[st - 1], device=device, dtype=torch.long)
+            bm = torch.as_tensor(masks_cpu[st - 1], device=device, dtype=torch.bool)
+
+            opt.zero_grad(set_to_none=True)
+            logits = net.forward_logits(bt, world_store=train_store, world_ids=bw, force_fp32=(not use_amp))
+            loss = compute_mixed_ce_loss_v9(logits, bt, bw, bm)
+            lv = float(loss.item())
+            if st == 1:
+                init_loss = lv
+            if not math.isfinite(lv):
+                abort_reason = "nan_loss"
+                break
+            loss.backward()
+            gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
+            if not bool(torch.isfinite(gn).item()):
+                nonfin_skips += 1
+                opt.zero_grad(set_to_none=True)
+                if nonfin_skips >= 5:
+                    abort_reason = "nan_grad_repeated"
+                    break
+                continue
+            opt.step()
+            final_loss = lv
+            steps_done = st
+
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    train_sec = max(1e-6, time.monotonic() - t_train0)
+
+    return _evaluate_and_package_trial(
+        net=net,
+        graph=graph,
+        seed=int(seed),
+        steps=int(steps),
+        steps_done=int(steps_done),
+        req_bs=req_bs,
+        B=B,
+        T=T,
+        eval_n=int(eval_n),
+        split=split,
+        arena_mix=arena_mix,
+        eff_seed_offset=eff_seed_offset,
+        seed_check=seed_check,
+        stream_hash=stream_hash,
+        use_amp=use_amp,
+        device=device,
+        eval_bundle=eval_bundle,
+        legacy_suite=legacy_suite,
+        know_store=know_store,
+        tot_params=tot_params,
+        useful_frac=useful_frac,
+        init_loss=init_loss,
+        final_loss=final_loss,
+        abort_reason=abort_reason,
+        t0=t0,
+        setup_sec=setup_sec,
+        train_sec=train_sec,
+        used_cuda_graph=used_cuda_graph,
+        cg_capture_sec=cg_capture_sec,
+        cg_error=cg_error,
+        wave_streams=1,
+        exp_id=exp_id,
+        role=role,
+        heartbeat_fn=heartbeat_fn,
+        save_checkpoint_path=save_checkpoint_path,
+        eval_mode=eval_mode,
+    )
+
+
+def run_ever_evo_trial_wave_cuda(
+    specs: list[dict[str, Any]],
+    *,
+    device_str: str = "cuda:0",
+    heartbeat_all_fn: Callable[[], None] | None = None,
+    heartbeat_every: int = 50,
+) -> list[dict[str, Any]]:
+    """Run K trials simultaneously in ONE CUDA process using K dedicated CUDA Graph streams!
+
+    Eliminates multi-process CUDA context-switch serialization (~5.7x aggregate H200 speedup:
+    ~590k tok/s/GPU vs ~104k tok/s/GPU across 8 separate OS processes, at ~10x lower VRAM!),
+    shares GPU batch/world tensors across identical `(seed, steps, bs, arena_mix)` keys,
+    preserves exact deterministic per-seed initialization & per-slot isolation on NaN or capture
+    fallback, and evaluates every completed model with the exact shared `_evaluate_and_package_trial`!
+    """
+    if not specs:
+        return []
+    device = _resolve_strict_device(device_str)
+    if (
+        len(specs) <= 1
+        or device.type != "cuda"
+        or os.environ.get("EVER_EVO_DISABLE_CUDA_GRAPH", "0") == "1"
+    ):
+        return [
+            run_ever_evo_trial(
+                sp["graph"],
+                seed=int(sp["seed"]),
+                steps=int(sp["steps"]),
+                batch_size=int(sp["batch_size"]),
+                eval_n=int(sp["eval_n"]),
+                stream_cache_dir=Path(sp["stream_cache_dir"]),
+                split=str(sp.get("split", "smoke")),
+                arena_mix=str(sp.get("arena_mix", "v5_reasoning")),
+                lr_peak=float(sp.get("lr_peak", 1.5e-3)),
+                device_str=str(device),
+                include_4mb=bool(sp.get("include_4mb", False)),
+                seed_offset=sp.get("seed_offset"),
+                exp_id=str(sp.get("exp_id", "")),
+                role=str(sp.get("role", "candidate")),
+                heartbeat_fn=heartbeat_all_fn,
+                heartbeat_every=heartbeat_every,
+                save_checkpoint_path=sp.get("save_checkpoint_path"),
+                eval_mode=str(sp.get("eval_mode", "full")),
+            )
+            for sp in specs
+        ]
+
+    t_wave0 = time.monotonic()
+    if hasattr(torch.autograd.graph, "set_warn_on_accumulate_grad_stream_mismatch"):
+        torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False)
+
+    results: list[dict[str, Any] | None] = [None] * len(specs)
+    fallback_indices: list[tuple[int, str]] = []
+    shared_streams_gpu: dict[tuple, dict[str, Any]] = {}
+    cg_slots: list[dict[str, Any]] = []
+
+    # 1) Prepare shared training streams on GPU + capture each slot's exact CUDA Graph sequentially on its own stream!
+    for idx, sp in enumerate(specs):
+        t_slot0 = time.monotonic()
+        graph: EverEvoGraph = sp["graph"]
+        seed = int(sp["seed"])
+        steps = int(sp["steps"])
+        req_bs = max(1, int(sp["batch_size"]))
+        eval_n = int(sp["eval_n"])
+        split = str(sp.get("split", "smoke"))
+        arena_mix = str(sp.get("arena_mix", "v5_reasoning"))
+        lr_peak = float(sp.get("lr_peak", 1.5e-3))
+        include_4mb = bool(sp.get("include_4mb", False))
+        seed_offset = sp.get("seed_offset")
+        exp_id = str(sp.get("exp_id", ""))
+        role = str(sp.get("role", "candidate"))
+        eval_mode = str(sp.get("eval_mode", "full"))
+        stream_cache_dir = Path(sp["stream_cache_dir"])
+
+        eff_seed_offset = (
+            allocate_ever_evo_seed_offset(split, slot_index=0)
+            if (seed_offset is None or int(seed_offset) == 0)
+            else int(seed_offset)
+        )
+        seed_check = validate_derived_seeds_disjoint(split, eff_seed_offset)
+
+        v_rep = verify_graph_v1(
+            graph,
+            CampaignPolicy(require_feedback_cycle=False, require_reachable_external_read=False),
+        )
+        if not v_rep["valid"]:
+            results[idx] = {
+                "exp_id": exp_id or f"ee_{graph.canonical_hash[:10]}_s{seed}",
+                "arch_id": f"EE_{graph.canonical_hash[:12]}",
+                "canonical_hash": graph.canonical_hash,
+                "role": role,
+                "seed": seed,
+                "stable": False,
+                "abort_reason": f"invalid_graph:{v_rep['errors']}",
+                "seconds": round(time.monotonic() - t_slot0, 4),
+                "metrics": {},
+                "cost": {},
+            }
+            continue
+
+        stream_bs = max(32, ((req_bs + 15) // 16) * 16)
+        skey = (str(stream_cache_dir.resolve()), seed, steps, req_bs, stream_bs, arena_mix)
+        if skey not in shared_streams_gpu:
+            lock_key = f"s{seed}_st{steps}_bs{stream_bs}_{arena_mix}"
+            with _stream_cache_file_lock(stream_cache_dir, lock_key):
+                b_cpu, w_cpu, m_cpu, train_pack, stream_hash = build_or_load_stream_v10(
+                    stream_cache_dir, seed=seed, steps=steps, batch_size=stream_bs, arena_mix=arena_mix,
+                )
+            if req_bs < stream_bs:
+                b_cpu = b_cpu[:, :req_bs]
+                w_cpu = w_cpu[:, :req_bs]
+                m_cpu = m_cpu[:, :req_bs]
+            train_store = train_pack.to_device(device)
+            shared_streams_gpu[skey] = {
+                "batches_gpu": torch.as_tensor(b_cpu, device=device, dtype=torch.long),
+                "wids_gpu": torch.as_tensor(w_cpu, device=device, dtype=torch.long),
+                "masks_gpu": torch.as_tensor(m_cpu, device=device, dtype=torch.bool),
+                "train_store": train_store,
+                "stream_hash": stream_hash,
+                "B": int(b_cpu.shape[1]),
+                "T": int(b_cpu.shape[2]),
+                "useful_frac": float(m_cpu.mean()),
+            }
+        sd_gpu = shared_streams_gpu[skey]
+        train_store = sd_gpu["train_store"]
+
+        if steps < 8 or (train_store.n_l0 * train_store.n_l1) > 128:
+            fallback_indices.append((idx, "ineligible_for_wave_cg"))
+            continue
+
+        net = CompiledEverEvoModel(graph, seed=seed).to(device).train()
+        params = [p for p in net.parameters() if p.requires_grad]
+        tot_params = int(sum(p.numel() for p in net.parameters()))
+        if not params:
+            fallback_indices.append((idx, "no_trainable_params"))
+            continue
+
+        init_sd_cg = {k: v.detach().clone() for k, v in net.state_dict().items()}
+        try:
+            t_cg0 = time.monotonic()
+            wrap_cg = StaticGraphTrainModule(net, train_store.keys, train_store.vals).to(device).train()
+            lr_sched_gpu = make_lr_schedule_v4(steps, lr_peak, torch.device("cpu")).to(device=device, dtype=torch.float32)
+            s_bt = sd_gpu["batches_gpu"][0].clone()
+            s_bw = sd_gpu["wids_gpu"][0].clone()
+            s_bm = sd_gpu["masks_gpu"][0].clone()
+            lr_buf = lr_sched_gpu[0].clone()
+            opt_cg = torch.optim.AdamW(
+                params,
+                lr=lr_buf,
+                betas=(0.9, 0.98),
+                weight_decay=0.01,
+                fused=True,
+                capturable=True,
+            )
+            cap_stream = torch.cuda.Stream(device=device)
+            cap_stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(cap_stream):
+                for _w_i in range(2):
+                    opt_cg.zero_grad(set_to_none=(_w_i == 0))
+                    lo_w = wrap_cg(s_bt, s_bw)
+                    loss_w = compute_mixed_ce_loss_v9(lo_w, s_bt, s_bw, s_bm)
+                    loss_w.backward()
+                    torch.nn.utils.clip_grad_norm_(params, 1.0)
+                    opt_cg.step()
+            torch.cuda.current_stream(device).wait_stream(cap_stream)
+            torch.cuda.synchronize(device)
+
+            if not math.isfinite(float(loss_w.item())):
+                raise RuntimeError("nonfinite_warmup_fallback_to_eager")
+
+            cg = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cg, stream=cap_stream):
+                opt_cg.zero_grad(set_to_none=False)
+                lo_g = wrap_cg(s_bt, s_bw)
+                loss_buf = compute_mixed_ce_loss_v9(lo_g, s_bt, s_bw, s_bm)
+                loss_buf.backward()
+                gn_buf = torch.nn.utils.clip_grad_norm_(params, 1.0)
+                opt_cg.step()
+            torch.cuda.current_stream(device).wait_stream(cap_stream)
+            torch.cuda.synchronize(device)
+
+            with torch.no_grad():
+                for k_sd, t_sd in net.state_dict().items():
+                    t_sd.copy_(init_sd_cg[k_sd])
+                for st_d in opt_cg.state.values():
+                    for sv in st_d.values():
+                        if torch.is_tensor(sv):
+                            sv.zero_()
+                for p in params:
+                    if p.grad is not None:
+                        p.grad.zero_()
+            torch.cuda.synchronize(device)
+            cg_cap_s = round(time.monotonic() - t_cg0, 4)
+
+            cg_slots.append({
+                "idx": idx,
+                "spec": sp,
+                "graph": graph,
+                "net": net,
+                "wrap_cg": wrap_cg,
+                "opt_cg": opt_cg,
+                "cg": cg,
+                "stream": cap_stream,
+                "batches_gpu": sd_gpu["batches_gpu"],
+                "wids_gpu": sd_gpu["wids_gpu"],
+                "masks_gpu": sd_gpu["masks_gpu"],
+                "lr_sched_gpu": lr_sched_gpu,
+                "s_bt": s_bt,
+                "s_bw": s_bw,
+                "s_bm": s_bm,
+                "lr_buf": lr_buf,
+                "loss_buf": loss_buf,
+                "gn_buf": gn_buf,
+                "steps": steps,
+                "check_steps": {1, 5, 10, 40, 90, steps},
+                "steps_done": 0,
+                "init_loss": 0.0,
+                "final_loss": 0.0,
+                "abort_reason": "",
+                "tot_params": tot_params,
+                "B": sd_gpu["B"],
+                "T": sd_gpu["T"],
+                "useful_frac": sd_gpu["useful_frac"],
+                "stream_hash": sd_gpu["stream_hash"],
+                "eff_seed_offset": eff_seed_offset,
+                "seed_check": seed_check,
+                "cg_capture_sec": cg_cap_s,
+                "t0": t_wave0,
+                "train_end_t": 0.0,
+            })
+        except Exception as cg_exc:
+            del net, init_sd_cg
+            torch.cuda.synchronize(device)
+            fallback_indices.append((idx, f"{type(cg_exc).__name__}: {cg_exc}"[:200]))
+
+    # 2) Execute ALL captured CUDA Graphs SIMULTANEOUSLY across independent CUDA streams in lockstep!
+    n_wave = len(cg_slots)
+    if cg_slots:
+        torch.cuda.synchronize(device)
+        t_train0 = time.monotonic()
+        setup_wave_sec = max(0.0, t_train0 - t_wave0)
+        active = list(cg_slots)
+        max_steps = max(int(sl["steps"]) for sl in active)
+        for st in range(1, max_steps + 1):
+            if not active:
+                break
+            if heartbeat_all_fn is not None and (st == 1 or (st % max(1, int(heartbeat_every)) == 0)):
+                heartbeat_all_fn()
+            # Submit step `st` across ALL active CUDA streams back-to-back with zero host synchronization!
+            for sl in active:
+                if st <= sl["steps"]:
+                    with torch.cuda.stream(sl["stream"]):
+                        sl["s_bt"].copy_(sl["batches_gpu"][st - 1], non_blocking=True)
+                        sl["s_bw"].copy_(sl["wids_gpu"][st - 1], non_blocking=True)
+                        sl["s_bm"].copy_(sl["masks_gpu"][st - 1], non_blocking=True)
+                        sl["lr_buf"].copy_(sl["lr_sched_gpu"][st - 1], non_blocking=True)
+                        sl["cg"].replay()
+                    sl["steps_done"] = st
+            # Periodic finiteness check per slot (syncs ONLY slots hitting check_steps or every 50 steps!)
+            for sl in list(active):
+                if (st in sl["check_steps"]) or (st % 50 == 0) or (st == sl["steps"]):
+                    sl["stream"].synchronize()
+                    lv = float(sl["loss_buf"].item())
+                    gnv = float(sl["gn_buf"].item())
+                    if st == 1:
+                        sl["init_loss"] = lv
+                    if not math.isfinite(lv):
+                        sl["abort_reason"] = "nan_loss"
+                        sl["train_end_t"] = time.monotonic()
+                        active.remove(sl)
+                        continue
+                    if not math.isfinite(gnv):
+                        sl["abort_reason"] = "nan_grad_repeated"
+                        sl["train_end_t"] = time.monotonic()
+                        active.remove(sl)
+                        continue
+                    sl["final_loss"] = lv
+                    if st == sl["steps"]:
+                        sl["train_end_t"] = time.monotonic()
+                        active.remove(sl)
+
+        torch.cuda.synchronize(device)
+        t_train_done = time.monotonic()
+        # Release captured CUDA Graph private memory pools & training batches BEFORE evaluation!
+        for sl in cg_slots:
+            if sl["train_end_t"] <= 0.0:
+                sl["train_end_t"] = t_train_done
+            sl["train_sec"] = max(1e-6, sl["train_end_t"] - t_train0)
+            sl["setup_sec"] = setup_wave_sec
+            for k_del in ("cg", "opt_cg", "wrap_cg", "batches_gpu", "wids_gpu", "masks_gpu", "lr_sched_gpu", "s_bt", "s_bw", "s_bm", "lr_buf", "loss_buf", "gn_buf"):
+                sl.pop(k_del, None)
+        shared_streams_gpu.clear()
+        torch.cuda.empty_cache()
+
+        # 3) Evaluate & package each trained slot using the EXACT shared reference scorer!
+        for sl in cg_slots:
+            sp = sl["spec"]
+            split = str(sp.get("split", "smoke"))
+            eval_n = int(sp["eval_n"])
+            include_4mb = bool(sp.get("include_4mb", False))
+            arena_mix = str(sp.get("arena_mix", "v5_reasoning"))
+            eval_bundle, legacy_suite = _get_cached_eval_suites(split, eval_n, sl["eff_seed_offset"], include_4mb, arena_mix)
+            know_store = _get_cached_know_store(split, eval_n, sl["eff_seed_offset"], include_4mb, arena_mix, eval_bundle, device)
+            results[sl["idx"]] = _evaluate_and_package_trial(
+                net=sl["net"],
+                graph=sl["graph"],
+                seed=int(sp["seed"]),
+                steps=int(sl["steps"]),
+                steps_done=int(sl["steps_done"]),
+                req_bs=max(1, int(sp["batch_size"])),
+                B=int(sl["B"]),
+                T=int(sl["T"]),
+                eval_n=eval_n,
+                split=split,
+                arena_mix=arena_mix,
+                eff_seed_offset=sl["eff_seed_offset"],
+                seed_check=sl["seed_check"],
+                stream_hash=sl["stream_hash"],
+                use_amp=True,
+                device=device,
+                eval_bundle=eval_bundle,
+                legacy_suite=legacy_suite,
+                know_store=know_store,
+                tot_params=sl["tot_params"],
+                useful_frac=sl["useful_frac"],
+                init_loss=sl["init_loss"],
+                final_loss=sl["final_loss"],
+                abort_reason=sl["abort_reason"],
+                t0=sl["t0"],
+                setup_sec=sl["setup_sec"],
+                train_sec=sl["train_sec"],
+                used_cuda_graph=True,
+                cg_capture_sec=sl["cg_capture_sec"],
+                cg_error="",
+                wave_streams=n_wave,
+                exp_id=str(sp.get("exp_id", "")),
+                role=str(sp.get("role", "candidate")),
+                heartbeat_fn=heartbeat_all_fn,
+                save_checkpoint_path=sp.get("save_checkpoint_path"),
+                eval_mode=str(sp.get("eval_mode", "full")),
+            )
+            sl.pop("net", None)
+        torch.cuda.empty_cache()
+
+    # 4) Run any capture-fallback slots cleanly via standard eager path so ZERO jobs are dropped!
+    for f_idx, f_err in fallback_indices:
+        sp = specs[f_idx]
+        fb_res = run_ever_evo_trial(
+            sp["graph"],
+            seed=int(sp["seed"]),
+            steps=int(sp["steps"]),
+            batch_size=int(sp["batch_size"]),
+            eval_n=int(sp["eval_n"]),
+            stream_cache_dir=Path(sp["stream_cache_dir"]),
+            split=str(sp.get("split", "smoke")),
+            arena_mix=str(sp.get("arena_mix", "v5_reasoning")),
+            lr_peak=float(sp.get("lr_peak", 1.5e-3)),
+            device_str=str(device),
+            include_4mb=bool(sp.get("include_4mb", False)),
+            seed_offset=sp.get("seed_offset"),
+            exp_id=str(sp.get("exp_id", "")),
+            role=str(sp.get("role", "candidate")),
+            heartbeat_fn=heartbeat_all_fn,
+            heartbeat_every=heartbeat_every,
+            save_checkpoint_path=sp.get("save_checkpoint_path"),
+            eval_mode=str(sp.get("eval_mode", "full")),
+            disable_cuda_graph=True,
+        )
+        if isinstance(fb_res.get("cost"), dict) and not fb_res["cost"].get("cuda_graph_error"):
+            fb_res["cost"]["cuda_graph_error"] = str(f_err)
+        results[f_idx] = fb_res
+
+    return [r for r in results if r is not None]
 
 
 @torch.no_grad()
@@ -1241,12 +1825,127 @@ class EverEvoQueueRunner:
         self.stream_cache = cfg.stream_cache_dir()
         self.stream_cache.mkdir(parents=True, exist_ok=True)
 
+    def _commit_train_eval_job(
+        self,
+        *,
+        job: dict[str, Any],
+        worker_id: str,
+        g: EverEvoGraph,
+        res: dict[str, Any],
+        eff_dev: str,
+        t_job0: float,
+    ) -> dict[str, Any]:
+        """Validate protocol, insert experiment row (rung=0 for r0_screen, rung=2 for train_eval),
+        complete job, and settle budget inside ONE atomic SQLite transaction."""
+        jid = job["job_id"]
+        attempt_id = job["attempt_id"]
+        pl = job["payload"]
+        charge_key = f"job:{jid}"
+        is_r0 = (job["kind"] == "r0_screen")
+        rung_val = 0 if is_r0 else 2
+
+        res["host_id"] = str(pl.get("host_id", ""))
+        res["device_assigned"] = eff_dev
+        res["physical_gpu_slot"] = self.physical_gpu_slot
+        res["worker_id"] = str(worker_id)
+        res["attempt_id"] = attempt_id
+        actual_s = float(res.get("seconds", max(0.0, time.monotonic() - t_job0)))
+
+        planned_proto = build_eval_protocol_contract(
+            split=str(pl.get("split", "smoke")),
+            steps=int(pl["steps"]),
+            batch_size=int(pl["batch_size"]),
+            eval_n=int(pl["eval_n"]),
+            arena_mix=str(pl.get("arena_mix", self.cfg.arena_mix)),
+            precision="bf16_amp" if eff_dev.startswith("cuda") else "fp32",
+        )
+        planned_core = {k: v for k, v in planned_proto.items() if k != "protocol_fingerprint"}
+        raw_obs_proto = dict(res.get("protocol") or {})
+        is_live_trainer = (run_ever_evo_trial is _REAL_TRIAL_FN_EXEC)
+        if is_live_trainer:
+            merged_proto = dict(raw_obs_proto)
+            missing_live: list[str] = []
+            for int_k in ("steps", "batch_size", "eval_n"):
+                if int_k not in merged_proto or merged_proto[int_k] is None or merged_proto[int_k] == "":
+                    merged_proto[int_k] = 0
+                    missing_live.append(int_k)
+            for str_k in ("eval_protocol_version", "split", "stream_hash"):
+                if str_k not in merged_proto or merged_proto[str_k] is None:
+                    merged_proto[str_k] = ""
+                    missing_live.append(str_k)
+            if "seed_offset" not in merged_proto or merged_proto["seed_offset"] is None or merged_proto["seed_offset"] == "":
+                merged_proto["seed_offset"] = -1
+                missing_live.append("seed_offset")
+            if missing_live:
+                merged_proto["missing_live_fields"] = missing_live
+        else:
+            merged_proto = {**planned_core, **raw_obs_proto}
+        p_chk = verify_protocol_consistency(
+            merged_proto,
+            planned_proto,
+            require_live_fields=is_live_trainer,
+            expected_seed_offset=pl.get("seed_offset"),
+            raw_observed_proto=raw_obs_proto,
+        )
+        merged_proto["protocol_fingerprint"] = p_chk["observed_fingerprint"]
+        res["protocol"] = merged_proto
+        if not p_chk["valid"]:
+            res["stable"] = False
+            res["protocol_drift_errors"] = list(p_chk["errors"])
+            res["abort_reason"] = (
+                f"{res.get('abort_reason')};" if res.get("abort_reason") else ""
+            ) + f"protocol_drift:{';'.join(p_chk['errors'])[:240]}"
+
+        rk_prefix = f"ever_evo:{res['exp_id']}:r0" if is_r0 else f"ever_evo:{res['exp_id']}"
+        exp_rec = {
+            "row_key": f"{rk_prefix}:s{res['seed']}:{pl.get('split', 'smoke')}",
+            "exp_id": res["exp_id"],
+            "source_version": "ever_evo",
+            "arch_id": res["arch_id"],
+            "canonical_hash": res["canonical_hash"],
+            "split": str(pl.get("split", "smoke")),
+            "is_sealed_holdout": False,
+            "is_fixture": bool(pl.get("is_fixture", False)),
+            "rung": rung_val,
+            "seed": int(res["seed"]),
+            "stable": bool(res["stable"]),
+            "quarantined": False,
+            "abort_reason": str(res.get("abort_reason", "")),
+            "origin": str(pl.get("origin", "ever_evo_r0_screen" if is_r0 else "ever_evo_trial")),
+            "stage": str(pl.get("stage", "r0_screen" if is_r0 else "trial")),
+            "gen": int(pl.get("gen", 0)),
+            "anatomy_class": str(pl.get("host_id", "ever_evo")),
+            "host_id": str(pl.get("host_id", "")),
+            "mode": str(pl.get("role", "r0_screen" if is_r0 else "candidate")),
+            "parent_ids": list(g.parent_ids),
+            "root_founders": list(g.root_founders),
+            "genome": g.to_dict(),
+            "protocol": merged_proto,
+            "metrics": res.get("metrics", {}),
+            "cost": res.get("cost", {}),
+            "cycle_id": str(job.get("cycle_id", "")),
+            "job_id": jid,
+        }
+
+        with self.store.tx() as conn:
+            committed = self.store.complete_job(
+                jid, str(worker_id), res, actual_gpu_s=actual_s, attempt_id=attempt_id, _conn=conn
+            )
+            if committed:
+                self.store.record_experiment(exp_rec, _conn=conn)
+                self.store.settle_budget(charge_key, actual_s, _conn=conn)
+
+        if committed and (not is_r0):
+            prof_key = f"{eff_dev.split(':')[0]}_d{g.nodes[0].dim}_b{int(pl['batch_size'])}"
+            self.store.record_hardware_timing(prof_key, actual_s, int(pl["steps"]))
+        return {"job_id": jid, "status": "completed", "committed": committed, "result": res, "device": eff_dev}
+
     def process_one_job(
         self,
         *,
         device_str: str | None = None,
         now_epoch: float | None = None,
-        kinds: tuple[str, ...] | None = ("train_eval", "retime_solo"),
+        kinds: tuple[str, ...] | None = ("train_eval", "r0_screen", "retime_solo"),
     ) -> dict[str, Any] | None:
         eff_dev = str(device_str if device_str is not None else self.device_str)
         job = self.store.lease_next_job(
@@ -1331,7 +2030,6 @@ class EverEvoQueueRunner:
                     if committed:
                         settled = self.store.settle_budget(charge_key, actual_s, _conn=conn)
                         if not settled:
-                            # Ensure unreserved/manual solo timing NEVER escapes the budget ledger!
                             self.store.record_attempt_charge(
                                 charge_key=charge_key,
                                 bucket=str(job.get("bucket", "validation")),
@@ -1342,7 +2040,6 @@ class EverEvoQueueRunner:
                                 charge_kind="measured",
                                 _conn=conn,
                             )
-                        # Only cache verified checkpoint timings in `solo_timings`; isolate graph-only benchmarks!
                         if bool(res.get("loaded_checkpoint", False)):
                             solos = dict(self.store.get_kv("solo_timings", {}, _conn=conn) or {})
                             solos[str(res.get("canonical_hash", jid))] = res
@@ -1353,7 +2050,8 @@ class EverEvoQueueRunner:
                             self.store.set_kv("graph_only_benchmarks", gbench, _conn=conn)
                 return {"job_id": jid, "status": "completed", "committed": committed, "result": res, "device": eff_dev}
 
-            elif job["kind"] == "train_eval":
+            elif job["kind"] in ("train_eval", "r0_screen"):
+                is_r0 = (job["kind"] == "r0_screen")
                 g = EverEvoGraph.from_dict(pl["graph"])
                 trial_kw: dict[str, Any] = dict(
                     seed=int(pl["seed"]),
@@ -1365,117 +2063,26 @@ class EverEvoQueueRunner:
                     arena_mix=str(pl.get("arena_mix", self.cfg.arena_mix)),
                     lr_peak=float(pl.get("lr_peak", 1.5e-3)),
                     device_str=eff_dev,
-                    include_4mb=bool(pl.get("include_4mb", False)),
+                    include_4mb=bool(pl.get("include_4mb", False)) and (not is_r0),
                     seed_offset=pl.get("seed_offset"),
                     exp_id=str(pl.get("exp_id", f"ee:{jid}")),
-                    role=str(pl.get("role", "candidate")),
+                    role=str(pl.get("role", "r0_screen" if is_r0 else "candidate")),
                     heartbeat_fn=_heartbeat,
                 )
-                if bool(pl.get("save_checkpoint", False)) and run_ever_evo_trial is _REAL_TRIAL_FN_EXEC:
+                if is_r0 and run_ever_evo_trial is _REAL_TRIAL_FN_EXEC:
+                    trial_kw["eval_mode"] = "r0_screen"
+                if (not is_r0) and bool(pl.get("save_checkpoint", False)) and run_ever_evo_trial is _REAL_TRIAL_FN_EXEC:
                     trial_kw["save_checkpoint_path"] = Path(self.cfg.workspace_dir) / "checkpoints" / f"{jid}.pt"
                 res = run_ever_evo_trial(g, **trial_kw)
-                res["host_id"] = str(pl.get("host_id", ""))
-                res["device_assigned"] = eff_dev
-                res["physical_gpu_slot"] = self.physical_gpu_slot
-                res["worker_id"] = self.worker_id
-                res["attempt_id"] = attempt_id
-                actual_s = float(res.get("seconds", max(0.0, time.monotonic() - t_job0)))
-                trial_sec_reported = actual_s
-
-                # Recompute protocol identity from OBSERVED fields (check mandatory live fields on RAW worker
-                # output BEFORE merging planned defaults, AND verify observed seed_offset against job plan!)
-                planned_proto = build_eval_protocol_contract(
-                    split=str(pl.get("split", "smoke")),
-                    steps=int(pl["steps"]),
-                    batch_size=int(pl["batch_size"]),
-                    eval_n=int(pl["eval_n"]),
-                    arena_mix=str(pl.get("arena_mix", self.cfg.arena_mix)),
-                    precision="bf16_amp" if eff_dev.startswith("cuda") else "fp32",
+                trial_sec_reported = float(res.get("seconds", max(0.0, time.monotonic() - t_job0)))
+                return self._commit_train_eval_job(
+                    job=job,
+                    worker_id=self.worker_id,
+                    g=g,
+                    res=res,
+                    eff_dev=eff_dev,
+                    t_job0=t_job0,
                 )
-                planned_core = {k: v for k, v in planned_proto.items() if k != "protocol_fingerprint"}
-                raw_obs_proto = dict(res.get("protocol") or {})
-                is_live_trainer = (run_ever_evo_trial is _REAL_TRIAL_FN_EXEC)
-                if is_live_trainer:
-                    # Never backfill missing mandatory fields from planned_core!
-                    # Record explicit invalid sentinels (0 for missing positive ints, -1 for missing seed_offset,
-                    # "" for missing strings) so stored audit rows stay type-consistent without fabricating plan values.
-                    merged_proto = dict(raw_obs_proto)
-                    missing_live: list[str] = []
-                    for int_k in ("steps", "batch_size", "eval_n"):
-                        if int_k not in merged_proto or merged_proto[int_k] is None or merged_proto[int_k] == "":
-                            merged_proto[int_k] = 0
-                            missing_live.append(int_k)
-                    for str_k in ("eval_protocol_version", "split", "stream_hash"):
-                        if str_k not in merged_proto or merged_proto[str_k] is None:
-                            merged_proto[str_k] = ""
-                            missing_live.append(str_k)
-                    if "seed_offset" not in merged_proto or merged_proto["seed_offset"] is None or merged_proto["seed_offset"] == "":
-                        merged_proto["seed_offset"] = -1
-                        missing_live.append("seed_offset")
-                    if missing_live:
-                        merged_proto["missing_live_fields"] = missing_live
-                else:
-                    merged_proto = {**planned_core, **raw_obs_proto}
-                p_chk = verify_protocol_consistency(
-                    merged_proto,
-                    planned_proto,
-                    require_live_fields=is_live_trainer,
-                    expected_seed_offset=pl.get("seed_offset"),
-                    raw_observed_proto=raw_obs_proto,
-                )
-                merged_proto["protocol_fingerprint"] = p_chk["observed_fingerprint"]
-                res["protocol"] = merged_proto
-                if not p_chk["valid"]:
-                    res["stable"] = False
-                    res["protocol_drift_errors"] = list(p_chk["errors"])
-                    res["abort_reason"] = (
-                        f"{res.get('abort_reason')};" if res.get("abort_reason") else ""
-                    ) + f"protocol_drift:{';'.join(p_chk['errors'])[:240]}"
-
-                exp_rec = {
-                    "row_key": f"ever_evo:{res['exp_id']}:s{res['seed']}:{pl.get('split', 'smoke')}",
-                    "exp_id": res["exp_id"],
-                    "source_version": "ever_evo",
-                    "arch_id": res["arch_id"],
-                    "canonical_hash": res["canonical_hash"],
-                    "split": str(pl.get("split", "smoke")),
-                    "is_sealed_holdout": False,
-                    "is_fixture": bool(pl.get("is_fixture", False)),
-                    "rung": 2,
-                    "seed": int(res["seed"]),
-                    "stable": bool(res["stable"]),
-                    "quarantined": False,
-                    "abort_reason": str(res.get("abort_reason", "")),
-                    "origin": str(pl.get("origin", "ever_evo_trial")),
-                    "stage": str(pl.get("stage", "trial")),
-                    "gen": int(pl.get("gen", 0)),
-                    "anatomy_class": str(pl.get("host_id", "ever_evo")),
-                    "host_id": str(pl.get("host_id", "")),
-                    "mode": str(pl.get("role", "candidate")),
-                    "parent_ids": list(g.parent_ids),
-                    "root_founders": list(g.root_founders),
-                    "genome": g.to_dict(),
-                    "protocol": merged_proto,
-                    "metrics": res.get("metrics", {}),
-                    "cost": res.get("cost", {}),
-                    "cycle_id": str(job.get("cycle_id", "")),
-                    "job_id": jid,
-                }
-
-                # SINGLE ATOMIC TRANSACTION: job completion + experiment insertion + budget settlement!
-                # If ANY step raises (e.g. disk error or injected record_experiment exception), ALL roll back!
-                with self.store.tx() as conn:
-                    committed = self.store.complete_job(
-                        jid, self.worker_id, res, actual_gpu_s=actual_s, attempt_id=attempt_id, _conn=conn
-                    )
-                    if committed:
-                        self.store.record_experiment(exp_rec, _conn=conn)
-                        self.store.settle_budget(charge_key, actual_s, _conn=conn)
-
-                if committed:
-                    prof_key = f"{eff_dev.split(':')[0]}_d{g.nodes[0].dim}_b{int(pl['batch_size'])}"
-                    self.store.record_hardware_timing(prof_key, actual_s, int(pl["steps"]))
-                return {"job_id": jid, "status": "completed", "committed": committed, "result": res, "device": eff_dev}
             else:
                 raise ValueError(f"Unsupported job kind '{job['kind']}'")
         except Exception as exc:
@@ -1492,7 +2099,7 @@ class EverEvoQueueRunner:
         *,
         device_str: str | None = None,
         max_jobs: int = 1000,
-        kinds: tuple[str, ...] | None = ("train_eval", "retime_solo"),
+        kinds: tuple[str, ...] | None = ("train_eval", "r0_screen", "retime_solo"),
     ) -> list[dict[str, Any]]:
         done: list[dict[str, Any]] = []
         for _ in range(max_jobs):
@@ -1501,6 +2108,156 @@ class EverEvoQueueRunner:
                 break
             done.append(r)
         return done
+
+
+def run_gpu_wave_worker_loop(
+    store: EverEvoStore,
+    cfg: EverEvoConfig,
+    worker_ids: list[str],
+    *,
+    device_str: str = "cuda:0",
+    physical_gpu_slot: int = 0,
+    max_jobs_per_lane: int = 200,
+    kinds: tuple[str, ...] = ("train_eval",),
+) -> list[dict[str, Any]]:
+    """Run 1 persistent GPU process driving K concurrent CUDA Graph streams in lockstep waves!
+
+    Claims up to `K = len(worker_ids)` runnable jobs from SQLite (one per lane `worker_id` so live
+    dashboard/lease telemetry shows every active lane), executes all `train_eval`/`r0_screen` jobs
+    simultaneously in ONE CUDA context via `run_ever_evo_trial_wave_cuda`, and commits each job
+    atomically with full fenced-lease & protocol verification.
+    """
+    eff_wids = [str(w) for w in worker_ids if str(w).strip()]
+    if not eff_wids:
+        return []
+    base_runner = EverEvoQueueRunner(
+        store, cfg, worker_id=eff_wids[0], device_str=device_str, physical_gpu_slot=physical_gpu_slot,
+    )
+    if len(eff_wids) <= 1 or (not str(device_str).startswith("cuda")) or (run_ever_evo_trial is not _REAL_TRIAL_FN_EXEC):
+        return base_runner.drain_all_pending(
+            device_str=device_str, max_jobs=max(1, int(max_jobs_per_lane)) * len(eff_wids), kinds=kinds,
+        )
+
+    done_all: list[dict[str, Any]] = []
+    max_total = max(1, int(max_jobs_per_lane)) * len(eff_wids)
+
+    while len(done_all) < max_total:
+        if store.is_paused() or store.is_draining():
+            break
+
+        # Lease up to K runnable jobs across this GPU's lanes!
+        leased: list[tuple[str, dict[str, Any], float]] = []
+        for wid in eff_wids:
+            if len(done_all) + len(leased) >= max_total:
+                break
+            j = store.lease_next_job(
+                wid,
+                lease_ttl_seconds=cfg.lease_ttl_seconds,
+                kinds=kinds,
+                device_assigned=device_str,
+                physical_gpu_slot=physical_gpu_slot,
+            )
+            if j is None:
+                break
+            leased.append((wid, j, time.monotonic()))
+        if not leased:
+            break
+
+        # Separate any non-wave kinds (e.g. `retime_solo` always runs strictly solo!)
+        wave_items: list[tuple[str, dict[str, Any], float, EverEvoGraph, dict[str, Any]]] = []
+        for wid, job, t_j0 in leased:
+            jid = job["job_id"]
+            attempt_id = job["attempt_id"]
+            pl = job["payload"]
+            if job["kind"] not in ("train_eval", "r0_screen"):
+                # Never mix retime_solo into a multi-stream wave: fail back to queue cleanly.
+                try:
+                    store.fail_job(
+                        jid, wid, f"unexpected_kind_in_gpu_wave:{job['kind']}",
+                        actual_gpu_s=0.0, permanent=False, attempt_id=attempt_id,
+                    )
+                    done_all.append({"job_id": jid, "status": "failed", "error": f"unexpected_kind:{job['kind']}", "device": device_str})
+                except Exception as exc:
+                    done_all.append({"job_id": jid, "status": "failed", "error": str(exc), "device": device_str})
+                continue
+            try:
+                g = EverEvoGraph.from_dict(pl["graph"])
+                is_r0 = (job["kind"] == "r0_screen")
+                sp: dict[str, Any] = {
+                    "graph": g,
+                    "seed": int(pl["seed"]),
+                    "steps": int(pl["steps"]),
+                    "batch_size": int(pl["batch_size"]),
+                    "eval_n": int(pl["eval_n"]),
+                    "stream_cache_dir": base_runner.stream_cache,
+                    "split": str(pl.get("split", "smoke")),
+                    "arena_mix": str(pl.get("arena_mix", cfg.arena_mix)),
+                    "lr_peak": float(pl.get("lr_peak", 1.5e-3)),
+                    "include_4mb": bool(pl.get("include_4mb", False)) and (not is_r0),
+                    "seed_offset": pl.get("seed_offset"),
+                    "exp_id": str(pl.get("exp_id", f"ee:{jid}")),
+                    "role": str(pl.get("role", "r0_screen" if is_r0 else "candidate")),
+                    "eval_mode": "r0_screen" if is_r0 else "full",
+                    "save_checkpoint_path": (
+                        Path(cfg.workspace_dir) / "checkpoints" / f"{jid}.pt"
+                        if ((not is_r0) and bool(pl.get("save_checkpoint", False)))
+                        else None
+                    ),
+                }
+                wave_items.append((wid, job, t_j0, g, sp))
+            except Exception as exc:
+                store.fail_job(
+                    jid, wid, str(exc),
+                    actual_gpu_s=round(max(0.0, time.monotonic() - t_j0), 4),
+                    permanent=False, attempt_id=attempt_id,
+                )
+                done_all.append({"job_id": jid, "status": "failed", "error": str(exc), "device": device_str})
+
+        if not wave_items:
+            continue
+
+        def _heartbeat_all() -> None:
+            for wid_h, job_h, _t0_h, _g_h, _sp_h in wave_items:
+                try:
+                    store.renew_lease(
+                        job_h["job_id"], wid_h,
+                        lease_ttl_seconds=cfg.lease_ttl_seconds,
+                        attempt_id=job_h["attempt_id"],
+                    )
+                except Exception:
+                    pass
+
+        try:
+            wave_results = run_ever_evo_trial_wave_cuda(
+                [item[4] for item in wave_items],
+                device_str=device_str,
+                heartbeat_all_fn=_heartbeat_all,
+                heartbeat_every=50,
+            )
+            for (wid, job, t_j0, g, _sp), res in zip(wave_items, wave_results):
+                try:
+                    out_c = base_runner._commit_train_eval_job(
+                        job=job, worker_id=wid, g=g, res=res, eff_dev=device_str, t_job0=t_j0,
+                    )
+                    done_all.append(out_c)
+                except Exception as exc:
+                    store.fail_job(
+                        job["job_id"], wid, str(exc),
+                        actual_gpu_s=round(max(0.0, time.monotonic() - t_j0), 4),
+                        permanent=False, attempt_id=job["attempt_id"],
+                    )
+                    done_all.append({"job_id": job["job_id"], "status": "failed", "error": str(exc), "device": device_str})
+        except Exception as wave_exc:
+            # Wave-level unexpected error: fail all active leased slots cleanly so they can be retried!
+            for wid, job, t_j0, _g, _sp in wave_items:
+                store.fail_job(
+                    job["job_id"], wid, f"wave_error:{wave_exc}",
+                    actual_gpu_s=round(max(0.0, time.monotonic() - t_j0), 4),
+                    permanent=False, attempt_id=job["attempt_id"],
+                )
+                done_all.append({"job_id": job["job_id"], "status": "failed", "error": str(wave_exc), "device": device_str})
+
+    return done_all
 
 
 _REAL_TRIAL_FN_EXEC = run_ever_evo_trial

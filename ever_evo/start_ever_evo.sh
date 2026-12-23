@@ -53,6 +53,9 @@ CONFIRMATIONS_PER_ROUND="${CONFIRMATIONS_PER_ROUND:-}"
 ENABLE_ALIEN_SCOUT="${ENABLE_ALIEN_SCOUT:-1}"
 AI_TOURNAMENT_CANDIDATES="${AI_TOURNAMENT_CANDIDATES:-3}"
 ENABLE_POSTMORTEM="${ENABLE_POSTMORTEM:-1}"
+R0_SCREEN_PER_ROUND="${R0_SCREEN_PER_ROUND:-0}"
+R0_SCREEN_STEPS="${R0_SCREEN_STEPS:-250}"
+R0_MAX_PROMOTE="${R0_MAX_PROMOTE:-2}"
 
 if [ "$R_MODE" = "scripted" ]; then
   echo "[ERROR] Refusing scripted researcher mode on live journal workspace!" >&2
@@ -71,6 +74,9 @@ if [ "${AI_TOURNAMENT_CANDIDATES:-1}" -gt 1 ]; then
 fi
 if [ "$ENABLE_POSTMORTEM" = "1" ]; then
   EXTRA_ARGS+=(--enable-postmortem)
+fi
+if [ "${R0_SCREEN_PER_ROUND:-0}" -gt 0 ]; then
+  EXTRA_ARGS+=(--r0-screen-per-round "$R0_SCREEN_PER_ROUND" --r0-screen-steps "$R0_SCREEN_STEPS" --r0-max-promote "$R0_MAX_PROMOTE")
 fi
 
 nohup "$PY_BIN" -u scripts/run_ever_evo.py run \

@@ -72,6 +72,7 @@ from ever_evo.researcher import (
     ScriptedResearcherClient,
     run_alien_mechanism_scout,
     run_experiment_postmortem,
+    run_r0_scout_promoter,
     validate_research_proposal,
 )
 from ever_evo.scheduler import MultiDeviceWorkerPool, build_device_timeline
@@ -1236,7 +1237,8 @@ def _should_trigger_review(store: EverEvoStore, cfg: EverEvoConfig, *, force: bo
     last_evals = int(rs.get("last_review_eval_count", 0))
     last_epoch = float(rs.get("last_review_epoch", 0.0))
     last_budget_s = float(rs.get("last_review_committed_s", 0.0))
-    cur_evals = int(store.count_experiments(include_fixtures=False, include_sealed=False).get("total", 0))
+    counts_cur = store.count_experiments(include_fixtures=False, include_sealed=False)
+    cur_evals = max(0, int(counts_cur.get("total", 0)) - int(counts_cur.get("ever_evo_r0", 0)))
     new_evals = max(0, cur_evals - last_evals)
     if new_evals == 0:
         return False
@@ -1325,6 +1327,10 @@ def run_continuous_campaign(
     force_review_every_round: bool = False,
     proposals_per_round: int | None = None,
     confirmations_per_round: int | None = None,
+    r0_screen_per_round: int = 0,
+    r0_screen_steps: int = 250,
+    r0_screen_eval_n: int = 16,
+    r0_max_promote_per_round: int = 2,
     allow_simulated_devices: bool = False,
     use_subprocesses: bool | None = None,
 ) -> dict[str, Any]:
@@ -1384,7 +1390,8 @@ def run_continuous_campaign(
     rs_init = dict(store.get_kv("review_state", {}) or {})
     if float(rs_init.get("last_review_epoch", 0.0)) <= 0.0:
         rs_init["last_review_epoch"] = time.time()
-        rs_init.setdefault("last_review_eval_count", int(store.count_experiments().get("total", 0)))
+        c_init = store.count_experiments(include_fixtures=False, include_sealed=False)
+        rs_init.setdefault("last_review_eval_count", max(0, int(c_init.get("total", 0)) - int(c_init.get("ever_evo_r0", 0))))
         rs_init.setdefault("last_review_committed_s", 0.0)
         store.set_kv("review_state", rs_init)
 
@@ -1465,8 +1472,9 @@ def run_continuous_campaign(
             is_terminal = ai_status in ("completed", "rejected")
             if is_terminal:
                 bs_after = store.budget_summary(window_seconds=eff_budget.budget_window_seconds)
+                c_after = store.count_experiments(include_fixtures=False, include_sealed=False)
                 next_rs = {
-                    "last_review_eval_count": int(store.count_experiments(include_fixtures=False, include_sealed=False).get("total", 0)),
+                    "last_review_eval_count": max(0, int(c_after.get("total", 0)) - int(c_after.get("ever_evo_r0", 0))),
                     "last_review_epoch": time.time(),
                     "last_review_committed_s": sum(float(v["committed_gpu_s"]) for v in bs_after.values()),
                     "last_serviced_cycle_id": cid,
@@ -1543,7 +1551,7 @@ def run_continuous_campaign(
     # BEFORE sampling any new round! Never advance while an earlier round still has an active/unreconciled job!
     last_reconciled = int(store.get_kv("last_reconciled_round", 0) or 0)
     if not (store.is_paused() or store.is_draining()):
-        pool.drain_pending(kinds=("train_eval",))
+        pool.drain_pending(kinds=("train_eval", "r0_screen"))
 
     for u_rd in range(last_reconciled + 1, round_start):
         u_jobs = store.list_jobs(batch_id=f"explore_r{u_rd:03d}")
@@ -1608,8 +1616,9 @@ def run_continuous_campaign(
                     )
                     if cyc_res["status"] in ("completed", "rejected"):
                         bs_after = store.budget_summary(window_seconds=eff_budget.budget_window_seconds)
+                        c_after = store.count_experiments(include_fixtures=False, include_sealed=False)
                         next_rs = {
-                            "last_review_eval_count": int(store.count_experiments(include_fixtures=False, include_sealed=False).get("total", 0)),
+                            "last_review_eval_count": max(0, int(c_after.get("total", 0)) - int(c_after.get("ever_evo_r0", 0))),
                             "last_review_epoch": time.time(),
                             "last_review_committed_s": sum(float(v["committed_gpu_s"]) for v in bs_after.values()),
                             "last_serviced_cycle_id": str(cyc_res["cycle_id"]),
@@ -1738,6 +1747,181 @@ def run_continuous_campaign(
             {e["canonical_hash"] for e in archive["entries"]}
             | {e["canonical_hash"] for e in archive.get("unstable_entries", [])}
         )
+
+        # 3a) Optional Fast Rung-0 Screening -> DeepSeek R0-to-R2 Promotion Funnel!
+        # Screens N fresh alien topologies rapidly via the multi-stream GPU wave (`rung=0`),
+        # asks DeepSeek on free GPUs 0-3 which non-conventional standouts deserve FULL Rung-2 review,
+        # and injects ONLY those promoted winners into this round's Full R2 batch (Vault stays strictly post-Full-R2!).
+        r0_promoted_props: list[dict[str, Any]] = []
+        n_r0_req = max(0, int(r0_screen_per_round))
+        if n_r0_req > 0 and not (store.is_paused() or store.is_draining()):
+            t_r0_start = time.monotonic()
+            eff_r0_steps = max(8, min(eff_steps, int(r0_screen_steps)))
+            eff_r0_eval_n = max(8, min(int(eval_n), int(r0_screen_eval_n)))
+            r0_est_s = max(0.5, float(est_job_s) * (float(eff_r0_steps) / max(1.0, float(eff_steps))) * 0.6)
+            prior_r0_rows = store.query_experiments(
+                source_version="ever_evo", rung=0, stable_only=False, include_fixtures=False, include_sealed_holdouts=False,
+            )
+            r0_avoid = set(existing_hashes) | {str(r["canonical_hash"]) for r in prior_r0_rows}
+            r0_raw_props = build_evolution_proposals(
+                store, rng, dim=dim, n_proposals=n_r0_req, policy=eff_cfg.campaign,
+                avoid_hashes=r0_avoid, host_offset=(rd - 1) * 7,
+                target_protocol_fingerprint=target_pf,
+            )
+            r0_batch_jobs: list[dict[str, Any]] = []
+            r0_batch_charges: list[dict[str, Any]] = []
+            r0_prop_by_jid: dict[str, dict[str, Any]] = {}
+            sd0 = int(eff_cfg.default_seeds[0])
+            for idx_r0, r0p in enumerate(r0_raw_props):
+                g0: EverEvoGraph = r0p["graph"]
+                jid0 = f"r0_r{rd:03d}_p{idx_r0:03d}_{r0p['strategy']}_s{sd0}"
+                ev_sig0 = compute_eval_contract_sha256(
+                    g0.canonical_hash,
+                    seed=sd0, steps=eff_r0_steps, batch_size=eff_bs, eval_n=eff_r0_eval_n,
+                    split=split, seed_offset=seed_off, arena_mix=eff_cfg.arena_mix,
+                )
+                if store.has_eval_signature(ev_sig0, include_failed=True):
+                    continue
+                r0_batch_charges.append({
+                    "charge_key": f"job:{jid0}",
+                    "bucket": "exploration",
+                    "reserved_gpu_s": r0_est_s,
+                    "job_id": jid0,
+                    "note": f"round {rd} r0_screen {r0p['strategy']}",
+                })
+                r0_batch_jobs.append({
+                    "job_id": jid0,
+                    "bucket": "exploration",
+                    "priority": 35,
+                    "eval_contract_sha256": ev_sig0,
+                    "allow_duplicate_eval": False,
+                    "strategy": r0p["strategy"],
+                    "payload": {
+                        "exp_id": f"ee:{jid0}",
+                        "host_id": r0p["host_id"],
+                        "role": f"r0_{r0p['strategy']}",
+                        "origin": f"r0_screen_r{rd}:{r0p['strategy']}",
+                        "stage": "r0_screen",
+                        "gen": rd,
+                        "seed": sd0,
+                        "steps": eff_r0_steps,
+                        "batch_size": eff_bs,
+                        "eval_n": eff_r0_eval_n,
+                        "split": split,
+                        "arena_mix": eff_cfg.arena_mix,
+                        "seed_offset": seed_off,
+                        "graph": g0.to_dict(),
+                    },
+                })
+                r0_prop_by_jid[jid0] = r0p
+
+            r0_act_c, r0_act_j = _fit_affordable_round_batch(store, eff_budget, r0_batch_charges, r0_batch_jobs)
+            if r0_act_j:
+                r0_enq_ids: list[str] = []
+                try:
+                    with store.tx() as conn:
+                        store.reserve_budget_batch(r0_act_c, budget_policy=eff_budget, _conn=conn)
+                        for bj0 in r0_act_j:
+                            if store.enqueue_job(
+                                job_id=bj0["job_id"], kind="r0_screen", bucket=bj0["bucket"],
+                                batch_id=f"r0_r{rd:03d}", priority=bj0["priority"],
+                                estimated_gpu_s=r0_est_s,
+                                eval_contract_sha256=bj0["eval_contract_sha256"],
+                                allow_duplicate_eval=False,
+                                payload=bj0["payload"], _conn=conn,
+                            ):
+                                r0_enq_ids.append(bj0["job_id"])
+                except RuntimeError:
+                    r0_enq_ids = []
+
+                if r0_enq_ids:
+                    pool.drain_pending(kinds=("r0_screen",))
+                    if store.is_paused() or store.is_draining():
+                        break
+                    r0_done_jobs = store.list_jobs(batch_id=f"r0_r{rd:03d}")
+                    r0_cands_for_ai: list[dict[str, Any]] = []
+                    r0_by_cid: dict[str, tuple[dict[str, Any], float]] = {}
+                    for rj in r0_done_jobs:
+                        if rj["status"] != "completed" or not isinstance(rj.get("result"), dict):
+                            continue
+                        rr = rj["result"]
+                        if not rr.get("stable"):
+                            continue
+                        rm = rr.get("metrics") or {}
+                        rc = rr.get("cost") or {}
+                        r_ws = rm.get("world_swap_probe") or {}
+                        r_rt = rm.get("reg_telemetry") or {}
+                        cid0 = str(rj["job_id"])
+                        sw0 = float(r_ws.get("both_correct_frac", 0.0) or 0.0)
+                        fl0 = float(rm.get("final_loss", 9.9) or 9.9)
+                        sl0 = float(rm.get("loss_slope", 0.0) or 0.0)
+                        cand_item = {
+                            "candidate_id": cid0,
+                            "exp_id": str(rr.get("exp_id") or f"ee:{cid0}"),
+                            "canonical_hash": str(rr.get("canonical_hash") or ""),
+                            "origin": str((rj.get("payload") or {}).get("origin") or "r0_screen"),
+                            "final_loss": round(fl0, 4),
+                            "loss_slope": round(sl0, 4),
+                            "swap_both": round(sw0, 4),
+                            "bytes_read_per_tok": r_rt.get("bytes_read_per_tok"),
+                            "parameters": int(rc.get("parameters", 0) or 0),
+                            "state_floats": int(rc.get("total_state_floats", 0) or 0),
+                            "genome": (rj.get("payload") or {}).get("graph") or {},
+                        }
+                        # Fast composite screening priority: reward external retrieval + strong loss slope + low loss
+                        rank_sc = sw0 * 2.0 + max(0.0, sl0) * 0.25 - fl0 * 0.15
+                        r0_cands_for_ai.append(cand_item)
+                        if cid0 in r0_prop_by_jid:
+                            r0_by_cid[cid0] = (r0_prop_by_jid[cid0], rank_sc)
+
+                    r0_cands_for_ai.sort(
+                        key=lambda x: r0_by_cid.get(x["candidate_id"], ({}, -999.0))[1], reverse=True
+                    )
+                    max_prom = max(0, min(int(r0_max_promote_per_round), max(1, eff_n_props_rd // 3)))
+                    prom_ids: list[str] = []
+                    ai_prom_res: dict[str, Any] = {"status": "skipped", "promote_ids": [], "tokens": 0}
+                    if max_prom > 0 and r0_cands_for_ai:
+                        try:
+                            ai_prom_res = run_r0_scout_promoter(
+                                _make_researcher_client(),
+                                r0_cands_for_ai[:12],
+                                max_promote=max_prom,
+                                timeout_seconds=float(eff_cfg.researcher.scout_timeout_seconds),
+                            )
+                            prom_ids = [pid for pid in (ai_prom_res.get("promote_ids") or []) if pid in r0_by_cid]
+                        except Exception as exc_p:
+                            ai_prom_res = {"status": "deferred", "promote_ids": [], "error": str(exc_p)[:160], "tokens": 0}
+                        # Deterministic fallback top-R0 promotion if DeepSeek returned fewer than 1 when candidates exist
+                        if not prom_ids and r0_cands_for_ai:
+                            for cc0 in r0_cands_for_ai:
+                                if cc0["candidate_id"] in r0_by_cid:
+                                    prom_ids.append(cc0["candidate_id"])
+                                if len(prom_ids) >= min(1, max_prom):
+                                    break
+
+                    for pid in prom_ids[:max_prom]:
+                        base_p = r0_by_cid[pid][0]
+                        g_prom: EverEvoGraph = base_p["graph"]
+                        if g_prom.canonical_hash in existing_hashes:
+                            continue
+                        existing_hashes.add(g_prom.canonical_hash)
+                        r0_promoted_props.append({
+                            **base_p,
+                            "strategy": "r0_deepseek_promoted" if pid in (ai_prom_res.get("promote_ids") or []) else "r0_top_promoted",
+                            "bucket": "exploration",
+                        })
+
+                    store.set_kv("last_r0_funnel_status", {
+                        "round": int(rd),
+                        "enqueued": len(r0_enq_ids),
+                        "stable": len(r0_cands_for_ai),
+                        "promoted_ids": prom_ids[:max_prom],
+                        "n_promoted": len(r0_promoted_props),
+                        "promoter_status": str(ai_prom_res.get("status") or ""),
+                        "promoter_tokens": int(ai_prom_res.get("tokens", 0) or 0),
+                        "elapsed_s": round(time.monotonic() - t_r0_start, 2),
+                    })
+
         # Bounded Alien Scout Stepping-Stone Slot (at most 1 slot when eff_n_props_rd >= 6, strictly non-conventional!)
         scout_ss_prop: dict[str, Any] | None = None
         if use_scout and eff_n_props_rd >= 6:
@@ -1753,12 +1937,15 @@ def run_continuous_campaign(
             if scout_ss_prop is not None:
                 existing_hashes.add(scout_ss_prop["graph"].canonical_hash)
 
-        n_unbiased_props = max(1, eff_n_props_rd - (1 if scout_ss_prop is not None else 0))
+        n_reserved_special = len(r0_promoted_props) + (1 if scout_ss_prop is not None else 0)
+        n_unbiased_props = max(1, eff_n_props_rd - n_reserved_special)
         props = build_evolution_proposals(
             store, rng, dim=dim, n_proposals=n_unbiased_props, policy=eff_cfg.campaign,
             avoid_hashes=existing_hashes, host_offset=(rd - 1),
             target_protocol_fingerprint=target_pf,
         )
+        if r0_promoted_props:
+            props.extend(r0_promoted_props)
         if scout_ss_prop is not None:
             props.append(scout_ss_prop)
 
@@ -1840,8 +2027,9 @@ def run_continuous_campaign(
                             allow_simulated_devices=allow_simulated_devices,
                         )
                         bs_after = store.budget_summary(window_seconds=eff_budget.budget_window_seconds)
+                        c_fin = store.count_experiments(include_fixtures=False, include_sealed=False)
                         store.set_kv("review_state", {
-                            "last_review_eval_count": int(store.count_experiments(include_fixtures=False, include_sealed=False).get("total", 0)),
+                            "last_review_eval_count": max(0, int(c_fin.get("total", 0)) - int(c_fin.get("ever_evo_r0", 0))),
                             "last_review_epoch": time.time(),
                             "last_review_committed_s": sum(float(v["committed_gpu_s"]) for v in bs_after.values()),
                             "last_serviced_cycle_id": str(fin_plan["cycle_id"]),

@@ -112,6 +112,9 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--rounds", type=int, default=0, help="0 = continuous persistent scheduler until drain/pause/budget; >0 = bounded rounds")
     p_run.add_argument("--proposals-per-round", type=int, default=None)
     p_run.add_argument("--confirmations-per-round", type=int, default=None, help="Override multi-seed confirmation slots per round (default auto-scales to 3 on 16 lanes, 1 on 8 lanes)")
+    p_run.add_argument("--r0-screen-per-round", type=int, default=0, help="Optional fast Rung-0 multi-stream screening batch per round (0=disabled; e.g. 32 or 64 for high-speed alien screening)")
+    p_run.add_argument("--r0-screen-steps", type=int, default=250, help="Training steps for R0 fast screening (default 250)")
+    p_run.add_argument("--r0-max-promote", type=int, default=2, help="Max R0 candidates DeepSeek may promote to Full R2 per round")
     p_run.add_argument("--steps", type=int, default=1800)
     p_run.add_argument("--batch-size", type=int, default=128)
     p_run.add_argument("--eval-n", type=int, default=32)
@@ -260,6 +263,9 @@ def main(argv: list[str] | None = None) -> int:
             enable_ai_review=(not args.no_ai_review),
             proposals_per_round=args.proposals_per_round,
             confirmations_per_round=args.confirmations_per_round,
+            r0_screen_per_round=max(0, int(args.r0_screen_per_round)),
+            r0_screen_steps=max(8, int(args.r0_screen_steps)),
+            r0_max_promote_per_round=max(0, int(args.r0_max_promote)),
         )
         print(json.dumps(res, indent=2))
         return 0
