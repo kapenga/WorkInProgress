@@ -2056,10 +2056,12 @@ class EverEvoTests(unittest.TestCase):
             # Attaching explicit sourced feedback_probe artifact flips status to "measured"!
             probe_art = td / "fb_probe.json"
             probe_art.write_text(json.dumps({
-                "host_id": "host_evo8_d17194ce", "steps": 1800,
-                "per_seed": [{"seed": 6302, "sham_sanity_exact_zero": True, "d17194ce_tokst_rec_upd_interventions": {
-                    "intact": {"direct_swap": {"both_correct_frac": 0.474}, "hop2_cf": real_probe},
-                    "zero_query_a_state": {"direct_swap": {"both_correct_frac": 0.448}, "hop2_cf": {"hop1_only_cf": {"both_correct_frac": 0.0}, "hop2_only_cf": {"both_correct_frac": 0.031}}},
+                "host_id": "host_evo8_d17194ce", "split": "smoke", "steps": 1800,
+                "per_seed": [{"seed": 6302, "sham_sanity_exact_zero": True, "sham_max_abs_logit_diff": 0.0, "d17194ce_tokst_rec_upd_interventions": {
+                    "intact": {"direct_both_3pair": 0.474, "hop1_cf_both": 0.52, "hop2_cf_both": 0.58},
+                    "sham": {"direct_both_3pair": 0.474, "hop1_cf_both": 0.52, "hop2_cf_both": 0.58},
+                    "zero_query_a_state": {"direct_both_3pair": 0.448, "hop1_cf_both": 0.0, "hop2_cf_both": 0.031},
+                    "shuffle_query_a_state": {"direct_both_3pair": 0.474, "hop1_cf_both": 0.0156, "hop2_cf_both": 0.031},
                 }}],
             }), encoding="utf-8")
             record_causal_feedback_probe_artifact(st_imp, probe_art)
@@ -2249,6 +2251,225 @@ class EverEvoTests(unittest.TestCase):
             self.assertEqual(choices_clean[0], "confirm_r2:overall")
             self.assertEqual(choices_clean[1], "confirm_r3:multihop_retrieval")
             self.assertEqual((seeds_clean, choices_clean, cur_clean), (seeds_res, choices_res, cur_res))
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_17_v7_cli_import_width_direct_query_purity_causal_artifacts_and_seed_plan(self) -> None:
+        """v7 regressions for ALL 4 findings from Astra's ever_evo_v6_review.md (2 P1 + 2 P2)."""
+        import contextlib
+        import io
+        from ever_evo import cli, orchestrator as orch
+        from ever_evo.evolution import mutate_graph_v1
+        from ever_evo.graph_ir import (
+            InternalRegReadNodeV1,
+            expand_all_components,
+            has_delayed_query_dependency,
+            replace_register_adapter,
+        )
+        from ever_evo.importers import aggregate_evo10_dev_records, record_causal_feedback_probe_artifact
+        from evo_v9_worlds import generate_synthetic_world
+        from evo_v10_hosts import RegisterInterfaceGeneV10
+        from evo_v10_worlds import _pack_single_world_compact
+
+        td = Path(tempfile.mkdtemp(prefix="ever_evo_v7_reg_"))
+        try:
+            # Build disposable Evo8 + Evo10 archive
+            arc = td / "arc"
+            arc.mkdir()
+            (arc / "genesis_census.jsonl").write_text(
+                "\n".join(json.dumps({"id": f"dev{i}", "rung": 0, "stable": True, "seed": 2201}) for i in range(6)) + "\n",
+                encoding="utf-8",
+            )
+            for stg in ("evolve", "long_retrain"):
+                (arc / stg).mkdir()
+                for hid in ("host_evo5_gen27", "host_evo8_7c608ee3", "host_evo8_d17194ce"):
+                    for i in range(2 if stg == "evolve" else 1):
+                        g10 = RegisterInterfaceGeneV10(
+                            query_source="recent_tokens_plus_state" if i else "recent_tokens",
+                            return_path="recurrent_update",
+                            adapter_dim=192 if i else 128,
+                            n_reads=1,
+                        )
+                        for sd in ([4201, 4202] if stg == "evolve" else [4201]):
+                            jid = f"{stg}_{hid}_{g10.canonical_key}_s{sd}"
+                            (arc / stg / f"{jid}.json").write_text(json.dumps({
+                                "job_id": jid, "host_id": hid, "mode": "learned_access",
+                                "interface": g10.to_dict(), "interface_id": g10.canonical_key,
+                                "split": "dev", "stable": True, "seed": sd,
+                                "steps": 1800 if stg == "evolve" else 3600, "quality_q": 0.47, "knowledge_mean": 0.58,
+                                "hop2_cf_probe": {
+                                    "hop1_only_cf": {"both_correct_frac": 0.52 if i else 0.02},
+                                    "hop2_only_cf": {"both_correct_frac": 0.58 if i else 0.02},
+                                },
+                                "world_swap_probe": {"both_correct_frac": 0.80 if i else 0.94},
+                            }), encoding="utf-8")
+
+            # 1) P1-1: Real CLI `import-archive` -> `run --dim 128` -> reimport -> resume + intentional width change!
+            ws_cli = td / "ws_cli"
+            base_args = ["--workspace", str(ws_cli), "--journal-mode", "live"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_imp = cli.main(["import-archive", *base_args, "--evo8-dir", str(arc), "--evo10-dir", str(arc)])
+            self.assertEqual(rc_imp, 0)
+            st_cli = cli._open_store(ws_cli, "live")
+            self.assertEqual(len(st_cli.list_blueprints()), 0)  # deferred until `run` knows target dim!
+
+            def _run_args(dim_v: int) -> list[str]:
+                return [
+                    "run", *base_args, "--researcher-mode", "live_local", "--hardware", "h200_4gpu_shared",
+                    "--concurrency", "2", "--rounds", "2", "--steps", "1800", "--batch-size", "128",
+                    "--eval-n", "64", "--dim", str(dim_v), "--split", "dev",
+                    "--budget-gpu-seconds", "36000", "--review-every-evals", "8", "--device", "cuda",
+                ]
+
+            with contextlib.redirect_stdout(io.StringIO()), \
+                 patch.object(orch, "MultiDeviceWorkerPool", side_effect=RuntimeError("pool_reached_v7")) as m_pool:
+                with self.assertRaisesRegex(RuntimeError, "pool_reached_v7"):
+                    cli.main(_run_args(128))
+            self.assertEqual(m_pool.call_count, 1)
+            self.assertEqual(st_cli.get_kv("seed_library_dim"), 128)
+            gru_hash_128 = st_cli.get_blueprint("bp_cell_gru_v1", 1)["canonical_hash"]
+
+            # Re-import + resume at same width 128 succeeds cleanly!
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["import-archive", *base_args, "--evo8-dir", str(arc), "--evo10-dir", str(arc)]), 0)
+            with contextlib.redirect_stdout(io.StringIO()), \
+                 patch.object(orch, "MultiDeviceWorkerPool", side_effect=RuntimeError("pool_resumed_v7")) as m_pool2:
+                with self.assertRaisesRegex(RuntimeError, "pool_resumed_v7"):
+                    cli.main(_run_args(128))
+            self.assertEqual(m_pool2.call_count, 1)
+
+            # Intentional width change on existing workspace (128 -> 64) rejected BEFORE overwriting config or revisions!
+            cfg_p = EverEvoConfig(workspace_dir=str(ws_cli), journal_mode="live").config_path()
+            cfg_before = cfg_p.read_text(encoding="utf-8")
+            revs_before = len(st_cli.list_library_revisions())
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(ValueError, "Seed library width mismatch"):
+                    cli.main(_run_args(64))
+            self.assertEqual(cfg_p.read_text(encoding="utf-8"), cfg_before)
+            self.assertEqual(len(st_cli.list_library_revisions()), revs_before)
+            self.assertEqual(st_cli.get_blueprint("bp_cell_gru_v1", 1)["canonical_hash"], gru_hash_128)
+
+            # 2) P1-2: DirectRegisterReader query-projection perturbation == 0.0 on packed, expanded, AND 2-mutation!
+            w_store = _pack_single_world_compact(generate_synthetic_world(123), 123).to_device(torch.device("cpu"))
+
+            @torch.no_grad()
+            def _measure_query_state_sensitivity(g_obj: EverEvoGraph) -> float:
+                m = CompiledEverEvoModel(g_obj, seed=53).eval()
+                readers = [nd for nd in m.node_mods if isinstance(nd, InternalRegReadNodeV1)]
+                self.assertEqual(len(readers), 1)
+                readers[0].reader.skip_head.weight.zero_()
+                readers[0].reader.skip_head.bias.fill_(20.0)
+                captured = []
+                readers[0].reader.q_proj.register_forward_hook(
+                    lambda _mod, _inp, y: captured.append(torch.nn.functional.normalize(y, dim=-1, eps=1e-6))
+                )
+                toks = torch.tensor([[3], [3]])
+                st_in = torch.zeros(2, m.total_state_floats)
+                torch.manual_seed(9)
+                st_in[1] = torch.randn_like(st_in[1])
+                m.forward_logits(toks, init_state=(st_in, None), world_store=w_store, world_ids=torch.zeros(2, dtype=torch.long))
+                return float((captured[0][0] - captured[0][1]).abs().max().item())
+
+            lib128 = {b.blueprint_id: b for b in build_seed_blueprint_library(dim=128)}
+            bp_direct = lib128["bp_adapter_direct_register_reader_v1"]
+            bp_rec = lib128["bp_adapter_recurrent_register_reader_v1"]
+            bp_gated = lib128["bp_adapter_gated_register_reader_v1"]
+            parent_rec = make_internal_register_recurrent_host("gru_internal_reg", dim=128, reader_mode="recurrent")
+            parent_exp = expand_all_components(parent_rec)
+
+            for form_g in (parent_rec, parent_exp):
+                cand_d = replace_register_adapter(form_g, bp_direct)
+                self.assertTrue(verify_graph_v1(cand_d)["valid"])
+                self.assertTrue(cand_d.metadata.get("direct_token_only_query"))
+                self.assertFalse(has_delayed_query_dependency(cand_d)["has_delayed_dependency"])
+                self.assertEqual(_measure_query_state_sensitivity(cand_d), 0.0)
+            # State-aware readers remain genuinely state-aware!
+            self.assertGreater(_measure_query_state_sensitivity(replace_register_adapter(parent_exp, bp_rec)), 1e-4)
+            self.assertGreater(_measure_query_state_sensitivity(replace_register_adapter(parent_exp, bp_gated)), 1e-4)
+
+            # Exact 2-mutation sequence (`expand_and_*` -> `insert_library_bp` with direct reader): ZERO counterexamples!
+            tested_two_step = 0
+            for i in range(25):
+                g_a, op1 = mutate_graph_v1(parent_rec, random.Random(i), dim=128)
+                if not op1.startswith("expand_and_") or not any(n.op == "reg_read" for n in g_a.nodes):
+                    continue
+                for j in range(20):
+                    g_b, op2 = mutate_graph_v1(g_a, random.Random(j), dim=128, eligible_blueprints=[bp_direct])
+                    if op2 == "insert_library_bp" and g_b.metadata.get("direct_token_only_query"):
+                        tested_two_step += 1
+                        self.assertEqual(_measure_query_state_sensitivity(g_b), 0.0)
+                        break
+            self.assertGreater(tested_two_step, 0)
+
+            # 3) P2-3: Round-trip BOTH packaged smoke feedback probe artifacts (24/24 and 12/12, 0 nulls) + reject empty/invalid!
+            ev_dir = ROOT / "docs" / "ever_evo" / "evidence"
+            if not ev_dir.exists():
+                ev_dir = ROOT / "docs" / "evidence"
+            for art_name, expected_n in (
+                ("feedback_probe_d17194ce_1800_rtx5000.json", 24),
+                ("feedback_probe_v2_ineval_rtx5000.json", 12),
+            ):
+                art_p = ev_dir / art_name
+                if art_p.exists():
+                    raw_art = json.loads(art_p.read_text(encoding="utf-8"))
+                    st_fb = EverEvoStore(td / f"fb_{art_name}.sqlite", journal_mode="offline_demo")
+                    record_causal_feedback_probe_artifact(st_fb, art_p)
+                    rse = ResearchToolbox(st_fb).build_compact_evidence_packet(source_version="auto", include_exposure=False)["retrieval_and_specialist_evidence"]
+                    self.assertEqual(rse["query_state_causal_interventions_status"], "measured")
+                    self.assertFalse(rse["query_state_causal_interventions_dev_measured"])  # smoke kept separate from dev!
+                    stored_entry = rse["query_state_causal_interventions"][0]
+                    self.assertEqual(stored_entry["split"], "smoke")
+                    self.assertTrue(stored_entry["smoke_only_not_dev"])
+                    matched = 0
+                    for a_s, b_s in zip(raw_art["per_seed"], stored_entry["per_seed_summary"]):
+                        for mk, iv in a_s["d17194ce_tokst_rec_upd_interventions"].items():
+                            for src_k, dst_k in (("direct_both_3pair", "direct_both"), ("hop1_cf_both", "hop1_cf_both"), ("hop2_cf_both", "hop2_cf_both")):
+                                self.assertEqual(iv[src_k], b_s["interventions"][mk][dst_k])
+                                self.assertIsNotNone(b_s["interventions"][mk][dst_k])
+                                matched += 1
+                    self.assertEqual(matched, expected_n)
+
+            # Empty / bad-sham artifacts MUST be rejected cleanly!
+            st_emp = EverEvoStore(td / "fb_empty.sqlite", journal_mode="offline_demo")
+            p_empty = td / "empty_fb.json"
+            p_empty.write_text(json.dumps({"per_seed": []}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                record_causal_feedback_probe_artifact(st_emp, p_empty)
+            rse_emp = ResearchToolbox(st_emp).build_compact_evidence_packet(source_version="auto", include_exposure=False)["retrieval_and_specialist_evidence"]
+            self.assertEqual(rse_emp["query_state_causal_interventions_status"], "unmeasured")
+
+            # 4) P2-4: Exact planned seed membership + complete beats higher-scoring incomplete + conflicting dup visibility!
+            st_rk = EverEvoStore(td / "rank_v7.sqlite", journal_mode="offline_demo")
+            # Add a higher-scoring 0.94/0.96 candidate with MISMATCHED seed 7777 instead of planned 4202!
+            g_bad_seed = RegisterInterfaceGeneV10(query_source="recent_tokens_plus_state", return_path="recurrent_update", adapter_dim=192, n_reads=2)
+            for hid in ("host_evo5_gen27", "host_evo8_7c608ee3", "host_evo8_d17194ce"):
+                for sd in (4201, 7777):
+                    jid = f"evolve_{hid}_{g_bad_seed.canonical_key}_s{sd}"
+                    (arc / "evolve" / f"{jid}.json").write_text(json.dumps({
+                        "job_id": jid, "host_id": hid, "mode": "learned_access",
+                        "interface": g_bad_seed.to_dict(), "interface_id": g_bad_seed.canonical_key,
+                        "split": "dev", "stable": True, "seed": sd, "steps": 1800, "quality_q": 0.55, "knowledge_mean": 0.70,
+                        "hop2_cf_probe": {"hop1_only_cf": {"both_correct_frac": 0.94}, "hop2_only_cf": {"both_correct_frac": 0.96}},
+                        "world_swap_probe": {"both_correct_frac": 0.90},
+                    }), encoding="utf-8")
+            import_evo10_dev_archive(st_rk, arc)
+            rows_rk = st_rk.query_experiments(source_version="evo10")
+            agg_rk = aggregate_evo10_dev_records(rows_rk)
+            self.assertEqual(len(agg_rk["long_retrain_observations"]), 3)
+            self.assertGreaterEqual(len(agg_rk["seed_integrity_issues"]), 3)
+            # Complete [4201, 4202] MUST win over incomplete [4201, 7777] across ALL 3 hosts!
+            pkt_rk = ResearchToolbox(st_rk).build_compact_evidence_packet(source_version="auto", include_exposure=False)
+            hb_rk = pkt_rk["retrieval_and_specialist_evidence"]["direct_vs_multihop_tradeoffs"]["evo10_dev_by_host"]
+            for hid in ("host_evo5_gen27", "host_evo8_7c608ee3", "host_evo8_d17194ce"):
+                self.assertEqual(hb_rk[hid]["best_multihop"]["seeds"], [4201, 4202])
+                self.assertTrue(hb_rk[hid]["best_multihop"]["complete_seeds"])
+            # Unexpected seed retained separately & conflicting duplicate rows flagged!
+            inc_items = [x for x in agg_rk["primary_aggregates"] if not x["complete_seeds"]]
+            self.assertTrue(all(x["seeds"] == [4201] and x["unexpected_seeds"] == [7777] for x in inc_items))
+            dup_rows = [rows_rk[0], {**rows_rk[0], "exp_id": "dup_conflict", "metrics": {**rows_rk[0]["metrics"], "quality_q": 0.11}}]
+            agg_dup = aggregate_evo10_dev_records(dup_rows)
+            self.assertTrue(any(iss["issue"] == "conflicting_duplicate_seed_rows" for iss in agg_dup["seed_integrity_issues"]))
+            self.assertFalse(agg_dup["primary_aggregates"][0]["complete_seeds"])
         finally:
             shutil.rmtree(td, ignore_errors=True)
 

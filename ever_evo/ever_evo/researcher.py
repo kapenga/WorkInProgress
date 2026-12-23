@@ -473,20 +473,34 @@ class ResearchToolbox:
                         if eid not in resolvable_ids:
                             resolvable_ids.append(eid)
 
-        # Also surface any explicitly attached query-state zeroing/shuffling causal probes
+        # Also surface any explicitly attached query-state zeroing/shuffling causal probes (only valid non-empty measurements!)
+        def _probe_has_valid_scores(sp_obj: dict[str, Any]) -> bool:
+            if isinstance(sp_obj.get("per_seed_summary"), list) and sp_obj["per_seed_summary"]:
+                for pss in sp_obj["per_seed_summary"]:
+                    ivs_d = (pss or {}).get("interventions") or {}
+                    for m_d in ivs_d.values():
+                        if isinstance(m_d, dict) and any(
+                            isinstance(m_d.get(k), (int, float)) and not isinstance(m_d.get(k), bool)
+                            for k in ("direct_both", "hop1_cf_both", "hop2_cf_both")
+                        ):
+                            return True
+                return False
+            return isinstance(sp_obj.get("interventions"), dict) and bool(sp_obj["interventions"])
+
         stored_probes = self.store.get_kv("causal_feedback_probes", None)
         if isinstance(stored_probes, list):
             for sp in stored_probes[-4:]:
-                if isinstance(sp, dict):
+                if isinstance(sp, dict) and _probe_has_valid_scores(sp):
                     causal_interventions_summary.append(sp)
         for r in self.store.query_experiments(source_version="ever_evo", stable_only=True, include_fixtures=False, include_sealed_holdouts=False):
             q_iv = (r.get("metrics") or {}).get("query_state_interventions")
             if isinstance(q_iv, dict) and q_iv:
-                causal_interventions_summary.append({"exp_id": r["exp_id"], "host_id": r.get("host_id"), "interventions": q_iv})
+                causal_interventions_summary.append({"exp_id": r["exp_id"], "host_id": r.get("host_id"), "split": r.get("split", "dev"), "interventions": q_iv})
                 if r["exp_id"] not in resolvable_ids:
                     resolvable_ids.append(r["exp_id"])
 
         q_iv_status = "measured" if causal_interventions_summary else "unmeasured"
+        has_dev_causal = any(str(x.get("split", "")).lower() == "dev" for x in causal_interventions_summary)
         retrieval_and_specialist_evidence = {
             "specialist_niches": specialist_niches_summary,
             "overlooked_by_generalist": overlooked_by_generalist[:6],
@@ -497,9 +511,14 @@ class ResearchToolbox:
                 "evo10_long_retrain_observations": evo10_agg["long_retrain_observations"][:4],
             },
             "query_state_causal_interventions_status": q_iv_status,
+            "query_state_causal_interventions_dev_measured": bool(has_dev_causal),
             "query_state_causal_interventions": causal_interventions_summary[:6],
             "query_state_causal_interventions_note": (
-                "Explicitly sourced query-only causal intervention probes attached."
+                (
+                    "Verified dev-split query-only causal intervention probes attached."
+                    if has_dev_causal
+                    else "Smoke-split query-only causal intervention artifact(s) attached (keep distinct from dev claims)."
+                )
                 if q_iv_status == "measured"
                 else "Unmeasured in current workspace; attach a verified probe-feedback artifact before drawing causal query-state conclusions."
             ),
@@ -507,8 +526,10 @@ class ResearchToolbox:
                 "top_direct_specialists": evo10_agg["top_direct_specialists"][:4],
                 "top_multihop_specialists": evo10_agg["top_multihop_specialists"][:4],
                 "long_retrain_observations": evo10_agg["long_retrain_observations"][:4],
+                "seed_integrity_issues": evo10_agg["seed_integrity_issues"][:8],
             } if (evo10_agg["primary_aggregates"] or evo10_agg["long_retrain_observations"]) else self.store.get_kv("evo10_dev_recovered_interfaces", None),
             "hop2_cf_schema_issues": evo10_agg["hop2_cf_schema_issues"][:8],
+            "seed_integrity_issues": evo10_agg["seed_integrity_issues"][:8],
         }
 
         raw_anc = mined.get("top10_ancestry_audit") or {}

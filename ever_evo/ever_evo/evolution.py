@@ -50,6 +50,7 @@ from ever_evo.graph_ir import (
     duplicate_component,
     expand_all_components,
     expand_component,
+    has_delayed_query_dependency,
     insert_component,
     make_internal_register_recurrent_host,
     max_port_for_op_v1,
@@ -1054,6 +1055,22 @@ def mutate_graph_v1(
 
                 if cand is not None and cand.canonical_hash != parent.canonical_hash:
                     if verify_graph_v1(cand, pol)["valid"]:
+                        # Recheck direct_token_only_query truthfulness after ANY mutation so a mutated graph
+                        # that gained delayed query feedback NEVER falsely advertises direct_token_only_query=True!
+                        if "direct_token_only_query" in cand.metadata:
+                            has_del = has_delayed_query_dependency(cand)["has_delayed_dependency"]
+                            if bool(cand.metadata["direct_token_only_query"]) != (not has_del):
+                                cand = EverEvoGraph(
+                                    nodes=cand.nodes,
+                                    edges=cand.edges,
+                                    schema_version=cand.schema_version,
+                                    name=cand.name,
+                                    parent_ids=cand.parent_ids,
+                                    root_founders=cand.root_founders,
+                                    is_access_disabled_control=cand.is_access_disabled_control,
+                                    is_historical_control=cand.is_historical_control,
+                                    metadata={**cand.metadata, "direct_token_only_query": (not has_del)},
+                                )
                         return cand, mkind
             except Exception:
                 continue

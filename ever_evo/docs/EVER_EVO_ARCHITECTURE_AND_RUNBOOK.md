@@ -1,16 +1,25 @@
 # NM Labs Ever_Evo -- Architecture, Migration Notes, Evidence Trail & Operations Runbook
 
-**Status:** Sixth-pass launch-hardened permanent evolutionary research infrastructure (`ever_evo_v6`, resolving all 5 P1/P2 scientific integration findings from Astra's independent v5 review `ever_evo_v5_review.md` on top of all v1-v4 fixes and Evo10-discovery additions), built in isolated `ever_evo/` paths inside `igma` and packaged standalone in `WorkInProgress/ever_evo/`. **Bounded, supervised H200 calibration in a disposable workspace is approved; unattended scientific production on 4x H200 and all reserved holdout evaluations remain strictly on hold pending Astra's independent v6 re-review.** Existing Evo3-Evo10 scripts, live H200 Evo10 discovery, DeepSeek service configuration, and reserved holdouts (`evo8/final_test`, `evo10/transfer_test`, `host_evo6_middle`) were left completely untouched.
+**Status:** Seventh-pass launch-hardened permanent evolutionary research infrastructure (`ever_evo_v7`, resolving all 4 P1/P2 findings from Astra's independent v6 launch review `ever_evo_v6_review.md` on top of all v1-v5 fixes and Evo10-discovery additions), built in isolated `ever_evo/` paths inside `igma` and packaged standalone in `WorkInProgress/ever_evo/`. **Bounded, supervised H200 calibration in a fresh disposable workspace is cleared; unattended scientific production on 4x H200 and all reserved holdout evaluations remain strictly on hold pending Astra's independent v7 re-review.** Existing Evo3-Evo10 scripts, live H200 Evo10 discovery, DeepSeek service configuration, and reserved holdouts (`evo8/final_test`, `evo10/transfer_test`, `host_evo6_middle`) were left completely untouched.
 
 ---
 
 ## 1. Source Revisions & Review Fixes Verified
 
-- `igma`: `neon/hilbert-v28` (v1 `d9c165c` -> v2 `81289cb`/`3c6cba3` -> v3 `1d2f055` -> v4 `2f85295` -> v5 `690663d` -> v6 integration commit)
-- `igma-mechanisms`: read-only reviews & unchanged `scripts/check_ever_evo_review.py`, `check_ever_evo_v2_review.py`, `check_ever_evo_v3_review.py`, `check_ever_evo_v4_review.py`, and `check_ever_evo_v5_review.py`
-- `WorkInProgress`: `main` (v1 `011ccc0` -> v2 `18c5104`/`1922cc2` -> v3 `2c80b13` -> v4 `5749719` -> v5 `a5dbb09` -> v6 standalone package)
+- `igma`: `neon/hilbert-v28` (v1 `d9c165c` -> v2 `81289cb`/`3c6cba3` -> v3 `1d2f055` -> v4 `2f85295` -> v5 `690663d` -> v6 `b3cbde6` -> v7 hardening commit)
+- `igma-mechanisms`: read-only reviews & unchanged `scripts/check_ever_evo_review.py` through `check_ever_evo_v6_review.py`
+- `WorkInProgress`: `main` (v1 `011ccc0` -> v2 `18c5104`/`1922cc2` -> v3 `2c80b13` -> v4 `5749719` -> v5 `a5dbb09` -> v6 `d7184de` -> v7 standalone package)
 
-### Summary of All 5 Astra v5 Integration Review Fixes (v6)
+### Summary of All 4 Astra v6 Launch-Review Fixes (v7)
+
+| # | Severity | Astra v6 Finding | Ever_Evo v7 Fix & Verification |
+|---|---|---|---|
+| 1 | P1 | `import-archive` seeded `dim=64` blueprints while `run` / `start_ever_evo.sh` requested `--dim 128`, blocking startup with `0` jobs | Deferred seed library initialization in `cli.py` `import-archive` until `run` knows its `--dim` (optional `--dim` supported on `import-archive`); added `verify_seed_library_dim_compatible` checked BEFORE `cfg.save()` or contract binding while preserving the `db.py` canonical-hash guard (`import_run`: `pool_calls=1`, `error="pool reached"`; intentional width change raises clear `ValueError` without touching config or revisions) |
+| 2 | P1 | `DirectRegisterReader` retained delayed state dependency (`query_change=0.781722`) on expanded or mutated parents | Added full backward-cone verifier `has_delayed_query_dependency` in `graph_ir.py`; wired `replace_register_adapter` in direct mode with a dedicated token-only path (`input node 0 -> DirectRegisterReader`, preserving all unrelated host recurrence) and rechecked `direct_token_only_query` after every mutation in `evolution.py` (`replace_direct`: `packed=0.0`, `expanded=0.0`; `mutate`: `found_counterexample=false`; state-aware readers remain state-aware) |
+| 3 | P2 | `record_causal_feedback_probe_artifact` looked up nonexistent nested keys (`0/36` scores retained) and reported empty artifacts as `measured` | Parsed actual `feedback_probe.py` fields (`direct_both_3pair`, `hop1_cf_both`, `hop2_cf_both`), preserved true `0.0`, validated non-empty `per_seed`, all 4 intervention modes, finite `[0, 1]` fractions, and `sham_sanity_exact_zero == True`, retained `split` / `smoke_only_not_dev`, and rejected empty/invalid artifacts (`causal`: `24/24` & `12/12` matched with `0` nulls; `empty_artifact`: `rejected`) |
+| 4 | P2 | `[4201, 7777]` satisfied `complete_seeds=True` against planned `[4201, 4202]` and outranked complete candidates | Checked exact planned seed set membership in `aggregate_evo10_dev_records` (`importers.py`), computed planned aggregates strictly from planned seeds, retained unexpected seeds & conflicting duplicate seed rows visibly in `seed_integrity_issues`, and kept `long_retrain_observations` separated (`seed_identity`: `complete=false`, `received=[4201]`; `ranking`: all 3 hosts pick complete `[[4201, 4202], true]`) |
+
+### Summary of All 5 Earlier Astra v5 Integration Review Fixes (Preserved & Re-Verified in v7)
 
 | # | Severity | Astra v5 Finding | Ever_Evo v6 Fix & Verification |
 |---|---|---|---|
@@ -233,9 +242,10 @@ CUDA_VISIBLE_DEVICES=4 python -u scripts/run_ever_evo.py bench-gpu --concurrenci
 ## 9. Honest Verification Accounting
 
 - **What actually ran:**
-  - Full `tests/test_ever_evo.py` (`16/16 OK`: all positive checks, all negative tests, v2 regressions, v3 P1/P2 regressions, bounded 4-GPU fault campaign, v4 P1/P2 regressions, v5 P1/P2 audit regressions, v5 Evo10-discovery regressions using real nested schema, AND v6 end-to-end integration regressions exercising the actual stock `eval_second_hop_counterfactual_v10` through both persistence paths + archive + packet, exact `1 vs 1` reader control & direct-mode zero-recurrent-query purity through matched trial to bred descendant, persistent confirmation niche cursor under continuous overall improvement + restart parity, horizon/seed separation, zero-read exclusion from `memory_efficiency`, and `unmeasured` -> `measured` causal probe artifact ingestion).
-  - ALL FIVE unchanged Astra diagnostics against `WorkInProgress/ever_evo`:
-    - `scripts/check_ever_evo_v5_review.py` (`exit 0`, all probes passing: `import` `listed_multihop=1, recovered=[0.52,0.58], packet=[0.52,0.58], n_seeds=2, mean_Q=0.47`; `niche` `multi=["recurrent"]`, zero-read excluded from `efficiency`; `reader` all 3 `errors=[], validated_specialist`; `library` all 3 in `eligible_readers`, `pool_size=8`; `slot` confirms `multihop_retrieval` in Round 3 with `specialist_seeds=[6101, 6102]`; `smoke` stable with nested `hop1_only_cf`/`hop2_only_cf` & `8832.0 B/tok`; `short` `REVIEW_EVALS=8` triggers 1 review & 21 jobs).
+  - Full `tests/test_ever_evo.py` (`17/17 OK`: all positive checks, all negative tests, v2-v6 regressions, AND v7 regressions exercising real CLI `import-archive -> run --dim 128 -> reimport -> resume` + intentional width-change rejection before `cfg.save()`, direct-reader query-projection perturbation `0.0` across packed/expanded/2-mutation graphs, exact round-trip of both packaged smoke feedback probe artifacts + empty-artifact rejection, and exact planned seed set membership + complete-over-incomplete ranking + conflicting duplicate seed visibility).
+  - ALL SIX unchanged Astra diagnostics against `WorkInProgress/ever_evo`:
+    - `scripts/check_ever_evo_v6_review.py` (`exit 0`, all probes passing: `import_run` `pool_calls=1`, `simulated_aligned_import` `jobs=21`, `seed_identity` `complete=false`, `replace_direct` `packed=0.0` & `expanded=0.0`, `mutate` `found_counterexample=false`, `causal` `24/24` & `12/12` matched with `0` nulls, `empty_artifact` `rejected`, `ranking` all 3 hosts `[[4201, 4202], true]`).
+    - `scripts/check_ever_evo_v5_review.py` (`exit 0`, all probes passing).
     - `scripts/check_ever_evo_v4_review.py` (`exit 0`, all 6/6 probes passing).
     - `scripts/check_ever_evo_v3_review.py` (`exit 0`, all 8/8 probes passing).
     - `scripts/check_ever_evo_v2_review.py` (`exit 0`, all 13/13 probes passing).

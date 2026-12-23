@@ -364,8 +364,9 @@ def aggregate_evo10_dev_records(rows: list[dict[str, Any]]) -> dict[str, Any]:
         nested `hop1_only_cf.both_correct_frac`/`hop2_only_cf.both_correct_frac` format and flagging missing/invalid/conflict honestly!).
       - Derives BOTH `evo10_dev_recovered_interfaces` AND `ResearchToolbox` `evo10_dev_by_host` from the EXACT SAME aggregates!
     """
-    groups: dict[tuple[Any, ...], dict[int, dict[str, Any]]] = {}
+    groups: dict[tuple[Any, ...], dict[int, list[dict[str, Any]]]] = {}
     schema_issues: list[dict[str, Any]] = []
+    seed_integrity_issues: list[dict[str, Any]] = []
 
     for rec in rows:
         if not bool(rec.get("stable", False)):
@@ -384,20 +385,66 @@ def aggregate_evo10_dev_records(rows: list[dict[str, Any]]) -> dict[str, Any]:
         amix = str(proto.get("arena_mix", "v5_reasoning"))
         sp = str(rec.get("split", proto.get("split", "dev")))
         is_long = (stage == "long_retrain")
-        gkey = (str(rec.get("host_id", "")), canonical_sha256(iface_obj), sp, steps, bs, amix, is_long)
+        raw_plan = proto.get("planned_dev_seeds")
+        planned_tuple = (
+            tuple(sorted(set(int(s) for s in raw_plan)))
+            if isinstance(raw_plan, list) and raw_plan
+            else ()
+        )
+        gkey = (str(rec.get("host_id", "")), canonical_sha256(iface_obj), sp, steps, bs, amix, is_long, planned_tuple)
         sd = int(rec.get("seed", 0))
-        groups.setdefault(gkey, {})[sd] = rec
+        groups.setdefault(gkey, {}).setdefault(sd, []).append(rec)
 
     primary_aggs: list[dict[str, Any]] = []
     long_retrain_obs: list[dict[str, Any]] = []
 
-    for gkey, by_seed in sorted(groups.items()):
-        hid, _, sp, steps, bs, amix, is_long = gkey
-        grp = [by_seed[sd] for sd in sorted(by_seed.keys())]
+    for gkey, by_seed_lists in sorted(groups.items()):
+        hid, _, sp, steps, bs, amix, is_long, planned_tuple = gkey
+        by_seed: dict[int, dict[str, Any]] = {}
+        has_conflicting_dup = False
+        for sd, slist in sorted(by_seed_lists.items()):
+            if len(slist) > 1:
+                q_set = {round(float((x.get("metrics") or {}).get("quality_q", 0.0)), 6) for x in slist}
+                h_set = {
+                    (
+                        extract_hop2_cf_scores((x.get("metrics") or {}).get("hop2_cf_probe"))["hop1_cf_both"],
+                        extract_hop2_cf_scores((x.get("metrics") or {}).get("hop2_cf_probe"))["hop2_cf_both"],
+                    )
+                    for x in slist
+                }
+                if len(q_set) > 1 or len(h_set) > 1:
+                    has_conflicting_dup = True
+                    seed_integrity_issues.append({
+                        "host_id": hid, "seed": sd, "steps": steps,
+                        "issue": "conflicting_duplicate_seed_rows",
+                        "exp_ids": [x.get("exp_id") for x in slist],
+                    })
+            by_seed[sd] = slist[-1]
+
+        planned_list = list(planned_tuple)
+        all_received_seeds = sorted(by_seed.keys())
+        if planned_list and not is_long:
+            planned_set = set(planned_list)
+            matched_seeds = [sd for sd in planned_list if sd in by_seed]
+            unexpected_seeds = [sd for sd in all_received_seeds if sd not in planned_set]
+            complete_seeds = (not has_conflicting_dup) and (len(matched_seeds) == len(planned_list))
+            # Compute primary aggregate strictly from EXPECTED planned seeds!
+            eval_seeds = matched_seeds if matched_seeds else all_received_seeds
+            if unexpected_seeds:
+                seed_integrity_issues.append({
+                    "host_id": hid, "steps": steps, "issue": "unexpected_seed_outside_plan",
+                    "planned_seeds": planned_list, "unexpected_seeds": unexpected_seeds,
+                    "exp_ids": [by_seed[s].get("exp_id") for s in unexpected_seeds],
+                })
+        else:
+            matched_seeds = all_received_seeds
+            unexpected_seeds = []
+            complete_seeds = (not has_conflicting_dup) and (len(all_received_seeds) >= (1 if is_long else 2))
+            eval_seeds = all_received_seeds
+
+        grp = [by_seed[sd] for sd in eval_seeds]
         iface_obj = dict((grp[0].get("genome") or {}).get("interface") or {})
-        planned_seeds = list(((grp[0].get("protocol") or {}).get("planned_dev_seeds")) or [])
         n_seeds = len(grp)
-        complete_seeds = (n_seeds >= len(set(int(s) for s in planned_seeds))) if planned_seeds else (n_seeds >= 2)
 
         q_m = sum(float((r.get("metrics") or {}).get("quality_q", 0.0)) for r in grp) / n_seeds
         know_m = sum(float((r.get("metrics") or {}).get("knowledge_mean", 0.0)) for r in grp) / n_seeds
@@ -438,7 +485,11 @@ def aggregate_evo10_dev_records(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "host_id": hid,
             "arch_id": grp[0]["arch_id"],
             "exp_ids": [r["exp_id"] for r in grp],
-            "seeds": sorted(by_seed.keys()),
+            "seeds": list(eval_seeds),
+            "planned_seeds": planned_list,
+            "unexpected_seeds": unexpected_seeds,
+            "unexpected_exp_ids": [by_seed[s]["exp_id"] for s in unexpected_seeds],
+            "conflicting_duplicate_seeds": has_conflicting_dup,
             "n_seeds": n_seeds,
             "complete_seeds": complete_seeds,
             "split": sp,
@@ -497,6 +548,7 @@ def aggregate_evo10_dev_records(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "long_retrain_observations": long_retrain_obs,
         "by_host": by_host,
         "hop2_cf_schema_issues": schema_issues,
+        "seed_integrity_issues": seed_integrity_issues,
     }
 
 
@@ -515,39 +567,114 @@ def recompute_evo10_dev_summaries(store: EverEvoStore, *, batch_id: str = "recom
                 "top_multihop_specialists": agg["top_multihop_specialists"][:4],
                 "long_retrain_observations": agg["long_retrain_observations"][:4],
                 "hop2_cf_schema_issues": agg["hop2_cf_schema_issues"][:8],
+                "seed_integrity_issues": agg["seed_integrity_issues"][:8],
             },
         )
     return agg
 
 
+def _valid_prob_field(v: Any) -> float | None:
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        fv = float(v)
+    except (TypeError, ValueError):
+        return None
+    if fv != fv or abs(fv) == float("inf") or fv < 0.0 or fv > 1.0:
+        return None
+    return fv
+
+
 def record_causal_feedback_probe_artifact(store: EverEvoStore, artifact_path: Path | str) -> dict[str, Any]:
-    """Explicitly ingest a verified `probe-feedback` JSON artifact into SQLite for Neural Mechanic evidence."""
+    """Explicitly validate and ingest a real `probe-feedback` JSON artifact into SQLite for Neural Mechanic evidence.
+
+    Consumes the producer's actual `feedback_probe.py` fields (`direct_both_3pair`, `hop1_cf_both`, `hop2_cf_both`),
+    preserves true `0.0`, validates finite `[0, 1]` fractions, required intervention coverage, and sham sanity,
+    retains the `split` & artifact identity (keeping smoke evidence distinct from dev claims), and rejects empty
+    or invalid artifacts with `ValueError`!
+    """
     p = Path(artifact_path).resolve()
     data = _read_json(p)
-    if not isinstance(data, dict) or not isinstance(data.get("per_seed"), list):
-        raise ValueError(f"Invalid causal feedback probe artifact (missing per_seed list): {p}")
+    if not isinstance(data, dict) or not isinstance(data.get("per_seed"), list) or len(data["per_seed"]) == 0:
+        raise ValueError(f"Invalid or empty causal feedback probe artifact (non-empty per_seed required): {p}")
+
+    req_modes = ("intact", "sham", "zero_query_a_state", "shuffle_query_a_state")
+    split_lbl = str(data.get("split") or "unknown").strip().lower()
+    per_seed_summaries: list[dict[str, Any]] = []
+    n_valid_metrics = 0
+
+    for idx_s, ps in enumerate(data["per_seed"][:8]):
+        if not isinstance(ps, dict):
+            raise ValueError(f"Invalid seed entry at per_seed[{idx_s}] in {p}")
+        ivs_raw = ps.get("d17194ce_tokst_rec_upd_interventions")
+        if not isinstance(ivs_raw, dict):
+            raise ValueError(f"Missing d17194ce_tokst_rec_upd_interventions at per_seed[{idx_s}] in {p}")
+        missing_modes = [m for m in req_modes if not isinstance(ivs_raw.get(m), dict)]
+        if missing_modes:
+            raise ValueError(f"Incomplete intervention coverage at per_seed[{idx_s}] in {p}: missing {missing_modes}")
+        sham_zero = ps.get("sham_sanity_exact_zero")
+        if sham_zero is not True:
+            raise ValueError(f"Sham sanity failed or missing at per_seed[{idx_s}] in {p}: sham_sanity_exact_zero={sham_zero!r}")
+        sham_logit = ps.get("sham_max_abs_logit_diff")
+        if sham_logit is not None:
+            try:
+                sl_f = float(sham_logit)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid sham_max_abs_logit_diff at per_seed[{idx_s}] in {p}") from exc
+            if sl_f != sl_f or sl_f > 1e-6:
+                raise ValueError(f"Non-zero sham_max_abs_logit_diff={sl_f} at per_seed[{idx_s}] in {p}")
+
+        parsed_ivs: dict[str, dict[str, float]] = {}
+        for mode_k in req_modes:
+            iv = ivs_raw[mode_k]
+            d_raw = iv.get("direct_both_3pair")
+            if d_raw is None and isinstance(iv.get("direct_swap"), dict):
+                d_raw = iv["direct_swap"].get("both_correct_frac")
+            h1_raw = iv.get("hop1_cf_both")
+            h2_raw = iv.get("hop2_cf_both")
+            if (h1_raw is None or h2_raw is None) and isinstance(iv.get("hop2_cf"), dict):
+                ex_h = extract_hop2_cf_scores(iv.get("hop2_cf"))
+                if h1_raw is None:
+                    h1_raw = ex_h["hop1_cf_both"]
+                if h2_raw is None:
+                    h2_raw = ex_h["hop2_cf_both"]
+
+            d_val = _valid_prob_field(d_raw)
+            h1_val = _valid_prob_field(h1_raw)
+            h2_val = _valid_prob_field(h2_raw)
+            if d_val is None or h1_val is None or h2_val is None:
+                raise ValueError(
+                    f"Missing or invalid intervention fraction at per_seed[{idx_s}].{mode_k} in {p}: "
+                    f"direct={d_raw!r}, hop1={h1_raw!r}, hop2={h2_raw!r}"
+                )
+            parsed_ivs[mode_k] = {
+                "direct_both": d_val,
+                "hop1_cf_both": h1_val,
+                "hop2_cf_both": h2_val,
+            }
+            n_valid_metrics += 3
+
+        per_seed_summaries.append({
+            "seed": ps.get("seed"),
+            "sham_sanity_exact_zero": True,
+            "sham_max_abs_logit_diff": float(sham_logit) if sham_logit is not None else None,
+            "interventions": parsed_ivs,
+        })
+
+    if not per_seed_summaries or n_valid_metrics == 0:
+        raise ValueError(f"No valid causal intervention scores extracted from {p}")
+
     entry = {
         "source_artifact": str(p),
+        "artifact_name": p.name,
         "artifact_sha256": canonical_sha256(data),
-        "host_id": str(data.get("host_id", "host_evo8_d17194ce")),
+        "host_id": str(data.get("host_id") or "host_evo8_d17194ce"),
+        "split": split_lbl,
+        "smoke_only_not_dev": bool(split_lbl != "dev"),
         "steps": int(data.get("steps", 0) or 0),
-        "n_seeds": len(data["per_seed"]),
-        "per_seed_summary": [
-            {
-                "seed": ps.get("seed"),
-                "sham_sanity_exact_zero": ps.get("sham_sanity_exact_zero"),
-                "interventions": {
-                    k: {
-                        "direct_both": (v.get("direct_swap") or {}).get("both_correct_frac"),
-                        "hop1_cf_both": (v.get("hop2_cf") or {}).get("hop1_only_cf", {}).get("both_correct_frac"),
-                        "hop2_cf_both": (v.get("hop2_cf") or {}).get("hop2_only_cf", {}).get("both_correct_frac"),
-                    }
-                    for k, v in (ps.get("d17194ce_tokst_rec_upd_interventions") or {}).items()
-                    if isinstance(v, dict)
-                },
-            }
-            for ps in data["per_seed"][:4]
-        ],
+        "n_seeds": len(per_seed_summaries),
+        "n_valid_metrics": int(n_valid_metrics),
+        "per_seed_summary": per_seed_summaries,
         "recorded_utc": utc_now(),
     }
     cur = list(store.get_kv("causal_feedback_probes", []) or [])

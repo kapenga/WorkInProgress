@@ -32,6 +32,7 @@ from ever_evo.orchestrator import (
     run_continuous_campaign,
     run_offline_plumbing_demo,
     seed_initial_library,
+    verify_seed_library_dim_compatible,
 )
 from ever_evo.researcher import LiveDeepSeekClient
 
@@ -50,6 +51,7 @@ def main(argv: list[str] | None = None) -> int:
     p_imp.add_argument("--workspace", type=Path, required=True)
     p_imp.add_argument("--evo8-dir", type=Path, required=True)
     p_imp.add_argument("--evo10-dir", type=Path, default=None)
+    p_imp.add_argument("--dim", type=int, default=None, help="Optional explicit seed library width (deferred to `run` if omitted)")
     p_imp.add_argument("--journal-mode", choices=("offline_demo", "live"), default="live")
 
     # 2. mine
@@ -133,7 +135,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "import-archive":
         st = _open_store(args.workspace, args.journal_mode)
-        seed_initial_library(st)
+        # Defer seed library initialization until `run` knows its target `--dim` (unless explicitly requested
+        # via `--dim`) so `import-archive` followed by `run --dim 128` never collides on width!
+        if args.dim is not None:
+            seed_initial_library(st, dim=int(args.dim))
         r8 = import_evo8_archive(st, args.evo8_dir)
         r10 = import_evo10_dev_archive(st, args.evo10_dir)
         print(json.dumps({"evo8": r8, "evo10": r10}, indent=2))
@@ -220,9 +225,11 @@ def main(argv: list[str] | None = None) -> int:
             default_steps=args.steps,
             default_batch_size=args.batch_size,
         )
-        # Validate mode, immutable policy, AND discovery evaluation contract BEFORE overwriting config on disk!
+        # Validate mode, seed library width, immutable policy, AND discovery evaluation contract
+        # BEFORE overwriting config on disk or mutating any DB state!
         cfg.validate_mode_compatibility()
         st = EverEvoStore(cfg.db_path(), journal_mode=args.journal_mode)
+        verify_seed_library_dim_compatible(st, dim=int(args.dim))
         eval_contract = build_eval_protocol_contract(
             split=args.split,
             steps=args.steps,

@@ -634,6 +634,38 @@ def blueprint_contains_vreg_read(bp: BlueprintSpec | dict[str, Any]) -> bool:
     return any(str(n.get("op", "")) == "vreg_read" for n in (cg.get("nodes") or []))
 
 
+def has_delayed_query_dependency(graph: EverEvoGraph) -> dict[str, Any]:
+    """Verify full backward dependency cone from EVERY `reg_read` node after full component expansion.
+
+    Returns `{"has_delayed_dependency": bool, "delayed_edges": [...], "reg_nodes": [...]}`.
+    A true token-only direct reader MUST have `has_delayed_dependency == False` (zero delayed edges
+    anywhere in the backward dependency cone reaching any `reg_read` node!).
+    """
+    exp = expand_all_components(graph, _for_hashing=True)
+    reg_nodes = [i for i, nd in enumerate(exp.nodes) if nd.op == "reg_read"]
+    if not reg_nodes:
+        return {"has_delayed_dependency": False, "delayed_edges": [], "reg_nodes": []}
+    rev: dict[int, list[GraphEdgeV1]] = defaultdict(list)
+    for e in exp.edges:
+        rev[e.dst].append(e)
+    seen = set(reg_nodes)
+    stk = list(reg_nodes)
+    delayed: list[str] = []
+    while stk:
+        u = stk.pop()
+        for e in rev.get(u, ()):
+            if e.delay >= 1:
+                delayed.append(f"{e.src}->{e.dst}[d={e.delay}]")
+            if e.src not in seen:
+                seen.add(e.src)
+                stk.append(e.src)
+    return {
+        "has_delayed_dependency": len(delayed) > 0,
+        "delayed_edges": sorted(set(delayed)),
+        "reg_nodes": reg_nodes,
+    }
+
+
 def replace_register_adapter(
     graph: EverEvoGraph,
     adapter_bp: BlueprintSpec,
@@ -645,10 +677,11 @@ def replace_register_adapter(
     Guarantees:
       - Controls the exact number of register readers (replaces the existing 1 reader rather than
         stacking a second reader onto a host that already reads memory!).
-      - Enforces direct-mode purity: when `adapter_bp` specifies `direct_token_only_query=True`
-        (e.g. `DirectRegisterReader`), removes delayed recurrent feedback edges entering the query
-        stem feeding the reader AND any delayed edges directly into the reader so NO delayed state
-        can contaminate token-driven addressing!
+      - Enforces FULL backward-cone direct-mode purity on BOTH packed AND expanded/mutated graphs:
+        when `adapter_bp` specifies `direct_token_only_query=True` (e.g. `DirectRegisterReader`),
+        connects a dedicated token-only query path (`input node 0 -> target_idx, delay=0, linear`)
+        and detaches any stateful incoming query paths into `target_idx` while preserving ALL
+        unrelated host recurrence intact, then verifies `has_delayed_query_dependency(res) == False`!
     """
     nodes = list(graph.nodes)
     edges = list(graph.edges)
@@ -663,8 +696,7 @@ def replace_register_adapter(
 
     reader_idxs = [i for i in range(1, out_idx) if _node_is_reader(nodes[i])]
     if not reader_idxs:
-        # No existing reader in graph -> fall back to clean insertion at internal stem -> post-node
-        a_src = 1 if out_idx > 2 else 0
+        a_src = 0 if bool((adapter_bp.delay_semantics or {}).get("direct_token_only_query", False)) else (1 if out_idx > 2 else 0)
         a_dst = (out_idx - 1) if out_idx > 2 else out_idx
         return insert_component(graph, adapter_bp, attach_src=a_src, attach_dst=a_dst, as_composite=as_composite)
 
@@ -684,25 +716,25 @@ def replace_register_adapter(
         (adapter_bp.delay_semantics or {}).get("direct_token_only_query", False)
         or adapter_bp.blueprint_id == "bp_adapter_direct_register_reader_v1"
     )
-    # Identify zero-delay query stem nodes feeding `target_idx` (excluding input node 0)
-    query_stems = {
-        e.src for e in edges
-        if e.dst == target_idx and e.delay == 0 and 0 < e.src < out_idx and e.src != target_idx
-    }
 
     fixed_edges: list[GraphEdgeV1] = []
-    for e in edges:
-        if is_direct_only:
-            # Direct mode: strip delayed feedback into the reader OR into its query stem!
-            if e.dst == target_idx and e.delay >= 1:
-                continue
-            if e.dst in query_stems and e.delay >= 1:
-                continue
-        et = e.etype
-        if (e.src == target_idx or e.dst == target_idx) and nodes[e.src].dim != nodes[e.dst].dim:
-            et = "linear"
-        port = 0 if e.dst == target_idx else e.port
-        fixed_edges.append(GraphEdgeV1(e.src, e.dst, e.delay, et, port))
+    if is_direct_only:
+        # Dedicated token-only query path directly from input node 0 -> DirectRegisterReader:
+        # preserves ALL unrelated host hidden stems & recurrent loops while guaranteeing EXACT 0.0
+        # recurrent-state dependency on BOTH packed and expanded/mutated parent graphs!
+        for e in edges:
+            if e.dst == target_idx:
+                continue  # detach all prior stateful/stem incoming query edges to the replaced reader
+            et = "linear" if (e.src == target_idx and nodes[e.src].dim != nodes[e.dst].dim) else e.etype
+            fixed_edges.append(GraphEdgeV1(e.src, e.dst, e.delay, et, e.port))
+        fixed_edges.append(GraphEdgeV1(0, target_idx, 0, "linear", 0))
+    else:
+        for e in edges:
+            et = e.etype
+            if (e.src == target_idx or e.dst == target_idx) and nodes[e.src].dim != nodes[e.dst].dim:
+                et = "linear"
+            port = 0 if e.dst == target_idx else e.port
+            fixed_edges.append(GraphEdgeV1(e.src, e.dst, e.delay, et, port))
 
     res = EverEvoGraph(
         nodes=tuple(nodes),
@@ -721,7 +753,14 @@ def replace_register_adapter(
             "direct_token_only_query": is_direct_only,
         },
     )
-    return res if as_composite else expand_component(res, target_idx)[0]
+    out_g = res if as_composite else expand_component(res, target_idx)[0]
+    if is_direct_only:
+        dep_chk = has_delayed_query_dependency(out_g)
+        if dep_chk["has_delayed_dependency"]:
+            raise ValueError(
+                f"DirectRegisterReader placement retained delayed query dependency: {dep_chk['delayed_edges']}"
+            )
+    return out_g
 
 
 def replace_component(graph: EverEvoGraph, node_idx: int, new_blueprint: BlueprintSpec) -> EverEvoGraph:

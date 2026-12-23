@@ -82,10 +82,43 @@ def _restore_rng_state(blob: dict[str, Any] | None, fallback_seed: int) -> rando
     return rng
 
 
+def _existing_seed_library_dim(store: EverEvoStore) -> int | None:
+    """Inspect existing seed library width without mutating SQLite (checks kv_state and existing `bp_cell_gru_v1`)."""
+    saved_dim = store.get_kv("seed_library_dim", None)
+    if saved_dim is not None:
+        try:
+            return int(saved_dim)
+        except (TypeError, ValueError):
+            pass
+    gru = store.get_blueprint("bp_cell_gru_v1", 1)
+    if gru is not None and not gru.get("is_fixture"):
+        spec = gru.get("spec") or {}
+        in_ports = spec.get("input_ports") or []
+        if in_ports and isinstance(in_ports[0], dict) and in_ports[0].get("dim"):
+            return int(in_ports[0]["dim"])
+        cg_nodes = (spec.get("constituent_graph") or {}).get("nodes") or []
+        if cg_nodes and isinstance(cg_nodes[0], dict) and cg_nodes[0].get("dim"):
+            return int(cg_nodes[0]["dim"])
+    return None
+
+
+def verify_seed_library_dim_compatible(store: EverEvoStore, *, dim: int) -> int | None:
+    """Verify requested `dim` matches any already-seeded library width BEFORE persisting config or mutating revisions!"""
+    existing_dim = _existing_seed_library_dim(store)
+    if existing_dim is not None and int(existing_dim) != int(dim):
+        raise ValueError(
+            f"Seed library width mismatch on workspace '{store.db_path.parent.name}': "
+            f"existing dim={existing_dim} != requested dim={int(dim)}. "
+            f"Preserve existing library revisions and use a fresh workspace for a different --dim!"
+        )
+    return existing_dim
+
+
 def seed_initial_library(store: EverEvoStore, *, dim: int = 64) -> list[dict[str, Any]]:
-    """Idempotently register the initial NM Labs blueprint library in SQLite."""
+    """Idempotently register the initial NM Labs blueprint library in SQLite at an explicit compatible width."""
+    verify_seed_library_dim_compatible(store, dim=int(dim))
     out: list[dict[str, Any]] = []
-    for bp in build_seed_blueprint_library(dim=dim):
+    for bp in build_seed_blueprint_library(dim=int(dim)):
         bp_id, ver, created = store.register_blueprint(
             blueprint_id=bp.blueprint_id,
             version=bp.version,
@@ -100,6 +133,7 @@ def seed_initial_library(store: EverEvoStore, *, dim: int = 64) -> list[dict[str
             is_fixture=False,
         )
         out.append({"blueprint_id": bp_id, "version": ver, "created": created})
+    store.set_kv("seed_library_dim", int(dim))
     return out
 
 
@@ -1200,7 +1234,8 @@ def run_continuous_campaign(
     eff_steps = int(steps if steps is not None else eff_cfg.default_steps)
     eff_bs = int(batch_size if batch_size is not None else eff_cfg.default_batch_size)
 
-    # Freeze & verify immutable policy hash AND discovery EvaluationContract BEFORE any DB write!
+    # Freeze & verify library width, immutable policy hash, AND discovery EvaluationContract BEFORE any DB write!
+    verify_seed_library_dim_compatible(store, dim=int(dim))
     eval_contract = build_eval_protocol_contract(
         split=split,
         steps=eff_steps,
