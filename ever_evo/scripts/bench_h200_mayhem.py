@@ -508,6 +508,8 @@ def main() -> int:
         raise SystemExit("CUDA requested but torch.cuda.is_available() is False")
     device = torch.device(args.device)
     dev_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"
+    if device.type == "cuda" and hasattr(torch.autograd.graph, "set_warn_on_accumulate_grad_stream_mismatch"):
+        torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False)
     ws = _pack_single_world_compact(generate_synthetic_world(42), 42).to_device(device)
 
     print(f"=== H200 MAYHEM SPEED BENCHMARK v2 (CUDA GRAPH + COMPILE) | device={dev_name} | dim={args.dim} | T={args.seq_len} ===")

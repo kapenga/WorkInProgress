@@ -1578,6 +1578,13 @@ class CompiledEverEvoModel(nn.Module):
                 self.init_params[f"n{u}"] = nn.Parameter(torch.zeros(d))
             elif im == "learned_scalar":
                 self.init_params[f"n{u}"] = nn.Parameter(torch.zeros(1))
+            elif im == "rand_small":
+                gen = torch.Generator(device="cpu").manual_seed(10007 + u * 31)
+                self.register_buffer(
+                    f"init_rand_n{u}",
+                    torch.randn((1, d), generator=gen, dtype=torch.float32) * 0.1,
+                    persistent=False,
+                )
 
         out_dim = int(self.expanded_graph.nodes[-1].dim)
         self.out_head = nn.Linear(out_dim, self.vocab_size, bias=False)
@@ -1589,6 +1596,9 @@ class CompiledEverEvoModel(nn.Module):
         if im == "ones":
             return torch.ones((B, d), device=device, dtype=dtype)
         if im == "rand_small":
+            buf = getattr(self, f"init_rand_n{u}", None)
+            if buf is not None:
+                return buf.to(device=device, dtype=dtype).expand(B, d).clone()
             gen = torch.Generator(device="cpu").manual_seed(10007 + u * 31)
             v = torch.randn((1, d), generator=gen, dtype=torch.float32) * 0.1
             return v.to(device=device, dtype=dtype).expand(B, d).clone()
