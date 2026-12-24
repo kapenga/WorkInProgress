@@ -4340,6 +4340,240 @@ class EverEvoTests(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_27_v99_m7_surrogate_overpropose_and_zombie_lease_recovery(self) -> None:
+        """v9.9 regressions for (A) zombie-lease cleanup on persistent close & resume --reclaim-orphans,
+        (B) M7 Heterogeneous DeepGatedGNN+DAGGraphormer R0MT surrogate + invalid_graph exclusion + blowup-safe selection,
+        and (C) end-to-end Overpropose-and-Filter orchestrator + live A/B Mission Control rendering."""
+        import numpy as np
+        from unittest.mock import patch
+        from ever_evo.cli import main as cli_main
+        from ever_evo.config import EVER_EVO_EVAL_PROTOCOL_VERSION, BudgetPolicy, EverEvoConfig, HARDWARE_PRESETS, ResearcherConfig
+        from ever_evo.db import EverEvoStore
+        from ever_evo.evolution import sample_primitive_scratch_graph
+        import ever_evo.executor as ex
+        from ever_evo.graph_ir import (
+            EverEvoGraph,
+            GraphEdgeV1,
+            GraphNodeV1,
+            expand_all_components,
+            make_internal_register_recurrent_host,
+        )
+        from ever_evo.orchestrator import run_continuous_campaign, seed_initial_library
+        from ever_evo.scheduler import MultiDeviceWorkerPool, WorkerSlotSpec
+        from ever_evo.surrogate import (
+            SurrogateEnsembleV2,
+            featurize_graph_for_surrogate_v2,
+            load_ever_evo_surrogate_dataset_v2,
+            select_surrogate_batch_v2,
+        )
+        import scripts.dashboard_ever_evo as dash_mod
+
+        td = Path(tempfile.mkdtemp(prefix="ee_v99_"))
+        try:
+            # --- (A) Zombie-lease cleanup on resume --reclaim-orphans & MultiDeviceWorkerPool.close() ---
+            ws_z = td / "ws_zombie"
+            ws_z.mkdir(parents=True, exist_ok=True)
+            st_z = EverEvoStore(ws_z / "ever_evo_live.sqlite", journal_mode="live")
+            st_z.enqueue_job(
+                job_id="z_job_1", kind="train_eval", bucket="exploration",
+                batch_id="b1", priority=50, estimated_gpu_s=10.0, payload={"x": 1},
+            )
+            leased_j = st_z.lease_next_job("worker_gpu4_c0", lease_ttl_seconds=1800.0)
+            st_z.set_drain(True)
+            self.assertIsNotNone(leased_j)
+            self.assertEqual(st_z.queue_summary().get("leased", 0), 1)
+
+            # cli resume --reclaim-orphans clears drain_requested AND reclaims orphaned leased job!
+            rc_cli = cli_main(["resume", "--workspace", str(ws_z), "--journal-mode", "live", "--reclaim-orphans"])
+            self.assertEqual(rc_cli, 0)
+            self.assertFalse(st_z.is_draining())
+            self.assertEqual(st_z.queue_summary().get("leased", 0), 0)
+            self.assertEqual(st_z.queue_summary().get("pending", 0), 1)
+
+            # Re-lease and verify MultiDeviceWorkerPool.close() reclaims leases when a persistent proc must be terminated!
+            leased_j2 = st_z.lease_next_job("worker_gpu4_c0", lease_ttl_seconds=1800.0)
+            self.assertIsNotNone(leased_j2)
+            cfg_z = EverEvoConfig(workspace_dir=str(ws_z), journal_mode="live")
+            pool_z = MultiDeviceWorkerPool(st_z, cfg_z, device_str="cpu", use_subprocesses=False)
+
+            class _StuckProc:
+                def poll(self):
+                    return None
+                def wait(self, timeout=None):
+                    if timeout and timeout >= 9.0:
+                        raise TimeoutError("stuck daemon")
+                    return 0
+                def terminate(self):
+                    pass
+                def kill(self):
+                    pass
+
+            class _DummyF:
+                def close(self):
+                    pass
+
+            pool_z._persist_procs = [{
+                "slots": [WorkerSlotSpec("worker_gpu4_c0", "cuda:0", 4, 0)],
+                "proc": _StuckProc(),
+                "out_f": _DummyF(),
+                "err_f": _DummyF(),
+            }]
+            pool_z.close()
+            self.assertEqual(st_z.queue_summary().get("leased", 0), 0)
+
+            # --- (B) v2 Featurizer invariance, invalid_graph exclusion, M7 fit/predict & blowup-safe selection ---
+            g_gru = make_internal_register_recurrent_host("gru_internal_reg", dim=64)
+            f2_pack = featurize_graph_for_surrogate_v2(g_gru)
+            f2_exp = featurize_graph_for_surrogate_v2(expand_all_components(g_gru))
+            self.assertTrue(np.allclose(f2_pack["x_nodes"], f2_exp["x_nodes"]))
+            self.assertTrue(np.allclose(f2_pack["motif_vec"], f2_exp["motif_vec"]))
+            self.assertTrue(np.array_equal(f2_pack["spd_fwd"], f2_exp["spd_fwd"]))
+
+            # Verify blowup-safe selection_v2 excludes confident predicted blowups from UCB & Uncertain!
+            synth_preds = []
+            for i in range(40):
+                is_bl = (i >= 30)
+                synth_preds.append({
+                    "canonical_hash": f"h{i}",
+                    "family": "gru" if i < 20 else "alien_scratch",
+                    "p_stable_mu": 0.20 if is_bl else 0.95,
+                    "p_grok_h2": 0.10 if is_bl else (0.1 + 0.02 * i),
+                    "mu": {"q": 0.30 + 0.004 * i, "h2cf": 0.2 + 0.015 * i, "swap": 0.85, "pre_b_norm": 0.9},
+                    "uncertainty_score": 0.99 if is_bl else (0.01 * (i + 1)),  # Blowups have huge raw unc!
+                    "axis_ucb": {
+                        "q": 0.35 + 0.005 * i,
+                        "joint": 0.70 + 0.005 * i,
+                        "h2": 0.30 + 0.015 * i,
+                        "swap": 0.85,
+                        "skip": 0.15,
+                    },
+                })
+            sel2 = select_surrogate_batch_v2(synth_preds, k_select=20, blowup_skip_prob_thresh=0.60, seed=99)
+            self.assertEqual(len(sel2["selected_indices"]), 20)
+            self.assertEqual(len(sel2["buckets"]["surrogate_ab_control"]), 1)  # 5% of 20
+            self.assertEqual(
+                len(sel2["buckets"]["surrogate_cert_balance"]) + len(sel2["buckets"]["surrogate_skip_audit"]), 4
+            )  # Exact 20% of 20
+            # Zero confident blowups inside UCB or Uncertain buckets!
+            for bi in sel2["buckets"]["surrogate_ucb"] + sel2["buckets"]["surrogate_uncertain"]:
+                self.assertGreaterEqual(synth_preds[bi]["p_stable_mu"], 0.60)
+            self.assertGreaterEqual(sel2["predicted_blowups_skipped"], 6)
+
+            # --- (C) End-to-End M7 Overpropose-and-Filter inside run_continuous_campaign + Dashboard ---
+            ws_m7 = td / "ws_m7"
+            ws_m7.mkdir(parents=True, exist_ok=True)
+            st_m7 = EverEvoStore(ws_m7 / "ever_evo_offline_demo.sqlite", journal_mode="offline_demo")
+            seed_initial_library(st_m7, dim=64)
+            rng_m = random.Random(9901)
+            # Pre-populate 16 R2 records + 1 invalid_graph abort + 6 R0 records
+            for i in range(17):
+                g_i = sample_primitive_scratch_graph(rng_m, dim=64, arm_label="primitive_scratch")
+                is_inv = (i == 16)
+                is_st = (i % 5 != 0) and (not is_inv)
+                st_m7.record_experiment({
+                    "row_key": f"ever_evo:ee:seed_{i}:s6101:smoke", "exp_id": f"ee:seed_{i}",
+                    "source_version": "ever_evo", "arch_id": f"EE_{g_i.canonical_hash[:12]}",
+                    "canonical_hash": g_i.canonical_hash, "split": "smoke",
+                    "is_sealed_holdout": False, "is_fixture": False, "rung": 2, "seed": 6101,
+                    "stable": is_st, "quarantined": False,
+                    "abort_reason": ("invalid_graph:['expanded node count 25 exceeds max_nodes=24']" if is_inv else ("" if is_st else "eval_state_blowup")),
+                    "origin": "campaign_r0:primitive_scratch", "stage": "evolution", "gen": 0,
+                    "anatomy_class": "m7", "host_id": "m7", "mode": "m7",
+                    "parent_ids": [], "root_founders": ["f0"], "genome": g_i.to_dict(),
+                    "protocol": {"eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION, "split": "smoke", "arena_mix": "v5_reasoning", "steps": 4, "batch_size": 32, "eval_n": 8, "optimizer": "adamw", "precision": "fp32", "world_policy": "disjoint_dev_namespaces_v1"},
+                    "metrics": {
+                        "quality_q": 0.30 + 0.008 * i, "evo8_legacy_overall": 0.28 + 0.006 * i, "knowledge_mean": 0.50,
+                        "world_swap_probe": {"both_correct_frac": 0.80},
+                        "hop2_cf_probe": {"hop1_only_cf": {"both_correct_frac": 0.40}, "hop2_only_cf": {"both_correct_frac": 0.45}},
+                        "reg_telemetry": {"bytes_read_per_tok": 8000.0, "pre_answer_bytes_per_pos": 7800.0},
+                    } if is_st else {},
+                    "cost": {"parameters": 180_000, "total_state_floats": 256, "tokens_per_second": 40_000.0},
+                })
+            for i in range(6):
+                g_r0 = sample_primitive_scratch_graph(rng_m, dim=64, arm_label="primitive_scratch")
+                st_m7.record_experiment({
+                    "row_key": f"ever_evo:ee:r0_{i}:s6101:smoke", "exp_id": f"ee:r0_{i}",
+                    "source_version": "ever_evo", "arch_id": f"EE_{g_r0.canonical_hash[:12]}",
+                    "canonical_hash": g_r0.canonical_hash, "split": "smoke",
+                    "is_sealed_holdout": False, "is_fixture": False, "rung": 0, "seed": 6101,
+                    "stable": True, "quarantined": False, "abort_reason": "",
+                    "origin": "r0_screen_r0:primitive_scratch", "stage": "r0_screen", "gen": 0,
+                    "anatomy_class": "m7", "host_id": "m7", "mode": "m7",
+                    "parent_ids": [], "root_founders": ["f0"], "genome": g_r0.to_dict(),
+                    "protocol": {"eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION},
+                    "metrics": {"quality_q": 0.25 + 0.01 * i, "evo8_legacy_overall": 0.24, "knowledge_mean": 0.30},
+                    "cost": {"parameters": 150_000, "total_state_floats": 256},
+                })
+
+            r2_ds, _, r0_ds = load_ever_evo_surrogate_dataset_v2(st_m7.db_path, dim=64, exclude_invalid_graph=True, include_r0=True)
+            self.assertEqual(len(r2_ds), 16)  # 17th invalid_graph excluded!
+            self.assertEqual(len(r0_ds), 6)
+
+            def _fast_mock_trial(graph, **kw):
+                g_d = graph.to_dict() if isinstance(graph, EverEvoGraph) else graph
+                g_o = EverEvoGraph.from_dict(g_d)
+                h_int = int(g_o.canonical_hash[:6], 16)
+                qv = 0.34 + (h_int % 100) * 0.001
+                return {
+                    "exp_id": str(kw.get("exp_id", "ee:mock")),
+                    "arch_id": f"EE_{g_o.canonical_hash[:12]}",
+                    "canonical_hash": g_o.canonical_hash,
+                    "seed": int(kw.get("seed", 6101)),
+                    "stable": True,
+                    "abort_reason": "",
+                    "seconds": 0.2,
+                    "protocol": {
+                        "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION,
+                        "split": str(kw.get("split", "smoke")),
+                        "arena_mix": str(kw.get("arena_mix", "v5_reasoning")),
+                        "steps": int(kw.get("steps", 4)),
+                        "batch_size": int(kw.get("batch_size", 32)),
+                        "eval_n": int(kw.get("eval_n", 8)),
+                        "optimizer": "adamw",
+                        "precision": "fp32",
+                        "world_policy": "disjoint_dev_namespaces_v1",
+                    },
+                    "metrics": {
+                        "quality_q": qv, "evo8_legacy_overall": qv - 0.02, "knowledge_mean": 0.55,
+                        "world_swap_probe": {"both_correct_frac": 0.86},
+                        "hop2_cf_probe": {"hop1_only_cf": {"both_correct_frac": 0.55}, "hop2_only_cf": {"both_correct_frac": 0.60}},
+                        "reg_telemetry": {"bytes_read_per_tok": 8200.0, "pre_answer_bytes_per_pos": 7900.0},
+                    },
+                    "cost": {"parameters": 210_000, "total_state_floats": 256, "tokens_per_second": 45_000.0},
+                }
+
+            cfg_m7 = EverEvoConfig(
+                workspace_dir=str(ws_m7),
+                journal_mode="offline_demo",
+                budget=BudgetPolicy(total_search_gpu_seconds=36000.0, reserve_ai_review_room=False),
+                researcher=ResearcherConfig(mode="scripted"),
+                hardware=HARDWARE_PRESETS["cpu_dev"],
+            )
+            with patch.object(ex, "run_ever_evo_trial", side_effect=_fast_mock_trial):
+                run_continuous_campaign(
+                    st_m7, cfg_m7, max_rounds=1, device_str="cpu",
+                    steps=4, batch_size=32, eval_n=8, dim=64, split="smoke",
+                    enable_ai_review=False, proposals_per_round=8, confirmations_per_round=0,
+                    enable_surrogate=True, surrogate_overpropose_factor=3,
+                    surrogate_retrain_every_rounds=5, surrogate_min_train_archs=14,
+                    surrogate_epochs=6, use_subprocesses=False,
+                )
+
+            surr_st = st_m7.get_kv("last_surrogate_status")
+            self.assertIsInstance(surr_st, dict)
+            self.assertEqual(surr_st["status"], "active")
+            self.assertGreaterEqual(surr_st["pool_size"], 14)
+            self.assertGreaterEqual(surr_st["selected_n"], 6)
+            surr_idx = st_m7.get_kv("surrogate_predictions_index")
+            self.assertTrue(len(surr_idx) >= 6)
+
+            # Render Mission Control dashboard and verify the M7 Surrogate Live A/B section prints cleanly!
+            rendered = dash_mod.render_dashboard(ws_m7, journal_mode="offline_demo", use_color=False)
+            self.assertIn("M7 SURROGATE OVERPROPOSE-AND-FILTER (LIVE A/B & CALIBRATION)", rendered)
+            self.assertIn("Live Q MAE=", rendered)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

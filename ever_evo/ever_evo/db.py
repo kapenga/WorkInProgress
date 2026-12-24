@@ -1627,6 +1627,26 @@ class EverEvoStore:
         """Explicit operator/supervisor fencing of a confirmed dead worker."""
         return self.reclaim_worker_leases(worker_id, reason, now_epoch=now_epoch)
 
+    def reclaim_all_leased_orphans(
+        self,
+        reason: str = "operator_resume_reclaim_orphans",
+        *,
+        now_epoch: float | None = None,
+    ) -> list[str]:
+        """Reclaim all currently leased jobs across dead/orphaned workers when no live run is active."""
+        conn = self._connect()
+        try:
+            wids = [
+                str(r[0])
+                for r in conn.execute("SELECT DISTINCT worker_id FROM jobs WHERE status='leased' AND worker_id != ''").fetchall()
+            ]
+        finally:
+            conn.close()
+        reclaimed: list[str] = []
+        for wid in wids:
+            reclaimed.extend(self.reclaim_worker_leases(wid, reason, now_epoch=now_epoch))
+        return reclaimed
+
     def enqueue_job(
         self,
         *,

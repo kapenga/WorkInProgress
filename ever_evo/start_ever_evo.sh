@@ -65,10 +65,27 @@ SOLO_RETIME_EVERY="${SOLO_RETIME_EVERY:-5}"
 ENABLE_DEEPSEEK_MUTATOR="${ENABLE_DEEPSEEK_MUTATOR:-1}"
 DEEPSEEK_MUTATOR_INTERVAL_S="${DEEPSEEK_MUTATOR_INTERVAL_S:-120}"
 DEEPSEEK_MUTATOR_SLOTS_PER_WAVE="${DEEPSEEK_MUTATOR_SLOTS_PER_WAVE:-2}"
+ENABLE_SURROGATE="${ENABLE_SURROGATE:-0}"
+SURROGATE_OVERPROPOSE_FACTOR="${SURROGATE_OVERPROPOSE_FACTOR:-3}"
+SURROGATE_RETRAIN_EVERY="${SURROGATE_RETRAIN_EVERY:-5}"
+SURROGATE_MIN_TRAIN_ARCHS="${SURROGATE_MIN_TRAIN_ARCHS:-120}"
+SURROGATE_BLOWUP_THRESH="${SURROGATE_BLOWUP_THRESH:-0.60}"
+AUTO_RESUME="${AUTO_RESUME:-1}"
 
 if [ "$R_MODE" = "scripted" ]; then
   echo "[ERROR] Refusing scripted researcher mode on live journal workspace!" >&2
   exit 1
+fi
+
+# Guard against duplicate launch on the same workspace; if NO live run exists and AUTO_RESUME=1,
+# automatically clear stale drain_requested=true and reclaim any dead-worker orphaned leases!
+if pgrep -f "run_ever_evo\.py run .*--workspace ${WORKSPACE}([[:space:]]|$)" >/dev/null 2>&1; then
+  echo "[ERROR] Ever_Evo is already running for workspace '${WORKSPACE}'. Drain or stop it first." >&2
+  exit 1
+fi
+if [ "$AUTO_RESUME" = "1" ] && [ -f "${WORKSPACE}/ever_evo_live.sqlite" ]; then
+  echo "[AUTO-RESUME] Clearing any stale drain/pause flags and reclaiming dead-worker orphan leases..."
+  "$PY_BIN" -u scripts/run_ever_evo.py resume --workspace "$WORKSPACE" --journal-mode live --reclaim-orphans || true
 fi
 
 EXTRA_ARGS=()
@@ -96,6 +113,9 @@ if [ "$PIPELINE_R0" = "1" ]; then
 fi
 if [ "$ENABLE_DEEPSEEK_MUTATOR" = "1" ]; then
   EXTRA_ARGS+=(--enable-deepseek-mutator --deepseek-mutator-interval-s "$DEEPSEEK_MUTATOR_INTERVAL_S" --deepseek-mutator-slots-per-wave "$DEEPSEEK_MUTATOR_SLOTS_PER_WAVE")
+fi
+if [ "$ENABLE_SURROGATE" = "1" ]; then
+  EXTRA_ARGS+=(--enable-surrogate --surrogate-overpropose-factor "$SURROGATE_OVERPROPOSE_FACTOR" --surrogate-retrain-every-rounds "$SURROGATE_RETRAIN_EVERY" --surrogate-min-train-archs "$SURROGATE_MIN_TRAIN_ARCHS" --surrogate-blowup-thresh "$SURROGATE_BLOWUP_THRESH")
 fi
 
 nohup "$PY_BIN" -u scripts/run_ever_evo.py run \

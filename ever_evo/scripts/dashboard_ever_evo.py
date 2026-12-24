@@ -891,6 +891,64 @@ def render_dashboard(workspace: Path, *, journal_mode: str = "live", use_color: 
                 f"| status={ds_mut_st.get('status', '-')}"
             )
 
+    # M7 Surrogate Overpropose-and-Filter Live Calibration & A/B Scoreboard (v9.9)
+    surr_st = kv.get("last_surrogate_status") if isinstance(kv.get("last_surrogate_status"), dict) else None
+    surr_idx = kv.get("surrogate_predictions_index") if isinstance(kv.get("surrogate_predictions_index"), dict) else {}
+    if surr_st or surr_idx:
+        lines.append("")
+        lines.append(c.bold("  --- M7 SURROGATE OVERPROPOSE-AND-FILTER (LIVE A/B & CALIBRATION) ---"))
+        if surr_st:
+            sst = str(surr_st.get("status", "-"))
+            if sst == "active":
+                lines.append(
+                    f"  Model: {surr_st.get('model_kind', 'M7')} | Tr={surr_st.get('trained_r2', 0)} R2 + {surr_st.get('trained_r0', 0)} R0 "
+                    f"(rd {surr_st.get('trained_at_round', '-')}, {surr_st.get('fit_seconds', 0):.1f}s) | "
+                    f"Pool {surr_st.get('pool_size', 0)}->{surr_st.get('selected_n', 0)} ({surr_st.get('score_ms', 0):.0f}ms) | "
+                    f"Blowups Blocked: {surr_st.get('predicted_blowups_skipped', 0)} (cum={surr_st.get('cumulative_blowups_skipped', 0)})"
+                )
+            elif sst == "warming_up":
+                lines.append(
+                    f"  Status: warming_up ({surr_st.get('available_r2', 0)}/{surr_st.get('min_required_r2', 120)} unique R2 archs)"
+                )
+            else:
+                lines.append(f"  Status: {sst} | {str(surr_st.get('error', ''))[:90]}")
+        if surr_idx:
+            # Join completed R2 runs against their pre-run surrogate prediction & bucket!
+            by_sb: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = defaultdict(list)
+            q_errs: list[float] = []
+            for r in ee_rows:
+                sm = surr_idx.get(r["exp_id"])
+                if not isinstance(sm, dict):
+                    continue
+                bk = str(sm.get("bucket", "other"))
+                by_sb[bk].append((r, sm))
+                if r["stable"] and r["q"] is not None and sm.get("pred_q") is not None:
+                    q_errs.append(abs(float(r["q"]) - float(sm["pred_q"])))
+            if by_sb:
+                cal_s = f"Live Q MAE={100.0*(sum(q_errs)/len(q_errs)):.2f}pp (n={len(q_errs)})" if q_errs else "Live Q MAE=--"
+                parts_sb = []
+                for bk, lbl in (
+                    ("surrogate_ucb", "UCB"),
+                    ("surrogate_uncertain", "Uncertain"),
+                    ("surrogate_cert_balance", "CertBal"),
+                    ("surrogate_skip_audit", "SkipAud"),
+                    ("surrogate_ab_control", "AB_Ctrl"),
+                ):
+                    grp = by_sb.get(bk)
+                    if not grp:
+                        continue
+                    st_g = [r for r, _ in grp if r["stable"] and r["q"] is not None]
+                    bl_pct = 100.0 * sum(1 for r, _ in grp if not r["stable"]) / max(1, len(grp))
+                    if st_g:
+                        mq = 100.0 * sum(r["q"] for r in st_g) / len(st_g)
+                        mh2 = 100.0 * max((r["h2"] or 0.0) for r in st_g)
+                        parts_sb.append(f"{lbl}(n={len(grp)}):avgQ={mq:.1f}%/maxH2={mh2:.0f}%/bl={bl_pct:.0f}%")
+                    else:
+                        parts_sb.append(f"{lbl}(n={len(grp)}):bl={bl_pct:.0f}%")
+                lines.append(f"  {cal_s}  |  " + " | ".join(parts_sb[:3]))
+                if len(parts_sb) > 3:
+                    lines.append("  " + " | ".join(parts_sb[3:]))
+
     # Active in-flight lanes
     leased_jobs = [j for j in jobs if j["status"] == "leased"]
     lines.append("")

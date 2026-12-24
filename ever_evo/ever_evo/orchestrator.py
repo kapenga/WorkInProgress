@@ -78,6 +78,12 @@ from ever_evo.researcher import (
     validate_research_proposal,
 )
 from ever_evo.scheduler import MultiDeviceWorkerPool, build_device_timeline
+from ever_evo.surrogate import (
+    SurrogateEnsembleV2,
+    featurize_graph_for_surrogate_v2,
+    load_ever_evo_surrogate_dataset_v2,
+    select_surrogate_batch_v2,
+)
 
 
 def _serialize_rng_state(rng: random.Random) -> dict[str, Any]:
@@ -1522,6 +1528,12 @@ def run_continuous_campaign(
     deepseek_mutator_interval_s: float = 120.0,
     deepseek_mutator_slots_per_wave: int = 2,
     persistent_gpu_workers: bool = True,
+    enable_surrogate: bool = False,
+    surrogate_overpropose_factor: int = 3,
+    surrogate_retrain_every_rounds: int = 5,
+    surrogate_min_train_archs: int = 120,
+    surrogate_epochs: int = 50,
+    surrogate_blowup_thresh: float = 0.60,
     allow_simulated_devices: bool = False,
     use_subprocesses: bool | None = None,
 ) -> dict[str, Any]:
@@ -1580,6 +1592,17 @@ def run_continuous_campaign(
     eff_solo_every = max(1, int(solo_retime_every_rounds))
     eff_pipeline_r0 = bool(pipeline_r0_promoter or (eff_waves_per_round >= 2 and int(r0_screen_per_round) > 0))
     prof_key = f"{str(device_str).split(':')[0]}_d{int(dim)}_b{eff_bs}"
+
+    # Optional M7 Surrogate Overpropose-and-Filter state (v9.9)
+    surr_model: SurrogateEnsembleV2 | None = None
+    surr_last_retrain_rd = -999
+    surr_tot_pools = 0
+    surr_tot_blowups_skp = 0
+    eff_surr_factor = max(2, min(6, int(surrogate_overpropose_factor)))
+    eff_surr_retrain_every = max(1, int(surrogate_retrain_every_rounds))
+    eff_surr_min_archs = max(10, int(surrogate_min_train_archs))
+    eff_surr_epochs = max(6, int(surrogate_epochs))
+    eff_surr_dev = "cuda:0" if str(device_str).startswith("cuda") else "cpu"
 
     # Optional async background DeepSeek Masked Oddball Mutator (~every 2 min on free local GPUs 0-3!)
     mut_stop_ev = threading.Event()
@@ -2311,11 +2334,140 @@ def run_continuous_campaign(
 
             n_reserved_special = len(r0_promoted_props) + len(ds_mut_props) + (1 if scout_ss_prop is not None else 0)
             n_unbiased_props = max(1, eff_n_props_rd - n_reserved_special)
-            props = build_evolution_proposals(
-                store, rng, dim=dim, n_proposals=n_unbiased_props, policy=eff_cfg.campaign,
-                avoid_hashes=existing_hashes, host_offset=(rd - 1),
-                target_protocol_fingerprint=target_pf,
-            )
+
+            # 3c) Optional M7 Surrogate Overpropose-and-Filter (3x-4x CPU candidate pool -> 0.24s M7 score -> top 1x!)
+            #     Strictly preserves independent shuffled_prior_ctrl, R0 promotions, DeepSeek mutator, Scout & confirmations.
+            surr_used_this_round = False
+            if bool(enable_surrogate) and n_unbiased_props >= 4:
+                try:
+                    if surr_model is None or (rd - surr_last_retrain_rd) >= eff_surr_retrain_every:
+                        r2_ds, _, r0_ds = load_ever_evo_surrogate_dataset_v2(
+                            store.db_path, dim=dim, exclude_invalid_graph=True, include_r0=True
+                        )
+                        if len(r2_ds) >= eff_surr_min_archs:
+                            cand_m = SurrogateEnsembleV2(
+                                n_gnn=2,
+                                n_graphormer=2,
+                                hidden=96 if len(r2_ds) >= 60 else 48,
+                                device_str=eff_surr_dev,
+                                seed=int(base_seed) + rd * 13,
+                            )
+                            fit_info = cand_m.fit(
+                                r2_ds,
+                                r0_records=(r0_ds if r0_ds else None),
+                                epochs=eff_surr_epochs,
+                            )
+                            surr_model = cand_m
+                            surr_last_retrain_rd = rd
+                            store.set_kv("last_surrogate_train_info", {
+                                **fit_info,
+                                "trained_at_round": int(rd),
+                            })
+                        else:
+                            store.set_kv("last_surrogate_status", {
+                                "status": "warming_up",
+                                "round": int(rd),
+                                "available_r2": len(r2_ds),
+                                "min_required_r2": eff_surr_min_archs,
+                            })
+
+                    if surr_model is not None:
+                        target_pool_n = max(n_unbiased_props * eff_surr_factor, n_unbiased_props + 8)
+                        pool_props: list[dict[str, Any]] = []
+                        pool_avoid = set(existing_hashes)
+                        preserved_ctrl_props: list[dict[str, Any]] = []
+                        for _attempt_over in range(eff_surr_factor + 1):
+                            if len(pool_props) >= target_pool_n:
+                                break
+                            want_chunk = min(target_pool_n - len(pool_props), max(n_unbiased_props, 16))
+                            chunk_p = build_evolution_proposals(
+                                store, rng, dim=dim, n_proposals=want_chunk, policy=eff_cfg.campaign,
+                                avoid_hashes=pool_avoid, host_offset=(rd - 1) + _attempt_over * 11,
+                                target_protocol_fingerprint=target_pf,
+                            )
+                            if not chunk_p:
+                                break
+                            for cp in chunk_p:
+                                ch_p = cp["graph"].canonical_hash
+                                if ch_p in pool_avoid:
+                                    continue
+                                pool_avoid.add(ch_p)
+                                if cp.get("strategy") == "shuffled_prior_ctrl" and not preserved_ctrl_props:
+                                    preserved_ctrl_props.append(cp)
+                                else:
+                                    pool_props.append(cp)
+
+                        k_filter = max(1, n_unbiased_props - len(preserved_ctrl_props))
+                        if len(pool_props) > k_filter:
+                            t_sc0 = time.monotonic()
+                            feats_v2 = [featurize_graph_for_surrogate_v2(cp["graph"]) for cp in pool_props]
+                            preds_v2 = surr_model.predict(feats_v2)
+                            sel_v2 = select_surrogate_batch_v2(
+                                preds_v2,
+                                k_select=k_filter,
+                                blowup_skip_prob_thresh=float(surrogate_blowup_thresh),
+                                seed=int(base_seed) + rd * 31,
+                            )
+                            score_ms = round((time.monotonic() - t_sc0) * 1000.0, 1)
+                            # Release GPU VRAM cleanly before persistent wave daemons start!
+                            surr_model.to_cpu()
+
+                            chosen_props: list[dict[str, Any]] = list(preserved_ctrl_props)
+                            for si in sel_v2["selected_indices"]:
+                                cp = dict(pool_props[si])
+                                pr = preds_v2[si]
+                                cp["surrogate_meta"] = {
+                                    "bucket": str(sel_v2["selection_tags"].get(si, "surrogate_ucb")),
+                                    "pred_q": float(pr["mu"]["q"]),
+                                    "pred_h2": float(pr["mu"]["h2cf"]),
+                                    "pred_swap": float(pr["mu"]["swap"]),
+                                    "p_stable": float(pr["p_stable_mu"]),
+                                    "p_grok_h2": float(pr["p_grok_h2"]),
+                                    "q85_q": float(pr["q85"]["q"]),
+                                    "unc": float(pr["uncertainty_score"]),
+                                }
+                                chosen_props.append(cp)
+                            props = chosen_props
+                            surr_used_this_round = True
+                            surr_tot_pools += 1
+                            surr_tot_blowups_skp += int(sel_v2.get("predicted_blowups_skipped", 0))
+                            tr_inf = dict(store.get_kv("last_surrogate_train_info", {}) or {})
+                            store.set_kv("last_surrogate_status", {
+                                "status": "active",
+                                "round": int(rd),
+                                "model_kind": str(tr_inf.get("model_kind") or "M7_2xGatedGNN+2xGraphormer_R0MT"),
+                                "trained_r2": int(tr_inf.get("n_records", 0) or 0),
+                                "trained_r0": int(tr_inf.get("n_r0_records", 0) or 0),
+                                "trained_at_round": int(tr_inf.get("trained_at_round", rd) or rd),
+                                "fit_seconds": float(tr_inf.get("fit_seconds", 0.0) or 0.0),
+                                "pool_size": int(sel_v2["pool_size"]),
+                                "selected_n": len(sel_v2["selected_indices"]),
+                                "skipped_n": len(sel_v2["skipped_indices"]),
+                                "predicted_blowups_skipped": int(sel_v2["predicted_blowups_skipped"]),
+                                "cumulative_blowups_skipped": int(surr_tot_blowups_skp),
+                                "cumulative_pools_filtered": int(surr_tot_pools),
+                                "mean_pred_q_kept": float(sel_v2["mean_pred_q_kept"]),
+                                "mean_pred_q_skipped": float(sel_v2["mean_pred_q_skipped"]),
+                                "score_ms": score_ms,
+                                "bucket_counts": {k: len(v) for k, v in sel_v2["buckets"].items()},
+                            })
+                        else:
+                            props = preserved_ctrl_props + pool_props
+                            surr_used_this_round = True
+                except Exception as exc_s:
+                    store.set_kv("last_surrogate_status", {
+                        "status": "error_fallback",
+                        "round": int(rd),
+                        "error": f"{type(exc_s).__name__}: {str(exc_s)[:180]}",
+                    })
+                    surr_used_this_round = False
+
+            if not surr_used_this_round:
+                props = build_evolution_proposals(
+                    store, rng, dim=dim, n_proposals=n_unbiased_props, policy=eff_cfg.campaign,
+                    avoid_hashes=existing_hashes, host_offset=(rd - 1),
+                    target_protocol_fingerprint=target_pf,
+                )
             if r0_promoted_props:
                 props.extend(r0_promoted_props)
             if ds_mut_props:
@@ -2326,6 +2478,7 @@ def run_continuous_campaign(
             # Build candidate round batch
             batch_jobs: list[dict[str, Any]] = []
             batch_charges: list[dict[str, Any]] = []
+            surr_pred_index_updates: dict[str, dict[str, Any]] = {}
 
             for idx_p, prop in enumerate(props):
                 g: EverEvoGraph = prop["graph"]
@@ -2346,6 +2499,26 @@ def run_continuous_campaign(
                     "job_id": jid,
                     "note": f"round {rd} {prop['strategy']}",
                 })
+                j_payload: dict[str, Any] = {
+                    "exp_id": f"ee:{jid}",
+                    "host_id": prop["host_id"],
+                    "role": prop["strategy"],
+                    "origin": f"campaign_r{rd}:{prop['strategy']}",
+                    "stage": "evolution",
+                    "gen": rd,
+                    "seed": sd,
+                    "steps": eff_steps,
+                    "batch_size": eff_bs,
+                    "eval_n": eval_n,
+                    "split": split,
+                    "arena_mix": eff_cfg.arena_mix,
+                    "seed_offset": seed_off,
+                    "save_checkpoint": bool(want_ckpt and idx_p == 0),
+                    "graph": g.to_dict(),
+                }
+                if isinstance(prop.get("surrogate_meta"), dict):
+                    j_payload["surrogate_meta"] = dict(prop["surrogate_meta"])
+                    surr_pred_index_updates[f"ee:{jid}"] = dict(prop["surrogate_meta"])
                 batch_jobs.append({
                     "job_id": jid,
                     "bucket": bucket,
@@ -2353,24 +2526,17 @@ def run_continuous_campaign(
                     "eval_contract_sha256": ev_sig,
                     "allow_duplicate_eval": False,
                     "strategy": prop["strategy"],
-                    "payload": {
-                        "exp_id": f"ee:{jid}",
-                        "host_id": prop["host_id"],
-                        "role": prop["strategy"],
-                        "origin": f"campaign_r{rd}:{prop['strategy']}",
-                        "stage": "evolution",
-                        "gen": rd,
-                        "seed": sd,
-                        "steps": eff_steps,
-                        "batch_size": eff_bs,
-                        "eval_n": eval_n,
-                        "split": split,
-                        "arena_mix": eff_cfg.arena_mix,
-                        "seed_offset": seed_off,
-                        "save_checkpoint": bool(want_ckpt and idx_p == 0),
-                        "graph": g.to_dict(),
-                    },
+                    "payload": j_payload,
                 })
+
+            if surr_pred_index_updates:
+                prev_idx = dict(store.get_kv("surrogate_predictions_index", {}) or {})
+                prev_idx.update(surr_pred_index_updates)
+                # Keep most recent 2,500 entries so kv_state stays tiny and fast
+                if len(prev_idx) > 2500:
+                    keep_keys = list(prev_idx.keys())[-2500:]
+                    prev_idx = {k: prev_idx[k] for k in keep_keys}
+                store.set_kv("surrogate_predictions_index", prev_idx)
 
             batch_charges.extend(confirm_charges)
             batch_jobs.extend(confirm_jobs)

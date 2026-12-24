@@ -300,8 +300,20 @@ class MultiDeviceWorkerPool:
         })
         failures: list[dict[str, Any]] = []
         respawns = 0
+        last_reclaim_t = time.monotonic()
+        drain_started_t: float | None = None
+        drain_idle_sent = False
         try:
             while True:
+                now_m = time.monotonic()
+                # Periodically reclaim any expired leases so zombie leases from prior killed runs never hang!
+                if (now_m - last_reclaim_t) >= 2.0:
+                    try:
+                        self.store.reclaim_expired_leases()
+                    except Exception:
+                        pass
+                    last_reclaim_t = now_m
+
                 # Reclaim dead persistent GPU workers immediately and respawn once if jobs remain!
                 for entry in self._persist_procs:
                     if entry.get("dead_handled"):
@@ -327,23 +339,34 @@ class MultiDeviceWorkerPool:
                                 "stderr": err_s,
                             })
                 if any(e["proc"].poll() is not None for e in self._persist_procs):
-                    if respawns < 2 and self.store.count_runnable_jobs(kinds=kinds) > 0:
+                    if respawns < 2 and (not (self.store.is_paused() or self.store.is_draining())) and self.store.count_runnable_jobs(kinds=kinds) > 0:
                         respawns += 1
                         self._ensure_persistent_workers_started()
                     elif all(e["proc"].poll() is not None for e in self._persist_procs):
                         break
 
-                if self.store.is_paused() or self.store.is_draining():
-                    break
-                n_run = self.store.count_runnable_jobs(kinds=kinds)
-                # Also check active leased jobs of `kinds` so we don't return while a wave is mid-flight!
                 active_leased = [
                     j for j in self.store.list_jobs()
                     if j["status"] == "leased" and j["kind"] in kinds
                 ]
+                if self.store.is_paused() or self.store.is_draining():
+                    # Stop leasing NEW waves immediately, and let any truly in-flight wave finish cleanly
+                    # (bounded by lease_ttl_seconds) so drain never kills healthy mid-wave GPU work!
+                    if not drain_idle_sent:
+                        self._write_persist_ctrl({"cmd": "idle"})
+                        drain_idle_sent = True
+                        drain_started_t = now_m
+                    if not active_leased or all(e["proc"].poll() is not None for e in self._persist_procs):
+                        break
+                    if drain_started_t is not None and (now_m - drain_started_t) > max(30.0, float(self.cfg.lease_ttl_seconds)):
+                        break
+                    time.sleep(0.25)
+                    continue
+
+                n_run = self.store.count_runnable_jobs(kinds=kinds)
                 if n_run == 0 and not active_leased:
                     break
-                if (time.monotonic() - t0) > eff_timeout:
+                if (now_m - t0) > eff_timeout:
                     for entry in self._persist_procs:
                         try:
                             entry["proc"].terminate()
@@ -385,17 +408,26 @@ class MultiDeviceWorkerPool:
             pass
         for entry in self._persist_procs:
             p: subprocess.Popen = entry["proc"]
+            was_terminated = False
             try:
                 if p.poll() is None:
-                    p.wait(timeout=5.0)
+                    p.wait(timeout=10.0)
             except Exception:
+                was_terminated = True
                 try:
                     p.terminate()
-                    p.wait(timeout=2.0)
+                    p.wait(timeout=3.0)
                 except Exception:
                     try:
                         p.kill()
                         p.wait(timeout=1.0)
+                    except Exception:
+                        pass
+            if was_terminated:
+                # Immediately reclaim any leases held by a forcefully terminated daemon (zero zombie leases!)
+                for sl in entry.get("slots", []):
+                    try:
+                        self.store.reclaim_worker_leases(sl.worker_id, "persistent_pool_terminated_on_close")
                     except Exception:
                         pass
             for fk in ("out_f", "err_f"):

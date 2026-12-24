@@ -136,6 +136,11 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--deepseek-mutator-interval-s", type=float, default=120.0, help="Interval in seconds between background DeepSeek oddball mutator calls (default 120s)")
     p_run.add_argument("--deepseek-mutator-slots-per-wave", type=int, default=2, help="Max DeepSeek mutator proposals injected per 32-lane wave (default 2)")
     p_run.add_argument("--no-persistent-gpu-workers", action="store_true", help="Disable persistent warm per-GPU wave processes")
+    p_run.add_argument("--enable-surrogate", action="store_true", help="Enable M7 Heterogeneous GNN+Graphormer R0MT Surrogate Overpropose-and-Filter")
+    p_run.add_argument("--surrogate-overpropose-factor", type=int, default=3, help="CPU candidate pool multiplier for surrogate filtering (default 3x)")
+    p_run.add_argument("--surrogate-retrain-every-rounds", type=int, default=5, help="Retrain M7 surrogate ensemble every N rounds (default 5)")
+    p_run.add_argument("--surrogate-min-train-archs", type=int, default=120, help="Min unique R2 architectures before activating M7 surrogate (default 120)")
+    p_run.add_argument("--surrogate-blowup-thresh", type=float, default=0.60, help="Predicted P(stable) threshold below which candidates are filtered as likely blowups (default 0.60)")
     p_run.add_argument("--steps", type=int, default=1800)
     p_run.add_argument("--batch-size", type=int, default=128)
     p_run.add_argument("--eval-n", type=int, default=32)
@@ -159,6 +164,8 @@ def main(argv: list[str] | None = None) -> int:
         pc = sub.add_parser(cname, help=f"Operational command: {cname}")
         pc.add_argument("--workspace", type=Path, required=True)
         pc.add_argument("--journal-mode", choices=("offline_demo", "live"), default="live")
+        if cname == "resume":
+            pc.add_argument("--reclaim-orphans", action="store_true", help="Also reclaim any orphaned leased jobs left behind by a previously killed run")
 
     args = ap.parse_args(argv)
 
@@ -306,6 +313,11 @@ def main(argv: list[str] | None = None) -> int:
             deepseek_mutator_interval_s=max(10.0, float(args.deepseek_mutator_interval_s)),
             deepseek_mutator_slots_per_wave=max(1, int(args.deepseek_mutator_slots_per_wave)),
             persistent_gpu_workers=(not bool(args.no_persistent_gpu_workers)),
+            enable_surrogate=bool(args.enable_surrogate),
+            surrogate_overpropose_factor=max(2, int(args.surrogate_overpropose_factor)),
+            surrogate_retrain_every_rounds=max(1, int(args.surrogate_retrain_every_rounds)),
+            surrogate_min_train_archs=max(10, int(args.surrogate_min_train_archs)),
+            surrogate_blowup_thresh=float(args.surrogate_blowup_thresh),
         )
         print(json.dumps(res, indent=2))
         return 0
@@ -321,7 +333,13 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "resume":
         st.set_drain(False)
         st.set_paused(False)
-        print(json.dumps({"paused": False, "drain_requested": False, "queue": st.queue_summary()}, indent=2))
+        reclaimed = st.reclaim_all_leased_orphans() if bool(getattr(args, "reclaim_orphans", False)) else []
+        print(json.dumps({
+            "paused": False,
+            "drain_requested": False,
+            "reclaimed_orphan_jobs": len(reclaimed),
+            "queue": st.queue_summary(),
+        }, indent=2))
     elif args.cmd == "status":
         print(json.dumps({
             "workspace": str(args.workspace),
