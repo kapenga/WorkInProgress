@@ -22,6 +22,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import random
+import threading
 import time
 from typing import Any
 
@@ -72,6 +73,7 @@ from ever_evo.researcher import (
     ScriptedResearcherClient,
     run_alien_mechanism_scout,
     run_experiment_postmortem,
+    run_masked_oddball_mutator,
     run_r0_scout_promoter,
     validate_research_proposal,
 )
@@ -1312,6 +1314,187 @@ def _fit_affordable_round_batch(
     return sel_c, sel_j
 
 
+def seed_workspace_from_prior(
+    src_store: EverEvoStore,
+    dst_store: EverEvoStore,
+    *,
+    dim: int = 128,
+    top_k_per_family: int = 6,
+    policy: CampaignPolicy | None = None,
+) -> dict[str, Any]:
+    """Cleanly seed a new Ever_Evo workspace (e.g. `prod_v2` with raised `max_nodes`/`max_params`)
+    from a prior workspace (`prod_v1`) without mutating `src_store`!
+
+    Transfers:
+      1. All `validated` and `established` blueprints (including DeepSeek-promoted blueprints!).
+      2. All `confirmed` Alien Mechanism Vault entries.
+      3. Diverse confirmed (`Sd>=2`) R2 elites across ALL recurrent families + Vault archs (strictly
+         non-fixture, non-sealed, matching `dim`, and valid under `policy`).
+    """
+    from ever_evo.graph_ir import verify_graph_v1
+
+    pol = policy or CampaignPolicy(max_nodes=48, max_params=2_000_000)
+    seed_initial_library(dst_store, dim=int(dim))
+
+    # 1) Copy validated & established blueprints (skipping already-seeded identical canonical hashes)
+    bps_imported = 0
+    bp_names: list[str] = []
+    for bp in src_store.list_blueprints(include_fixtures=False):
+        if bp["status"] not in ("validated", "established"):
+            continue
+        if dst_store.get_blueprint(bp["blueprint_id"], int(bp["version"])) is not None:
+            continue
+        _, _, created = dst_store.register_blueprint(
+            blueprint_id=bp["blueprint_id"],
+            version=int(bp["version"]),
+            canonical_hash=bp["canonical_hash"],
+            name=bp["name"],
+            kind=bp["kind"],
+            status=bp["status"],
+            spec=bp["spec"],
+            decision_key=f"seed_from_prior:{bp['blueprint_id']}:v{bp['version']}",
+            reason=f"Seeded {bp['status']} blueprint from prior workspace",
+            evidence_ids=list((bp.get("spec") or {}).get("evidence_ids") or []),
+            is_fixture=False,
+        )
+        if created:
+            bps_imported += 1
+            bp_names.append(f"{bp['blueprint_id']}:v{bp['version']}({bp['status']})")
+
+    # 2) Gather confirmed (Sd>=2) stable non-fixture, non-sealed R2 rows from src_store
+    src_rows = src_store.query_experiments(
+        source_version="ever_evo",
+        rung=2,
+        stable_only=True,
+        include_fixtures=False,
+        include_sealed_holdouts=False,
+        include_quarantined=False,
+    )
+    by_hash: dict[str, list[dict[str, Any]]] = {}
+    for r in src_rows:
+        g_d = r.get("genome") or {}
+        if not g_d.get("nodes"):
+            continue
+        if int(g_d["nodes"][0].get("dim", 0) or 0) != int(dim):
+            continue
+        by_hash.setdefault(str(r["canonical_hash"]), []).append(r)
+
+    def _classify_fam(g_d: dict[str, Any]) -> str:
+        ops = set()
+        for nd in g_d.get("nodes") or []:
+            if nd.get("op") == "component":
+                ops.add(str(nd.get("component_id") or ""))
+            else:
+                ops.add(str(nd.get("op") or ""))
+        txt = " ".join(ops)
+        if "gru" in txt:
+            return "gru"
+        if "hilbert_delta" in txt:
+            return "hilbert_delta"
+        if "gated_bilinear" in txt:
+            return "evo8_gated_bilinear"
+        if "d17194ce" in txt:
+            return "evo8_d17194ce"
+        return "alien_scratch"
+
+    # Build confirmed candidate pool grouped by family + vault hashes
+    vault_rows = [v for v in src_store.list_vault_entries(limit=200) if v["status"] == "confirmed"]
+    vault_hashes = {str(v["canonical_hash"]) for v in vault_rows}
+
+    fam_buckets: dict[str, list[tuple[float, str]]] = {}
+    valid_by_hash: dict[str, list[dict[str, Any]]] = {}
+    for ch, grp in by_hash.items():
+        by_sd = {int(x["seed"]): x for x in grp}
+        if len(by_sd) < 2 and ch not in vault_hashes:
+            continue
+        rep = list(by_sd.values())[0]
+        try:
+            g_obj = EverEvoGraph.from_dict(rep["genome"])
+            if not verify_graph_v1(g_obj, pol)["valid"]:
+                continue
+        except Exception:
+            continue
+        valid_by_hash[ch] = list(by_sd.values())
+        mq = sum(float((x.get("metrics") or {}).get("quality_q", 0.0) or 0.0) for x in by_sd.values()) / len(by_sd)
+        fam = _classify_fam(rep["genome"])
+        fam_buckets.setdefault(fam, []).append((mq, ch))
+
+    chosen_hashes: set[str] = set(ch for ch in vault_hashes if ch in valid_by_hash)
+    for fam, items in fam_buckets.items():
+        items.sort(key=lambda t: t[0], reverse=True)
+        for _q, ch in items[: max(1, int(top_k_per_family))]:
+            chosen_hashes.add(ch)
+
+    rows_inserted = 0
+    for ch in sorted(chosen_hashes):
+        for r in valid_by_hash[ch]:
+            dst_store.record_experiment({
+                "row_key": str(r["row_key"]),
+                "exp_id": str(r["exp_id"]),
+                "source_version": "ever_evo",
+                "arch_id": str(r["arch_id"]),
+                "canonical_hash": str(r["canonical_hash"]),
+                "split": str(r["split"]),
+                "is_sealed_holdout": False,
+                "is_fixture": False,
+                "rung": 2,
+                "seed": int(r["seed"]),
+                "stable": True,
+                "quarantined": False,
+                "abort_reason": "",
+                "origin": str(r.get("origin") or "seeded_prior"),
+                "stage": str(r.get("stage") or "seeded_prior"),
+                "gen": 0,
+                "anatomy_class": str(r.get("anatomy_class") or "seeded_prior"),
+                "host_id": str(r.get("host_id") or ""),
+                "mode": str(r.get("mode") or "seeded_prior"),
+                "parent_ids": list(r.get("parent_ids") or []),
+                "root_founders": list(r.get("root_founders") or []),
+                "genome": r["genome"],
+                "protocol": r.get("protocol") or {},
+                "metrics": r.get("metrics") or {},
+                "cost": r.get("cost") or {},
+                "cycle_id": "",
+                "job_id": "",
+            })
+            rows_inserted += 1
+
+    # 3) Copy confirmed Alien Mechanism Vault entries
+    vault_copied = 0
+    for v in vault_rows:
+        if str(v["canonical_hash"]) not in chosen_hashes:
+            continue
+        dst_store.upsert_vault_entry(
+            exp_id=str(v["exp_id"]),
+            arch_id=str(v["arch_id"]),
+            canonical_hash=str(v["canonical_hash"]),
+            host_id=str(v.get("host_id") or "seeded_prior"),
+            round_num=0,
+            novelty_category=str(v["novelty_category"]),
+            alien_property=str(v["alien_property"]),
+            conventional_bias_check=str(v.get("conventional_bias_check") or ""),
+            recommended_action=str(v.get("recommended_action") or "preserve_as_stepping_stone"),
+            is_conventional_family=bool(v.get("is_conventional_family", False)),
+            extracted_subgraph=v.get("extracted_subgraph") if isinstance(v.get("extracted_subgraph"), dict) else None,
+            scout_model_id=str(v.get("scout_model_id") or "seeded_prior"),
+            scout_tokens=int(v.get("scout_tokens", 0) or 0),
+            status="confirmed",
+            outcome=v.get("outcome") if isinstance(v.get("outcome"), dict) else None,
+        )
+        vault_copied += 1
+
+    return {
+        "seeded_from": str(src_store.db_path),
+        "seeded_to": str(dst_store.db_path),
+        "blueprints_imported": bps_imported,
+        "blueprint_names": bp_names,
+        "confirmed_archs_seeded": len(chosen_hashes),
+        "experiment_rows_seeded": rows_inserted,
+        "vault_entries_seeded": vault_copied,
+        "families_represented": sorted(fam_buckets.keys()),
+    }
+
+
 def run_continuous_campaign(
     store: EverEvoStore,
     cfg: EverEvoConfig,
@@ -1331,6 +1514,14 @@ def run_continuous_campaign(
     r0_screen_steps: int = 250,
     r0_screen_eval_n: int = 16,
     r0_max_promote_per_round: int = 2,
+    waves_per_round: int = 1,
+    pack_ai_trials: bool = False,
+    pipeline_r0_promoter: bool = False,
+    solo_retime_every_rounds: int = 1,
+    enable_deepseek_mutator: bool = False,
+    deepseek_mutator_interval_s: float = 120.0,
+    deepseek_mutator_slots_per_wave: int = 2,
+    persistent_gpu_workers: bool = True,
     allow_simulated_devices: bool = False,
     use_subprocesses: bool | None = None,
 ) -> dict[str, Any]:
@@ -1377,14 +1568,88 @@ def run_continuous_campaign(
         device_str=device_str,
         allow_simulated_devices=allow_simulated_devices,
         use_subprocesses=use_subprocesses,
+        persistent_workers=bool(persistent_gpu_workers),
     )
-    round_target_jobs = max(4, len(pool.slots))
+    eff_waves_per_round = max(1, int(waves_per_round))
+    round_target_jobs = max(4, len(pool.slots) * eff_waves_per_round)
     eff_max_conf = (
         max(0, int(confirmations_per_round))
         if confirmations_per_round is not None
-        else max(1, min(6, round_target_jobs // 5))
+        else max(1, min(10, round_target_jobs // 5))
     )
+    eff_solo_every = max(1, int(solo_retime_every_rounds))
+    eff_pipeline_r0 = bool(pipeline_r0_promoter or (eff_waves_per_round >= 2 and int(r0_screen_per_round) > 0))
     prof_key = f"{str(device_str).split(':')[0]}_d{int(dim)}_b{eff_bs}"
+
+    # Optional async background DeepSeek Masked Oddball Mutator (~every 2 min on free local GPUs 0-3!)
+    mut_stop_ev = threading.Event()
+    mut_lock = threading.Lock()
+    mut_thread: threading.Thread | None = None
+    if bool(enable_deepseek_mutator):
+        def _bg_deepseek_mutator_loop() -> None:
+            m_rng = random.Random(int(base_seed) + 7771)
+            m_cli = LiveDeepSeekClient(eff_cfg.researcher) if eff_cfg.researcher.mode == "live_local" else ScriptedResearcherClient()
+            tot_acc = 0
+            tot_calls = 0
+            while not mut_stop_ev.is_set():
+                if not (store.is_paused() or store.is_draining()):
+                    try:
+                        with mut_lock:
+                            q_now = list(store.get_kv("deepseek_mutator_queue", []) or [])
+                        if len(q_now) < 12:
+                            q_hashes = {str((item.get("graph") or {}).get("canonical_hash") or "") for item in q_now}
+                            m_res = run_masked_oddball_mutator(
+                                store,
+                                m_cli,
+                                m_rng,
+                                policy=eff_cfg.campaign,
+                                dim=int(dim),
+                                max_proposals=max(1, min(3, int(deepseek_mutator_slots_per_wave))),
+                                avoid_hashes=q_hashes,
+                                timeout_seconds=float(eff_cfg.researcher.scout_timeout_seconds),
+                            )
+                            tot_calls += 1
+                            added_here = 0
+                            new_items = []
+                            for p_item in (m_res.get("proposals") or []):
+                                g_obj: EverEvoGraph = p_item["graph"]
+                                new_items.append({
+                                    "graph": g_obj.to_dict(),
+                                    "host_id": str(p_item.get("host_id") or "deepseek_mutator"),
+                                    "strategy": "deepseek_mutator",
+                                    "bucket": "exploration",
+                                    "edit_kind": str(p_item.get("edit_kind") or ""),
+                                    "rationale": str(p_item.get("rationale") or ""),
+                                    "masked_parents": list(p_item.get("masked_parents") or []),
+                                })
+                                added_here += 1
+                            if new_items:
+                                with mut_lock:
+                                    q_cur = list(store.get_kv("deepseek_mutator_queue", []) or [])
+                                    seen_q = {str((it.get("graph") or {}).get("canonical_hash") or "") for it in q_cur}
+                                    for ni in new_items:
+                                        h_ni = str((ni.get("graph") or {}).get("canonical_hash") or "")
+                                        if h_ni and h_ni not in seen_q and len(q_cur) < 12:
+                                            q_cur.append(ni)
+                                            seen_q.add(h_ni)
+                                    store.set_kv("deepseek_mutator_queue", q_cur)
+                                tot_acc += added_here
+                            store.set_kv("last_deepseek_mutator_status", {
+                                "status": str(m_res.get("status") or ""),
+                                "calls": tot_calls,
+                                "total_accepted": tot_acc,
+                                "last_n_valid": int(m_res.get("n_valid", 0) or 0),
+                                "last_rejected": list(m_res.get("rejected") or [])[:4],
+                                "last_tokens": int(m_res.get("tokens", 0) or 0),
+                                "queue_depth": len(store.get_kv("deepseek_mutator_queue", []) or []),
+                                "updated_utc": utc_now(),
+                            })
+                    except Exception:
+                        pass
+                mut_stop_ev.wait(max(5.0, float(deepseek_mutator_interval_s)))
+
+        mut_thread = threading.Thread(target=_bg_deepseek_mutator_loop, name="ever_evo_ds_mutator", daemon=True)
+        mut_thread.start()
 
     # Initialize review baseline clock if first run
     rs_init = dict(store.get_kv("review_state", {}) or {})
@@ -1459,10 +1724,12 @@ def run_continuous_campaign(
                 ai_status = str(cyc_cur["status"])
             elif not (store.is_paused() or store.is_draining()):
                 cli = client_override or _make_researcher_client()
+                stop_st = "enqueued" if bool(pack_ai_trials) else None
                 cyc_done = run_research_cycle(
                     store, eff_cfg, cli, cycle_index=cidx, source_version="auto",
                     steps=eff_steps, batch_size=eff_bs, eval_n=eval_n, seeds=eff_cfg.default_seeds,
                     target_dim=dim, split=split, device_str=device_str, include_exposure=False,
+                    stop_after_stage=stop_st,
                     allow_simulated_devices=allow_simulated_devices,
                 )
                 ai_status = str(cyc_done["status"])
@@ -1502,6 +1769,8 @@ def run_continuous_campaign(
     def _enqueue_and_run_solo_retime(round_num: int, rd_jobs: list[dict[str, Any]]) -> list[str]:
         solo_retimed_ids: list[str] = []
         if not eff_cfg.hardware.retime_finalists_solo or store.is_paused() or store.is_draining():
+            return solo_retimed_ids
+        if eff_solo_every > 1 and (int(round_num) % eff_solo_every != 0):
             return solo_retimed_ids
         done_solos = dict(store.get_kv("solo_timings", {}) or {})
         ckpt_cands = [
@@ -1547,652 +1816,822 @@ def run_continuous_campaign(
         pool.drain_solo_retime_jobs()
         return solo_retimed_ids
 
-    # Reconcile ALL unfinished previously committed rounds (`last_reconciled_round + 1 .. round_start - 1`)
-    # BEFORE sampling any new round! Never advance while an earlier round still has an active/unreconciled job!
-    last_reconciled = int(store.get_kv("last_reconciled_round", 0) or 0)
-    if not (store.is_paused() or store.is_draining()):
-        pool.drain_pending(kinds=("train_eval", "r0_screen"))
+    try:
+        # Reconcile ALL unfinished previously committed rounds (`last_reconciled_round + 1 .. round_start - 1`)
+        # BEFORE sampling any new round! Never advance while an earlier round still has an active/unreconciled job!
+        last_reconciled = int(store.get_kv("last_reconciled_round", 0) or 0)
+        if not (store.is_paused() or store.is_draining()):
+            pool.drain_pending(kinds=("train_eval", "r0_screen"))
 
-    for u_rd in range(last_reconciled + 1, round_start):
-        u_jobs = store.list_jobs(batch_id=f"explore_r{u_rd:03d}")
-        u_nonterm = [j for j in u_jobs if j["status"] not in ("completed", "failed", "cancelled")]
-        if u_nonterm:
-            blocked_round = u_rd
-            unreconciled_jobs_info = [
-                {
-                    "job_id": j["job_id"],
-                    "status": j["status"],
-                    "worker_id": j["worker_id"],
-                    "lease_expires_epoch": j["lease_expires_epoch"],
-                }
-                for j in u_nonterm
-            ]
-            break
-        # All jobs of unfinished round `u_rd` are now terminal -> run its persisted solo timing + exact review plan!
-        u_solo_ids = _enqueue_and_run_solo_retime(u_rd, u_jobs)
-        u_plan = dict(store.get_kv(f"round_review_plan_r{u_rd:03d}", None) or {})
-        if not u_plan:
-            # Legacy DB without persisted round_review_plan: preserve conservative no-trigger unless nonterminal cycle exists
-            nonterm_c = store.list_nonterminal_cycles()
-            if nonterm_c:
-                u_plan = {
-                    "round": u_rd, "triggered": True,
-                    "cycle_index": int(nonterm_c[0]["cycle_index"]),
-                    "cycle_id": str(nonterm_c[0]["cycle_id"]),
-                    "serviced": False,
-                }
-            else:
-                u_plan = {"round": u_rd, "triggered": False, "cycle_index": None, "cycle_id": "", "serviced": True}
-        u_ai_status = _service_and_commit_round_watermark(u_rd, u_plan)
-        completed_rounds.append({
-            "round": u_rd,
-            "recovered": True,
-            "enqueued": len(u_jobs),
-            "completed_jobs": sum(1 for j in u_jobs if j["status"] == "completed"),
-            "failed_jobs": sum(1 for j in u_jobs if j["status"] == "failed"),
-            "worker_slots": len(pool.slots),
-            "pool_mode": "recovered_reconcile",
-            "worker_failures": [],
-            "ai_cycle_status": u_ai_status,
-            "solo_retimed": u_solo_ids,
-        })
-        rounds_run += 1
+        for u_rd in range(last_reconciled + 1, round_start):
+            u_jobs = store.list_jobs(batch_id=f"explore_r{u_rd:03d}")
+            u_nonterm = [j for j in u_jobs if j["status"] not in ("completed", "failed", "cancelled")]
+            if u_nonterm:
+                blocked_round = u_rd
+                unreconciled_jobs_info = [
+                    {
+                        "job_id": j["job_id"],
+                        "status": j["status"],
+                        "worker_id": j["worker_id"],
+                        "lease_expires_epoch": j["lease_expires_epoch"],
+                    }
+                    for j in u_nonterm
+                ]
+                break
+            u_solo_ids = _enqueue_and_run_solo_retime(u_rd, u_jobs)
+            u_plan = dict(store.get_kv(f"round_review_plan_r{u_rd:03d}", None) or {})
+            if not u_plan:
+                nonterm_c = store.list_nonterminal_cycles()
+                if nonterm_c:
+                    u_plan = {
+                        "round": u_rd, "triggered": True,
+                        "cycle_index": int(nonterm_c[0]["cycle_index"]),
+                        "cycle_id": str(nonterm_c[0]["cycle_id"]),
+                        "serviced": False,
+                    }
+                else:
+                    u_plan = {"round": u_rd, "triggered": False, "cycle_index": None, "cycle_id": "", "serviced": True}
+            u_ai_status = _service_and_commit_round_watermark(u_rd, u_plan)
+            completed_rounds.append({
+                "round": u_rd,
+                "recovered": True,
+                "enqueued": len(u_jobs),
+                "completed_jobs": sum(1 for j in u_jobs if j["status"] == "completed"),
+                "failed_jobs": sum(1 for j in u_jobs if j["status"] == "failed"),
+                "worker_slots": len(pool.slots),
+                "pool_mode": "recovered_reconcile",
+                "worker_failures": [],
+                "ai_cycle_status": u_ai_status,
+                "solo_retimed": u_solo_ids,
+            })
+            rounds_run += 1
 
-    while blocked_round is None and rounds_run < max_cap_rounds:
-        if store.is_paused() or store.is_draining():
-            break
+        def _finalize_completed_ai_cycles(cur_round: int) -> None:
+            if not enable_ai_review:
+                return
+            nonterm_now = store.list_nonterminal_cycles()
+            if not nonterm_now:
+                return
+            cli_fin_c = _make_researcher_client()
+            for ncyc in nonterm_now:
+                if ncyc["status"] == "running_trial":
+                    c_jobs = store.list_jobs(cycle_id=ncyc["cycle_id"])
+                    if any(j["status"] in ("pending", "leased") for j in c_jobs):
+                        continue
+                cyc_res = run_research_cycle(
+                    store, eff_cfg, cli_fin_c, cycle_index=int(ncyc["cycle_index"]),
+                    source_version="auto", steps=eff_steps, batch_size=eff_bs, eval_n=eval_n,
+                    seeds=eff_cfg.default_seeds, target_dim=dim, split=split, device_str=device_str,
+                    include_exposure=False,
+                    stop_after_stage=("enqueued" if (bool(pack_ai_trials) and ncyc["status"] != "running_trial") else None),
+                    allow_simulated_devices=allow_simulated_devices,
+                )
+                if cyc_res["status"] in ("completed", "rejected"):
+                    bs_after = store.budget_summary(window_seconds=eff_budget.budget_window_seconds)
+                    c_after = store.count_experiments(include_fixtures=False, include_sealed=False)
+                    next_rs = {
+                        "last_review_eval_count": max(0, int(c_after.get("total", 0)) - int(c_after.get("ever_evo_r0", 0))),
+                        "last_review_epoch": time.time(),
+                        "last_review_committed_s": sum(float(v["committed_gpu_s"]) for v in bs_after.values()),
+                        "last_serviced_cycle_id": str(cyc_res["cycle_id"]),
+                        "last_serviced_round": int(cur_round),
+                    }
+                    with store.tx() as conn:
+                        for prev_r in range(max(1, cur_round - 4), cur_round + 1):
+                            pk = f"round_review_plan_r{prev_r:03d}"
+                            pv = store.get_kv(pk, None, _conn=conn)
+                            if isinstance(pv, dict) and pv.get("cycle_id") == cyc_res["cycle_id"] and not pv.get("serviced"):
+                                store.set_kv(pk, {**pv, "serviced": True, "final_status": str(cyc_res["status"])}, _conn=conn)
+                        store.set_kv("review_state", next_rs, _conn=conn)
 
-        # 1) Resume ANY nonterminal research cycle FIRST!
-        if enable_ai_review:
-            nonterm = store.list_nonterminal_cycles()
-            if nonterm:
-                client = _make_researcher_client()
-                for ncyc in nonterm:
-                    cyc_res = run_research_cycle(
-                        store, eff_cfg, client, cycle_index=int(ncyc["cycle_index"]),
-                        source_version="auto", steps=eff_steps, batch_size=eff_bs, eval_n=eval_n,
-                        seeds=eff_cfg.default_seeds, target_dim=dim, split=split, device_str=device_str,
-                        include_exposure=False, allow_simulated_devices=allow_simulated_devices,
+        while blocked_round is None and rounds_run < max_cap_rounds:
+            if store.is_paused() or store.is_draining():
+                break
+
+            # 1) Resume / advance nonterminal research cycles!
+            #    When `pack_ai_trials=True`, critiqued cycles advance to `enqueued` (`running_trial`) WITHOUT
+            #    running their 4 jobs alone -- they pack directly into this round's full 32/64-lane wave!
+            if enable_ai_review:
+                nonterm = store.list_nonterminal_cycles()
+                if nonterm:
+                    client = _make_researcher_client()
+                    for ncyc in nonterm:
+                        if bool(pack_ai_trials) and ncyc["status"] == "running_trial":
+                            c_jobs = store.list_jobs(cycle_id=ncyc["cycle_id"])
+                            if any(j["status"] in ("pending", "leased") for j in c_jobs):
+                                continue  # Packed into this round's full wave below!
+                        cyc_res = run_research_cycle(
+                            store, eff_cfg, client, cycle_index=int(ncyc["cycle_index"]),
+                            source_version="auto", steps=eff_steps, batch_size=eff_bs, eval_n=eval_n,
+                            seeds=eff_cfg.default_seeds, target_dim=dim, split=split, device_str=device_str,
+                            include_exposure=False,
+                            stop_after_stage=("enqueued" if (bool(pack_ai_trials) and ncyc["status"] != "running_trial") else None),
+                            allow_simulated_devices=allow_simulated_devices,
+                        )
+                        if cyc_res["status"] in ("completed", "rejected"):
+                            bs_after = store.budget_summary(window_seconds=eff_budget.budget_window_seconds)
+                            c_after = store.count_experiments(include_fixtures=False, include_sealed=False)
+                            next_rs = {
+                                "last_review_eval_count": max(0, int(c_after.get("total", 0)) - int(c_after.get("ever_evo_r0", 0))),
+                                "last_review_epoch": time.time(),
+                                "last_review_committed_s": sum(float(v["committed_gpu_s"]) for v in bs_after.values()),
+                                "last_serviced_cycle_id": str(cyc_res["cycle_id"]),
+                                "last_serviced_round": int(rd - 1),
+                            }
+                            with store.tx() as conn:
+                                for prev_r in range(max(1, rd - 4), rd):
+                                    pk = f"round_review_plan_r{prev_r:03d}"
+                                    pv = store.get_kv(pk, None, _conn=conn)
+                                    if isinstance(pv, dict) and pv.get("cycle_id") == cyc_res["cycle_id"] and not pv.get("serviced"):
+                                        store.set_kv(pk, {**pv, "serviced": True, "final_status": str(cyc_res["status"])}, _conn=conn)
+                                store.set_kv("review_state", next_rs, _conn=conn)
+
+            # 2) Build comparable, breeding-eligible population archive (excludes AI trials, controls & failed leaders!)
+            seed_off = allocate_ever_evo_seed_offset(split, slot_index=0)
+            validate_derived_seeds_disjoint(split, seed_off)
+            est_job_s = store.estimate_job_gpu_seconds(prof_key, eff_steps)
+
+            archive = build_measured_population_archive(
+                store, policy=eff_cfg.campaign, eligible_for_breeding_only=True, target_protocol_fingerprint=target_pf
+            )
+            use_scout = bool(getattr(eff_cfg.researcher, "enable_alien_scout", False))
+            use_postmortem = bool(getattr(eff_cfg.researcher, "enable_postmortem_lessons", False))
+
+            # Bounded Alien Scout Confirmation Slot (at most 1 of eff_max_conf, ONLY when eff_max_conf >= 2
+            # AND strictly restricted to non-conventional vaulted aliens! Remaining >=2 slots stay 100% unbiased!)
+            scout_confirm_cand: dict[str, Any] | None = None
+            if use_scout and eff_max_conf >= 2:
+                scout_confirm_cand = select_scout_confirmation_candidate(
+                    store,
+                    archive,
+                    target_seeds=eff_cfg.default_seeds,
+                    arena_mix=eff_cfg.arena_mix,
+                    default_seed_offset=seed_off,
+                )
+
+            confirm_cursor = int(store.get_kv("confirm_niche_cursor", 0) or 0)
+            n_ring_conf = max(0, eff_max_conf - (1 if scout_confirm_cand is not None else 0))
+            confirm_cands = (
+                select_multiseed_confirmation_candidates(
+                    archive, target_seeds=eff_cfg.default_seeds, max_promote=n_ring_conf + (1 if scout_confirm_cand else 0),
+                    store=store, arena_mix=eff_cfg.arena_mix, default_seed_offset=seed_off,
+                    start_cursor=confirm_cursor,
+                )
+                if n_ring_conf > 0
+                else []
+            )
+            if scout_confirm_cand is not None:
+                sc_h = str(scout_confirm_cand["entry"]["canonical_hash"])
+                confirm_cands = [cc for cc in confirm_cands if str(cc["entry"]["canonical_hash"]) != sc_h][:n_ring_conf]
+
+            # Build deduplicated confirmation jobs FIRST so lane-aligned rounds size new proposals to
+            # `round_target_jobs - len(confirm_jobs)` (e.g. 13 new + 3 confirm = 16 exact jobs on 16 lanes,
+            # eliminating the 17th-job single-lane tail straggler wave!).
+            want_ckpt = bool(eff_cfg.hardware.retime_finalists_solo and (ex.run_ever_evo_trial is ex._REAL_TRIAL_FN_EXEC))
+            confirm_jobs: list[dict[str, Any]] = []
+            confirm_charges: list[dict[str, Any]] = []
+            all_conf_specs: list[tuple[bool, dict[str, Any]]] = []
+            if scout_confirm_cand is not None:
+                all_conf_specs.append((True, scout_confirm_cand))
+            for cc in confirm_cands:
+                all_conf_specs.append((False, cc))
+
+            for c_idx, (is_scout_c, cc) in enumerate(all_conf_specs):
+                ent = cc["entry"]
+                c_proto = cc.get("protocol") or {}
+                c_steps = int(c_proto.get("steps") or eff_steps)
+                c_bs = int(c_proto.get("batch_size") or eff_bs)
+                c_eval_n = int(c_proto.get("eval_n") or eval_n)
+                c_split = str(c_proto.get("split") or split)
+                c_mix = str(c_proto.get("arena_mix") or eff_cfg.arena_mix)
+                c_soff = int(c_proto.get("seed_offset") or seed_off)
+                for msd in cc["missing_seeds"][:1]:
+                    jid = f"cfm_r{rd:03d}_{c_idx}_{ent['canonical_hash'][:8]}_s{msd}"
+                    ev_sig = compute_eval_contract_sha256(
+                        ent["canonical_hash"],
+                        seed=int(msd), steps=c_steps, batch_size=c_bs, eval_n=c_eval_n,
+                        split=c_split, seed_offset=c_soff, arena_mix=c_mix,
                     )
-                    if cyc_res["status"] in ("completed", "rejected"):
-                        bs_after = store.budget_summary(window_seconds=eff_budget.budget_window_seconds)
-                        c_after = store.count_experiments(include_fixtures=False, include_sealed=False)
-                        next_rs = {
-                            "last_review_eval_count": max(0, int(c_after.get("total", 0)) - int(c_after.get("ever_evo_r0", 0))),
-                            "last_review_epoch": time.time(),
-                            "last_review_committed_s": sum(float(v["committed_gpu_s"]) for v in bs_after.values()),
-                            "last_serviced_cycle_id": str(cyc_res["cycle_id"]),
-                            "last_serviced_round": int(rd - 1),
-                        }
+                    if store.has_eval_signature(ev_sig, include_failed=True):
+                        continue
+                    confirm_charges.append({
+                        "charge_key": f"job:{jid}",
+                        "bucket": "validation",
+                        "reserved_gpu_s": est_job_s,
+                        "job_id": jid,
+                        "note": f"round {rd} {'scout_confirm' if is_scout_c else 'multiseed confirm'} ({cc['niche']}) seed {msd}",
+                    })
+                    j_dict: dict[str, Any] = {
+                        "job_id": jid,
+                        "bucket": "validation",
+                        "priority": 24 if is_scout_c else 25,
+                        "eval_contract_sha256": ev_sig,
+                        "allow_duplicate_eval": False,
+                        "strategy": "scout_confirm" if is_scout_c else "multiseed_confirmation",
+                        "payload": {
+                            "exp_id": f"ee:{jid}",
+                            "host_id": ent["host_id"],
+                            "role": "scout_confirm" if is_scout_c else "multiseed_confirmation",
+                            "origin": f"scout_confirm_r{rd}:{cc['niche']}" if is_scout_c else f"confirm_r{rd}:{cc['niche']}",
+                            "stage": "confirmation",
+                            "gen": rd,
+                            "seed": int(msd),
+                            "steps": c_steps,
+                            "batch_size": c_bs,
+                            "eval_n": c_eval_n,
+                            "split": c_split,
+                            "arena_mix": c_mix,
+                            "seed_offset": c_soff,
+                            "save_checkpoint": bool(want_ckpt),
+                            "graph": ent["graph"].to_dict(),
+                        },
+                    }
+                    if not is_scout_c and "next_cursor" in cc:
+                        j_dict["next_confirm_cursor"] = int(cc["next_cursor"])
+                    confirm_jobs.append(j_dict)
+
+            # 3) Generate genuinely evolving proposals (avoid both stable AND known-unstable hashes!)
+            n_packed_ai = (
+                sum(
+                    1 for j in store.list_jobs()
+                    if j["status"] == "pending" and j["kind"] == "train_eval" and j["bucket"] == "ai_trial"
+                )
+                if bool(pack_ai_trials)
+                else 0
+            )
+            eff_n_props_rd = (
+                int(proposals_per_round)
+                if proposals_per_round is not None
+                else max(1, round_target_jobs - n_packed_ai - len(confirm_jobs))
+            )
+            existing_hashes = (
+                {e["canonical_hash"] for e in archive["entries"]}
+                | {e["canonical_hash"] for e in archive.get("unstable_entries", [])}
+            )
+
+            # 3a) Optional Fast Rung-0 Screening -> DeepSeek R0-to-R2 Promotion Funnel!
+            #     When `eff_pipeline_r0=True`, Round N consumes winners promoted asynchronously during Round N-1
+            #     and runs Round N's R0 DeepSeek promoter IN PARALLEL WITH Round N's R2 GPU waves (zero GPU wait!).
+            r0_promoted_props: list[dict[str, Any]] = []
+            bg_r0_promoter_payload: dict[str, Any] | None = None
+            if eff_pipeline_r0:
+                prev_r0_prom = list(store.get_kv("pending_r0_promoted_graphs", []) or [])
+                if prev_r0_prom:
+                    store.set_kv("pending_r0_promoted_graphs", [])
+                    for item in prev_r0_prom:
+                        try:
+                            g_p = EverEvoGraph.from_dict(item["graph"])
+                            if g_p.canonical_hash not in existing_hashes:
+                                existing_hashes.add(g_p.canonical_hash)
+                                r0_promoted_props.append({
+                                    "graph": g_p,
+                                    "host_id": str(item.get("host_id") or "r0_promoted"),
+                                    "strategy": str(item.get("strategy") or "r0_deepseek_promoted"),
+                                    "bucket": "exploration",
+                                })
+                        except Exception:
+                            pass
+
+            n_r0_req = max(0, int(r0_screen_per_round))
+            if n_r0_req > 0 and not (store.is_paused() or store.is_draining()):
+                t_r0_start = time.monotonic()
+                eff_r0_steps = max(8, min(eff_steps, int(r0_screen_steps)))
+                eff_r0_eval_n = max(8, min(int(eval_n), int(r0_screen_eval_n)))
+                r0_est_s = max(0.5, float(est_job_s) * (float(eff_r0_steps) / max(1.0, float(eff_steps))) * 0.6)
+                prior_r0_rows = store.query_experiments(
+                    source_version="ever_evo", rung=0, stable_only=False, include_fixtures=False, include_sealed_holdouts=False,
+                )
+                r0_avoid = set(existing_hashes) | {str(r["canonical_hash"]) for r in prior_r0_rows}
+                r0_raw_props = build_evolution_proposals(
+                    store, rng, dim=dim, n_proposals=n_r0_req, policy=eff_cfg.campaign,
+                    avoid_hashes=r0_avoid, host_offset=(rd - 1) * 7,
+                    target_protocol_fingerprint=target_pf,
+                )
+                r0_batch_jobs: list[dict[str, Any]] = []
+                r0_batch_charges: list[dict[str, Any]] = []
+                r0_prop_by_jid: dict[str, dict[str, Any]] = {}
+                sd0 = int(eff_cfg.default_seeds[0])
+                for idx_r0, r0p in enumerate(r0_raw_props):
+                    g0: EverEvoGraph = r0p["graph"]
+                    jid0 = f"r0_r{rd:03d}_p{idx_r0:03d}_{r0p['strategy']}_s{sd0}"
+                    ev_sig0 = compute_eval_contract_sha256(
+                        g0.canonical_hash,
+                        seed=sd0, steps=eff_r0_steps, batch_size=eff_bs, eval_n=eff_r0_eval_n,
+                        split=split, seed_offset=seed_off, arena_mix=eff_cfg.arena_mix,
+                    )
+                    if store.has_eval_signature(ev_sig0, include_failed=True):
+                        continue
+                    r0_batch_charges.append({
+                        "charge_key": f"job:{jid0}",
+                        "bucket": "exploration",
+                        "reserved_gpu_s": r0_est_s,
+                        "job_id": jid0,
+                        "note": f"round {rd} r0_screen {r0p['strategy']}",
+                    })
+                    r0_batch_jobs.append({
+                        "job_id": jid0,
+                        "bucket": "exploration",
+                        "priority": 35,
+                        "eval_contract_sha256": ev_sig0,
+                        "allow_duplicate_eval": False,
+                        "strategy": r0p["strategy"],
+                        "payload": {
+                            "exp_id": f"ee:{jid0}",
+                            "host_id": r0p["host_id"],
+                            "role": f"r0_{r0p['strategy']}",
+                            "origin": f"r0_screen_r{rd}:{r0p['strategy']}",
+                            "stage": "r0_screen",
+                            "gen": rd,
+                            "seed": sd0,
+                            "steps": eff_r0_steps,
+                            "batch_size": eff_bs,
+                            "eval_n": eff_r0_eval_n,
+                            "split": split,
+                            "arena_mix": eff_cfg.arena_mix,
+                            "seed_offset": seed_off,
+                            "graph": g0.to_dict(),
+                        },
+                    })
+                    r0_prop_by_jid[jid0] = r0p
+
+                r0_act_c, r0_act_j = _fit_affordable_round_batch(store, eff_budget, r0_batch_charges, r0_batch_jobs)
+                if r0_act_j:
+                    r0_enq_ids: list[str] = []
+                    try:
                         with store.tx() as conn:
-                            # Mark matching deferred round review plan as serviced atomically with review_state!
-                            for prev_r in range(max(1, rd - 3), rd):
-                                pk = f"round_review_plan_r{prev_r:03d}"
-                                pv = store.get_kv(pk, None, _conn=conn)
-                                if isinstance(pv, dict) and pv.get("cycle_id") == cyc_res["cycle_id"] and not pv.get("serviced"):
-                                    store.set_kv(pk, {**pv, "serviced": True, "final_status": str(cyc_res["status"])}, _conn=conn)
-                            store.set_kv("review_state", next_rs, _conn=conn)
+                            store.reserve_budget_batch(r0_act_c, budget_policy=eff_budget, _conn=conn)
+                            for bj0 in r0_act_j:
+                                if store.enqueue_job(
+                                    job_id=bj0["job_id"], kind="r0_screen", bucket=bj0["bucket"],
+                                    batch_id=f"r0_r{rd:03d}", priority=bj0["priority"],
+                                    estimated_gpu_s=r0_est_s,
+                                    eval_contract_sha256=bj0["eval_contract_sha256"],
+                                    allow_duplicate_eval=False,
+                                    payload=bj0["payload"], _conn=conn,
+                                ):
+                                    r0_enq_ids.append(bj0["job_id"])
+                    except RuntimeError:
+                        r0_enq_ids = []
 
-        # 2) Build comparable, breeding-eligible population archive (excludes AI trials, controls & failed leaders!)
-        seed_off = allocate_ever_evo_seed_offset(split, slot_index=0)
-        validate_derived_seeds_disjoint(split, seed_off)
-        est_job_s = store.estimate_job_gpu_seconds(prof_key, eff_steps)
+                    if r0_enq_ids:
+                        pool.drain_pending(kinds=("r0_screen",))
+                        if store.is_paused() or store.is_draining():
+                            break
+                        r0_done_jobs = store.list_jobs(batch_id=f"r0_r{rd:03d}")
+                        r0_cands_for_ai: list[dict[str, Any]] = []
+                        r0_by_cid: dict[str, tuple[dict[str, Any], float]] = {}
+                        for rj in r0_done_jobs:
+                            if rj["status"] != "completed" or not isinstance(rj.get("result"), dict):
+                                continue
+                            rr = rj["result"]
+                            if not rr.get("stable"):
+                                continue
+                            rm = rr.get("metrics") or {}
+                            rc = rr.get("cost") or {}
+                            r_ws = rm.get("world_swap_probe") or {}
+                            r_rt = rm.get("reg_telemetry") or {}
+                            cid0 = str(rj["job_id"])
+                            sw0 = float(r_ws.get("both_correct_frac", 0.0) or 0.0)
+                            fl0 = float(rm.get("final_loss", 9.9) or 9.9)
+                            sl0 = float(rm.get("loss_slope", 0.0) or 0.0)
+                            cand_item = {
+                                "candidate_id": cid0,
+                                "exp_id": str(rr.get("exp_id") or f"ee:{cid0}"),
+                                "canonical_hash": str(rr.get("canonical_hash") or ""),
+                                "origin": str((rj.get("payload") or {}).get("origin") or "r0_screen"),
+                                "final_loss": round(fl0, 4),
+                                "loss_slope": round(sl0, 4),
+                                "swap_both": round(sw0, 4),
+                                "bytes_read_per_tok": r_rt.get("bytes_read_per_tok"),
+                                "parameters": int(rc.get("parameters", 0) or 0),
+                                "state_floats": int(rc.get("total_state_floats", 0) or 0),
+                                "genome": (rj.get("payload") or {}).get("graph") or {},
+                            }
+                            rank_sc = sw0 * 2.0 + max(0.0, sl0) * 0.25 - fl0 * 0.15
+                            r0_cands_for_ai.append(cand_item)
+                            if cid0 in r0_prop_by_jid:
+                                r0_by_cid[cid0] = (r0_prop_by_jid[cid0], rank_sc)
 
-        archive = build_measured_population_archive(
-            store, policy=eff_cfg.campaign, eligible_for_breeding_only=True, target_protocol_fingerprint=target_pf
-        )
-        use_scout = bool(getattr(eff_cfg.researcher, "enable_alien_scout", False))
-        use_postmortem = bool(getattr(eff_cfg.researcher, "enable_postmortem_lessons", False))
+                        r0_cands_for_ai.sort(
+                            key=lambda x: r0_by_cid.get(x["candidate_id"], ({}, -999.0))[1], reverse=True
+                        )
+                        max_prom = max(0, min(int(r0_max_promote_per_round), max(1, eff_n_props_rd // 3)))
+                        if eff_pipeline_r0 and max_prom > 0 and r0_cands_for_ai:
+                            # Defer DeepSeek R0 promotion to background thread DURING Round rd's R2 GPU wave (0s GPU wait!)
+                            bg_r0_promoter_payload = {
+                                "round": int(rd),
+                                "enqueued": len(r0_enq_ids),
+                                "r0_cands_for_ai": r0_cands_for_ai,
+                                "r0_by_cid": r0_by_cid,
+                                "max_prom": max_prom,
+                                "t_r0_start": t_r0_start,
+                            }
+                        else:
+                            prom_ids: list[str] = []
+                            ai_prom_res: dict[str, Any] = {"status": "skipped", "promote_ids": [], "tokens": 0}
+                            if max_prom > 0 and r0_cands_for_ai:
+                                try:
+                                    ai_prom_res = run_r0_scout_promoter(
+                                        _make_researcher_client(),
+                                        r0_cands_for_ai[:12],
+                                        max_promote=max_prom,
+                                        timeout_seconds=float(eff_cfg.researcher.scout_timeout_seconds),
+                                    )
+                                    prom_ids = [pid for pid in (ai_prom_res.get("promote_ids") or []) if pid in r0_by_cid]
+                                except Exception as exc_p:
+                                    ai_prom_res = {"status": "deferred", "promote_ids": [], "error": str(exc_p)[:160], "tokens": 0}
+                                if not prom_ids and r0_cands_for_ai:
+                                    for cc0 in r0_cands_for_ai:
+                                        if cc0["candidate_id"] in r0_by_cid:
+                                            prom_ids.append(cc0["candidate_id"])
+                                        if len(prom_ids) >= min(1, max_prom):
+                                            break
+                            for pid in prom_ids[:max_prom]:
+                                base_p = r0_by_cid[pid][0]
+                                g_prom: EverEvoGraph = base_p["graph"]
+                                if g_prom.canonical_hash in existing_hashes:
+                                    continue
+                                existing_hashes.add(g_prom.canonical_hash)
+                                r0_promoted_props.append({
+                                    **base_p,
+                                    "strategy": "r0_deepseek_promoted" if pid in (ai_prom_res.get("promote_ids") or []) else "r0_top_promoted",
+                                    "bucket": "exploration",
+                                })
+                            store.set_kv("last_r0_funnel_status", {
+                                "round": int(rd),
+                                "enqueued": len(r0_enq_ids),
+                                "stable": len(r0_cands_for_ai),
+                                "promoted_ids": prom_ids[:max_prom],
+                                "n_promoted": len(r0_promoted_props),
+                                "promoter_status": str(ai_prom_res.get("status") or ""),
+                                "promoter_tokens": int(ai_prom_res.get("tokens", 0) or 0),
+                                "elapsed_s": round(time.monotonic() - t_r0_start, 2),
+                            })
 
-        # Bounded Alien Scout Confirmation Slot (at most 1 of eff_max_conf, ONLY when eff_max_conf >= 2
-        # AND strictly restricted to non-conventional vaulted aliens! Remaining >=2 slots stay 100% unbiased!)
-        scout_confirm_cand: dict[str, Any] | None = None
-        if use_scout and eff_max_conf >= 2:
-            scout_confirm_cand = select_scout_confirmation_candidate(
-                store,
-                archive,
-                target_seeds=eff_cfg.default_seeds,
-                arena_mix=eff_cfg.arena_mix,
-                default_seed_offset=seed_off,
+            # 3b) Bounded Async DeepSeek Masked Oddball Mutator Slots (<= slots_per_wave * waves, capped < 20% of props!)
+            ds_mut_props: list[dict[str, Any]] = []
+            if bool(enable_deepseek_mutator):
+                max_ds_slots = max(1, min(int(deepseek_mutator_slots_per_wave) * eff_waves_per_round, max(1, eff_n_props_rd // 4)))
+                with mut_lock:
+                    q_mut = list(store.get_kv("deepseek_mutator_queue", []) or [])
+                    keep_q = []
+                    for item in q_mut:
+                        if len(ds_mut_props) < max_ds_slots:
+                            try:
+                                gm = EverEvoGraph.from_dict(item["graph"])
+                                if gm.canonical_hash not in existing_hashes:
+                                    existing_hashes.add(gm.canonical_hash)
+                                    ds_mut_props.append({
+                                        "graph": gm,
+                                        "host_id": str(item.get("host_id") or "deepseek_mutator"),
+                                        "strategy": "deepseek_mutator",
+                                        "bucket": "exploration",
+                                    })
+                                    continue
+                            except Exception:
+                                continue
+                        keep_q.append(item)
+                    if len(keep_q) != len(q_mut):
+                        store.set_kv("deepseek_mutator_queue", keep_q)
+
+            # Bounded Alien Scout Stepping-Stone Slot (at most 1 slot when eff_n_props_rd >= 6, strictly non-conventional!)
+            scout_ss_prop: dict[str, Any] | None = None
+            if use_scout and eff_n_props_rd >= 6:
+                scout_ss_prop = build_scout_stepping_stone_proposal(
+                    store,
+                    archive,
+                    rng,
+                    dim=dim,
+                    policy=eff_cfg.campaign,
+                    avoid_hashes=existing_hashes,
+                    host_offset=(rd - 1),
+                )
+                if scout_ss_prop is not None:
+                    existing_hashes.add(scout_ss_prop["graph"].canonical_hash)
+
+            n_reserved_special = len(r0_promoted_props) + len(ds_mut_props) + (1 if scout_ss_prop is not None else 0)
+            n_unbiased_props = max(1, eff_n_props_rd - n_reserved_special)
+            props = build_evolution_proposals(
+                store, rng, dim=dim, n_proposals=n_unbiased_props, policy=eff_cfg.campaign,
+                avoid_hashes=existing_hashes, host_offset=(rd - 1),
+                target_protocol_fingerprint=target_pf,
             )
+            if r0_promoted_props:
+                props.extend(r0_promoted_props)
+            if ds_mut_props:
+                props.extend(ds_mut_props)
+            if scout_ss_prop is not None:
+                props.append(scout_ss_prop)
 
-        confirm_cursor = int(store.get_kv("confirm_niche_cursor", 0) or 0)
-        n_ring_conf = max(0, eff_max_conf - (1 if scout_confirm_cand is not None else 0))
-        confirm_cands = (
-            select_multiseed_confirmation_candidates(
-                archive, target_seeds=eff_cfg.default_seeds, max_promote=n_ring_conf + (1 if scout_confirm_cand else 0),
-                store=store, arena_mix=eff_cfg.arena_mix, default_seed_offset=seed_off,
-                start_cursor=confirm_cursor,
-            )
-            if n_ring_conf > 0
-            else []
-        )
-        if scout_confirm_cand is not None:
-            sc_h = str(scout_confirm_cand["entry"]["canonical_hash"])
-            confirm_cands = [cc for cc in confirm_cands if str(cc["entry"]["canonical_hash"]) != sc_h][:n_ring_conf]
+            # Build candidate round batch
+            batch_jobs: list[dict[str, Any]] = []
+            batch_charges: list[dict[str, Any]] = []
 
-        # Build deduplicated confirmation jobs FIRST so lane-aligned rounds size new proposals to
-        # `round_target_jobs - len(confirm_jobs)` (e.g. 13 new + 3 confirm = 16 exact jobs on 16 lanes,
-        # eliminating the 17th-job single-lane tail straggler wave!).
-        want_ckpt = bool(eff_cfg.hardware.retime_finalists_solo and (ex.run_ever_evo_trial is ex._REAL_TRIAL_FN_EXEC))
-        confirm_jobs: list[dict[str, Any]] = []
-        confirm_charges: list[dict[str, Any]] = []
-        all_conf_specs: list[tuple[bool, dict[str, Any]]] = []
-        if scout_confirm_cand is not None:
-            all_conf_specs.append((True, scout_confirm_cand))
-        for cc in confirm_cands:
-            all_conf_specs.append((False, cc))
-
-        for c_idx, (is_scout_c, cc) in enumerate(all_conf_specs):
-            ent = cc["entry"]
-            c_proto = cc.get("protocol") or {}
-            c_steps = int(c_proto.get("steps") or eff_steps)
-            c_bs = int(c_proto.get("batch_size") or eff_bs)
-            c_eval_n = int(c_proto.get("eval_n") or eval_n)
-            c_split = str(c_proto.get("split") or split)
-            c_mix = str(c_proto.get("arena_mix") or eff_cfg.arena_mix)
-            c_soff = int(c_proto.get("seed_offset") or seed_off)
-            for msd in cc["missing_seeds"][:1]:
-                jid = f"cfm_r{rd:03d}_{c_idx}_{ent['canonical_hash'][:8]}_s{msd}"
+            for idx_p, prop in enumerate(props):
+                g: EverEvoGraph = prop["graph"]
+                sd = int(eff_cfg.default_seeds[0])
+                jid = f"exp_r{rd:03d}_p{idx_p:02d}_{prop['strategy']}_s{sd}"
                 ev_sig = compute_eval_contract_sha256(
-                    ent["canonical_hash"],
-                    seed=int(msd), steps=c_steps, batch_size=c_bs, eval_n=c_eval_n,
-                    split=c_split, seed_offset=c_soff, arena_mix=c_mix,
+                    g.canonical_hash,
+                    seed=sd, steps=eff_steps, batch_size=eff_bs, eval_n=eval_n,
+                    split=split, seed_offset=seed_off, arena_mix=eff_cfg.arena_mix,
                 )
                 if store.has_eval_signature(ev_sig, include_failed=True):
                     continue
-                confirm_charges.append({
+                bucket = str(prop.get("bucket", "exploration"))
+                batch_charges.append({
                     "charge_key": f"job:{jid}",
-                    "bucket": "validation",
+                    "bucket": bucket,
                     "reserved_gpu_s": est_job_s,
                     "job_id": jid,
-                    "note": f"round {rd} {'scout_confirm' if is_scout_c else 'multiseed confirm'} ({cc['niche']}) seed {msd}",
+                    "note": f"round {rd} {prop['strategy']}",
                 })
-                j_dict: dict[str, Any] = {
+                batch_jobs.append({
                     "job_id": jid,
-                    "bucket": "validation",
-                    "priority": 24 if is_scout_c else 25,
+                    "bucket": bucket,
+                    "priority": 40 if bucket == "exploration" else 50,
                     "eval_contract_sha256": ev_sig,
                     "allow_duplicate_eval": False,
-                    "strategy": "scout_confirm" if is_scout_c else "multiseed_confirmation",
+                    "strategy": prop["strategy"],
                     "payload": {
                         "exp_id": f"ee:{jid}",
-                        "host_id": ent["host_id"],
-                        "role": "scout_confirm" if is_scout_c else "multiseed_confirmation",
-                        "origin": f"scout_confirm_r{rd}:{cc['niche']}" if is_scout_c else f"confirm_r{rd}:{cc['niche']}",
-                        "stage": "confirmation",
+                        "host_id": prop["host_id"],
+                        "role": prop["strategy"],
+                        "origin": f"campaign_r{rd}:{prop['strategy']}",
+                        "stage": "evolution",
                         "gen": rd,
-                        "seed": int(msd),
-                        "steps": c_steps,
-                        "batch_size": c_bs,
-                        "eval_n": c_eval_n,
-                        "split": c_split,
-                        "arena_mix": c_mix,
-                        "seed_offset": c_soff,
-                        "save_checkpoint": bool(want_ckpt),
-                        "graph": ent["graph"].to_dict(),
-                    },
-                }
-                if not is_scout_c and "next_cursor" in cc:
-                    j_dict["next_confirm_cursor"] = int(cc["next_cursor"])
-                confirm_jobs.append(j_dict)
-
-        # 3) Generate genuinely evolving proposals (avoid both stable AND known-unstable hashes!)
-        eff_n_props_rd = (
-            int(proposals_per_round)
-            if proposals_per_round is not None
-            else max(1, round_target_jobs - len(confirm_jobs))
-        )
-        existing_hashes = (
-            {e["canonical_hash"] for e in archive["entries"]}
-            | {e["canonical_hash"] for e in archive.get("unstable_entries", [])}
-        )
-
-        # 3a) Optional Fast Rung-0 Screening -> DeepSeek R0-to-R2 Promotion Funnel!
-        # Screens N fresh alien topologies rapidly via the multi-stream GPU wave (`rung=0`),
-        # asks DeepSeek on free GPUs 0-3 which non-conventional standouts deserve FULL Rung-2 review,
-        # and injects ONLY those promoted winners into this round's Full R2 batch (Vault stays strictly post-Full-R2!).
-        r0_promoted_props: list[dict[str, Any]] = []
-        n_r0_req = max(0, int(r0_screen_per_round))
-        if n_r0_req > 0 and not (store.is_paused() or store.is_draining()):
-            t_r0_start = time.monotonic()
-            eff_r0_steps = max(8, min(eff_steps, int(r0_screen_steps)))
-            eff_r0_eval_n = max(8, min(int(eval_n), int(r0_screen_eval_n)))
-            r0_est_s = max(0.5, float(est_job_s) * (float(eff_r0_steps) / max(1.0, float(eff_steps))) * 0.6)
-            prior_r0_rows = store.query_experiments(
-                source_version="ever_evo", rung=0, stable_only=False, include_fixtures=False, include_sealed_holdouts=False,
-            )
-            r0_avoid = set(existing_hashes) | {str(r["canonical_hash"]) for r in prior_r0_rows}
-            r0_raw_props = build_evolution_proposals(
-                store, rng, dim=dim, n_proposals=n_r0_req, policy=eff_cfg.campaign,
-                avoid_hashes=r0_avoid, host_offset=(rd - 1) * 7,
-                target_protocol_fingerprint=target_pf,
-            )
-            r0_batch_jobs: list[dict[str, Any]] = []
-            r0_batch_charges: list[dict[str, Any]] = []
-            r0_prop_by_jid: dict[str, dict[str, Any]] = {}
-            sd0 = int(eff_cfg.default_seeds[0])
-            for idx_r0, r0p in enumerate(r0_raw_props):
-                g0: EverEvoGraph = r0p["graph"]
-                jid0 = f"r0_r{rd:03d}_p{idx_r0:03d}_{r0p['strategy']}_s{sd0}"
-                ev_sig0 = compute_eval_contract_sha256(
-                    g0.canonical_hash,
-                    seed=sd0, steps=eff_r0_steps, batch_size=eff_bs, eval_n=eff_r0_eval_n,
-                    split=split, seed_offset=seed_off, arena_mix=eff_cfg.arena_mix,
-                )
-                if store.has_eval_signature(ev_sig0, include_failed=True):
-                    continue
-                r0_batch_charges.append({
-                    "charge_key": f"job:{jid0}",
-                    "bucket": "exploration",
-                    "reserved_gpu_s": r0_est_s,
-                    "job_id": jid0,
-                    "note": f"round {rd} r0_screen {r0p['strategy']}",
-                })
-                r0_batch_jobs.append({
-                    "job_id": jid0,
-                    "bucket": "exploration",
-                    "priority": 35,
-                    "eval_contract_sha256": ev_sig0,
-                    "allow_duplicate_eval": False,
-                    "strategy": r0p["strategy"],
-                    "payload": {
-                        "exp_id": f"ee:{jid0}",
-                        "host_id": r0p["host_id"],
-                        "role": f"r0_{r0p['strategy']}",
-                        "origin": f"r0_screen_r{rd}:{r0p['strategy']}",
-                        "stage": "r0_screen",
-                        "gen": rd,
-                        "seed": sd0,
-                        "steps": eff_r0_steps,
+                        "seed": sd,
+                        "steps": eff_steps,
                         "batch_size": eff_bs,
-                        "eval_n": eff_r0_eval_n,
+                        "eval_n": eval_n,
                         "split": split,
                         "arena_mix": eff_cfg.arena_mix,
                         "seed_offset": seed_off,
-                        "graph": g0.to_dict(),
+                        "save_checkpoint": bool(want_ckpt and idx_p == 0),
+                        "graph": g.to_dict(),
                     },
                 })
-                r0_prop_by_jid[jid0] = r0p
 
-            r0_act_c, r0_act_j = _fit_affordable_round_batch(store, eff_budget, r0_batch_charges, r0_batch_jobs)
-            if r0_act_j:
-                r0_enq_ids: list[str] = []
-                try:
-                    with store.tx() as conn:
-                        store.reserve_budget_batch(r0_act_c, budget_policy=eff_budget, _conn=conn)
-                        for bj0 in r0_act_j:
-                            if store.enqueue_job(
-                                job_id=bj0["job_id"], kind="r0_screen", bucket=bj0["bucket"],
-                                batch_id=f"r0_r{rd:03d}", priority=bj0["priority"],
-                                estimated_gpu_s=r0_est_s,
-                                eval_contract_sha256=bj0["eval_contract_sha256"],
-                                allow_duplicate_eval=False,
-                                payload=bj0["payload"], _conn=conn,
-                            ):
-                                r0_enq_ids.append(bj0["job_id"])
-                except RuntimeError:
-                    r0_enq_ids = []
+            batch_charges.extend(confirm_charges)
+            batch_jobs.extend(confirm_jobs)
 
-                if r0_enq_ids:
-                    pool.drain_pending(kinds=("r0_screen",))
-                    if store.is_paused() or store.is_draining():
-                        break
-                    r0_done_jobs = store.list_jobs(batch_id=f"r0_r{rd:03d}")
-                    r0_cands_for_ai: list[dict[str, Any]] = []
-                    r0_by_cid: dict[str, tuple[dict[str, Any], float]] = {}
-                    for rj in r0_done_jobs:
-                        if rj["status"] != "completed" or not isinstance(rj.get("result"), dict):
-                            continue
-                        rr = rj["result"]
-                        if not rr.get("stable"):
-                            continue
-                        rm = rr.get("metrics") or {}
-                        rc = rr.get("cost") or {}
-                        r_ws = rm.get("world_swap_probe") or {}
-                        r_rt = rm.get("reg_telemetry") or {}
-                        cid0 = str(rj["job_id"])
-                        sw0 = float(r_ws.get("both_correct_frac", 0.0) or 0.0)
-                        fl0 = float(rm.get("final_loss", 9.9) or 9.9)
-                        sl0 = float(rm.get("loss_slope", 0.0) or 0.0)
-                        cand_item = {
-                            "candidate_id": cid0,
-                            "exp_id": str(rr.get("exp_id") or f"ee:{cid0}"),
-                            "canonical_hash": str(rr.get("canonical_hash") or ""),
-                            "origin": str((rj.get("payload") or {}).get("origin") or "r0_screen"),
-                            "final_loss": round(fl0, 4),
-                            "loss_slope": round(sl0, 4),
-                            "swap_both": round(sw0, 4),
-                            "bytes_read_per_tok": r_rt.get("bytes_read_per_tok"),
-                            "parameters": int(rc.get("parameters", 0) or 0),
-                            "state_floats": int(rc.get("total_state_floats", 0) or 0),
-                            "genome": (rj.get("payload") or {}).get("graph") or {},
-                        }
-                        # Fast composite screening priority: reward external retrieval + strong loss slope + low loss
-                        rank_sc = sw0 * 2.0 + max(0.0, sl0) * 0.25 - fl0 * 0.15
-                        r0_cands_for_ai.append(cand_item)
-                        if cid0 in r0_prop_by_jid:
-                            r0_by_cid[cid0] = (r0_prop_by_jid[cid0], rank_sc)
-
-                    r0_cands_for_ai.sort(
-                        key=lambda x: r0_by_cid.get(x["candidate_id"], ({}, -999.0))[1], reverse=True
-                    )
-                    max_prom = max(0, min(int(r0_max_promote_per_round), max(1, eff_n_props_rd // 3)))
-                    prom_ids: list[str] = []
-                    ai_prom_res: dict[str, Any] = {"status": "skipped", "promote_ids": [], "tokens": 0}
-                    if max_prom > 0 and r0_cands_for_ai:
-                        try:
-                            ai_prom_res = run_r0_scout_promoter(
-                                _make_researcher_client(),
-                                r0_cands_for_ai[:12],
-                                max_promote=max_prom,
-                                timeout_seconds=float(eff_cfg.researcher.scout_timeout_seconds),
+            # Select affordable subset within rolling budget (preserving >=15% exploration floor & 10% AI review room!)
+            active_charges, active_jobs = _fit_affordable_round_batch(store, eff_budget, batch_charges, batch_jobs)
+            if not active_jobs:
+                # Search budget exhausted in this window; if AI review room remains and new evals exist, run final review before exit!
+                if enable_ai_review and _should_trigger_review(store, eff_cfg, force=False):
+                    bstat = store.budget_window_status(eff_budget, concurrency_per_gpu=eff_cfg.hardware.concurrent_jobs_per_gpu)
+                    if float(bstat["ai_remaining_lane_seconds"]) >= est_job_s * len(eff_cfg.default_seeds) * 2:
+                        fin_plan, fin_pkt = _plan_round_review(rd)
+                        if fin_plan["triggered"] and fin_pkt is not None:
+                            cli_fin = _make_researcher_client()
+                            model_lbl = getattr(cli_fin, "model_id", None) or getattr(eff_cfg.researcher, "model_id", None) or "local_deepseek"
+                            store.create_or_get_cycle(
+                                cycle_id=str(fin_plan["cycle_id"]),
+                                idempotency_key=f"{eff_cfg.journal_mode}:{fin_plan['cycle_id']}",
+                                cycle_index=int(fin_plan["cycle_index"]),
+                                model_id=str(model_lbl),
+                                prompt_version=NEURAL_MECHANIC_PROMPT_VERSION,
+                                evidence_snapshot=fin_pkt,
                             )
-                            prom_ids = [pid for pid in (ai_prom_res.get("promote_ids") or []) if pid in r0_by_cid]
-                        except Exception as exc_p:
-                            ai_prom_res = {"status": "deferred", "promote_ids": [], "error": str(exc_p)[:160], "tokens": 0}
-                        # Deterministic fallback top-R0 promotion if DeepSeek returned fewer than 1 when candidates exist
-                        if not prom_ids and r0_cands_for_ai:
-                            for cc0 in r0_cands_for_ai:
-                                if cc0["candidate_id"] in r0_by_cid:
-                                    prom_ids.append(cc0["candidate_id"])
-                                if len(prom_ids) >= min(1, max_prom):
-                                    break
+                            run_research_cycle(
+                                store, eff_cfg, cli_fin, cycle_index=int(fin_plan["cycle_index"]), source_version="auto",
+                                steps=eff_steps, batch_size=eff_bs, eval_n=eval_n, seeds=eff_cfg.default_seeds,
+                                target_dim=dim, split=split, device_str=device_str, include_exposure=False,
+                                allow_simulated_devices=allow_simulated_devices,
+                            )
+                            bs_after = store.budget_summary(window_seconds=eff_budget.budget_window_seconds)
+                            c_fin = store.count_experiments(include_fixtures=False, include_sealed=False)
+                            store.set_kv("review_state", {
+                                "last_review_eval_count": max(0, int(c_fin.get("total", 0)) - int(c_fin.get("ever_evo_r0", 0))),
+                                "last_review_epoch": time.time(),
+                                "last_review_committed_s": sum(float(v["committed_gpu_s"]) for v in bs_after.values()),
+                                "last_serviced_cycle_id": str(fin_plan["cycle_id"]),
+                            })
+                break
 
-                    for pid in prom_ids[:max_prom]:
-                        base_p = r0_by_cid[pid][0]
-                        g_prom: EverEvoGraph = base_p["graph"]
-                        if g_prom.canonical_hash in existing_hashes:
-                            continue
-                        existing_hashes.add(g_prom.canonical_hash)
-                        r0_promoted_props.append({
-                            **base_p,
-                            "strategy": "r0_deepseek_promoted" if pid in (ai_prom_res.get("promote_ids") or []) else "r0_top_promoted",
-                            "bucket": "exploration",
-                        })
-
-                    store.set_kv("last_r0_funnel_status", {
-                        "round": int(rd),
-                        "enqueued": len(r0_enq_ids),
-                        "stable": len(r0_cands_for_ai),
-                        "promoted_ids": prom_ids[:max_prom],
-                        "n_promoted": len(r0_promoted_props),
-                        "promoter_status": str(ai_prom_res.get("status") or ""),
-                        "promoter_tokens": int(ai_prom_res.get("tokens", 0) or 0),
-                        "elapsed_s": round(time.monotonic() - t_r0_start, 2),
-                    })
-
-        # Bounded Alien Scout Stepping-Stone Slot (at most 1 slot when eff_n_props_rd >= 6, strictly non-conventional!)
-        scout_ss_prop: dict[str, Any] | None = None
-        if use_scout and eff_n_props_rd >= 6:
-            scout_ss_prop = build_scout_stepping_stone_proposal(
-                store,
-                archive,
-                rng,
-                dim=dim,
-                policy=eff_cfg.campaign,
-                avoid_hashes=existing_hashes,
-                host_offset=(rd - 1),
+            # Plan this round's review decision (triggered + cycle_id + frozen snapshot OR preserved no-review!) BEFORE atomic commit!
+            round_review_plan, round_review_pkt = _plan_round_review(rd)
+            client_rev: ScriptedResearcherClient | LiveDeepSeekClient | None = (
+                _make_researcher_client() if round_review_plan["triggered"] else None
             )
-            if scout_ss_prop is not None:
-                existing_hashes.add(scout_ss_prop["graph"].canonical_hash)
 
-        n_reserved_special = len(r0_promoted_props) + (1 if scout_ss_prop is not None else 0)
-        n_unbiased_props = max(1, eff_n_props_rd - n_reserved_special)
-        props = build_evolution_proposals(
-            store, rng, dim=dim, n_proposals=n_unbiased_props, policy=eff_cfg.campaign,
-            avoid_hashes=existing_hashes, host_offset=(rd - 1),
-            target_protocol_fingerprint=target_pf,
-        )
-        if r0_promoted_props:
-            props.extend(r0_promoted_props)
-        if scout_ss_prop is not None:
-            props.append(scout_ss_prop)
+            # Prepare atomic round commit: charges + jobs + optional queued review cycle + review_plan + counts + RNG + manifest!
+            src_counts = dict(store.get_kv("proposal_source_counts", {}) or {})
+            next_src_counts = dict(src_counts)
+            funded_confirm_cursors: list[int] = []
+            for bj in active_jobs:
+                st_k = str(bj["strategy"])
+                next_src_counts[st_k] = int(next_src_counts.get(st_k, 0)) + 1
+                if st_k == "multiseed_confirmation" and "next_confirm_cursor" in bj:
+                    funded_confirm_cursors.append(int(bj["next_confirm_cursor"]))
+            next_confirm_cursor = funded_confirm_cursors[-1] if funded_confirm_cursors else None
+            next_rng_blob = {"seed": base_seed, "next_round": rd + 1, "py_state": _serialize_rng_state(rng)}
+            round_manifest = {
+                "round": rd,
+                "protocol_fingerprint": target_pf,
+                "job_ids": [bj["job_id"] for bj in active_jobs],
+                "canonical_hashes": [bj["payload"]["graph"]["canonical_hash"] for bj in active_jobs],
+                "review_plan": round_review_plan,
+                "confirm_niche_cursor_after": next_confirm_cursor if next_confirm_cursor is not None else confirm_cursor,
+            }
 
-        # Build candidate round batch
-        batch_jobs: list[dict[str, Any]] = []
-        batch_charges: list[dict[str, Any]] = []
-
-        for idx_p, prop in enumerate(props):
-            g: EverEvoGraph = prop["graph"]
-            sd = int(eff_cfg.default_seeds[0])
-            jid = f"exp_r{rd:03d}_p{idx_p:02d}_{prop['strategy']}_s{sd}"
-            ev_sig = compute_eval_contract_sha256(
-                g.canonical_hash,
-                seed=sd, steps=eff_steps, batch_size=eff_bs, eval_n=eval_n,
-                split=split, seed_offset=seed_off, arena_mix=eff_cfg.arena_mix,
-            )
-            if store.has_eval_signature(ev_sig, include_failed=True):
-                continue
-            bucket = str(prop.get("bucket", "exploration"))
-            batch_charges.append({
-                "charge_key": f"job:{jid}",
-                "bucket": bucket,
-                "reserved_gpu_s": est_job_s,
-                "job_id": jid,
-                "note": f"round {rd} {prop['strategy']}",
-            })
-            batch_jobs.append({
-                "job_id": jid,
-                "bucket": bucket,
-                "priority": 40 if bucket == "exploration" else 50,
-                "eval_contract_sha256": ev_sig,
-                "allow_duplicate_eval": False,
-                "strategy": prop["strategy"],
-                "payload": {
-                    "exp_id": f"ee:{jid}",
-                    "host_id": prop["host_id"],
-                    "role": prop["strategy"],
-                    "origin": f"campaign_r{rd}:{prop['strategy']}",
-                    "stage": "evolution",
-                    "gen": rd,
-                    "seed": sd,
-                    "steps": eff_steps,
-                    "batch_size": eff_bs,
-                    "eval_n": eval_n,
-                    "split": split,
-                    "arena_mix": eff_cfg.arena_mix,
-                    "seed_offset": seed_off,
-                    "save_checkpoint": bool(want_ckpt and idx_p == 0),
-                    "graph": g.to_dict(),
-                },
-            })
-
-        batch_charges.extend(confirm_charges)
-        batch_jobs.extend(confirm_jobs)
-
-        # Select affordable subset within rolling budget (preserving >=15% exploration floor & 10% AI review room!)
-        active_charges, active_jobs = _fit_affordable_round_batch(store, eff_budget, batch_charges, batch_jobs)
-        if not active_jobs:
-            # Search budget exhausted in this window; if AI review room remains and new evals exist, run final review before exit!
-            if enable_ai_review and _should_trigger_review(store, eff_cfg, force=False):
-                bstat = store.budget_window_status(eff_budget, concurrency_per_gpu=eff_cfg.hardware.concurrent_jobs_per_gpu)
-                if float(bstat["ai_remaining_lane_seconds"]) >= est_job_s * len(eff_cfg.default_seeds) * 2:
-                    fin_plan, fin_pkt = _plan_round_review(rd)
-                    if fin_plan["triggered"] and fin_pkt is not None:
-                        cli_fin = _make_researcher_client()
-                        model_lbl = getattr(cli_fin, "model_id", None) or getattr(eff_cfg.researcher, "model_id", None) or "local_deepseek"
+            enqueued_ids: list[str] = []
+            try:
+                with store.tx() as conn:
+                    store.reserve_budget_batch(active_charges, budget_policy=eff_budget, _conn=conn)
+                    for bj in active_jobs:
+                        if store.enqueue_job(
+                            job_id=bj["job_id"], kind="train_eval", bucket=bj["bucket"],
+                            batch_id=f"explore_r{rd:03d}", priority=bj["priority"],
+                            estimated_gpu_s=est_job_s,
+                            eval_contract_sha256=bj["eval_contract_sha256"],
+                            allow_duplicate_eval=bj["allow_duplicate_eval"],
+                            payload=bj["payload"], _conn=conn,
+                        ):
+                            enqueued_ids.append(bj["job_id"])
+                    if round_review_plan["triggered"] and round_review_pkt is not None:
+                        model_lbl = getattr(client_rev, "model_id", None) or getattr(eff_cfg.researcher, "model_id", None) or "local_deepseek"
                         store.create_or_get_cycle(
-                            cycle_id=str(fin_plan["cycle_id"]),
-                            idempotency_key=f"{eff_cfg.journal_mode}:{fin_plan['cycle_id']}",
-                            cycle_index=int(fin_plan["cycle_index"]),
+                            cycle_id=str(round_review_plan["cycle_id"]),
+                            idempotency_key=f"{eff_cfg.journal_mode}:{round_review_plan['cycle_id']}",
+                            cycle_index=int(round_review_plan["cycle_index"]),
                             model_id=str(model_lbl),
                             prompt_version=NEURAL_MECHANIC_PROMPT_VERSION,
-                            evidence_snapshot=fin_pkt,
+                            evidence_snapshot=round_review_pkt,
+                            _conn=conn,
                         )
-                        run_research_cycle(
-                            store, eff_cfg, cli_fin, cycle_index=int(fin_plan["cycle_index"]), source_version="auto",
-                            steps=eff_steps, batch_size=eff_bs, eval_n=eval_n, seeds=eff_cfg.default_seeds,
-                            target_dim=dim, split=split, device_str=device_str, include_exposure=False,
-                            allow_simulated_devices=allow_simulated_devices,
-                        )
-                        bs_after = store.budget_summary(window_seconds=eff_budget.budget_window_seconds)
-                        c_fin = store.count_experiments(include_fixtures=False, include_sealed=False)
-                        store.set_kv("review_state", {
-                            "last_review_eval_count": max(0, int(c_fin.get("total", 0)) - int(c_fin.get("ever_evo_r0", 0))),
-                            "last_review_epoch": time.time(),
-                            "last_review_committed_s": sum(float(v["committed_gpu_s"]) for v in bs_after.values()),
-                            "last_serviced_cycle_id": str(fin_plan["cycle_id"]),
-                        })
-            break
+                    if next_confirm_cursor is not None:
+                        store.set_kv("confirm_niche_cursor", int(next_confirm_cursor), _conn=conn)
+                    store.set_kv(f"round_review_plan_r{rd:03d}", round_review_plan, _conn=conn)
+                    store.set_kv("proposal_source_counts", next_src_counts, _conn=conn)
+                    store.set_kv("rng_state", next_rng_blob, _conn=conn)
+                    store.save_snapshot(f"round_manifest_r{rd:03d}", "round_manifest", round_manifest, _conn=conn)
+            except RuntimeError:
+                break
 
-        # Plan this round's review decision (triggered + cycle_id + frozen snapshot OR preserved no-review!) BEFORE atomic commit!
-        round_review_plan, round_review_pkt = _plan_round_review(rd)
-        client_rev: ScriptedResearcherClient | LiveDeepSeekClient | None = (
-            _make_researcher_client() if round_review_plan["triggered"] else None
-        )
+            # 4) Execute jobs asynchronously across ALL device workers AND run frozen-snapshot AI Stage 1
+            #    (+ optional non-blocking Alien Mechanism Scout & Post-Mortem on free local GPUs 0-3!) concurrently!
+            want_bg_scout = bool(use_scout and archive.get("n_measured_archs", 0) >= 3)
+            want_bg_pm = bool(use_postmortem)
+            want_bg_rev = bool(round_review_plan["triggered"] and client_rev is not None)
+            want_bg_r0_prom = bg_r0_promoter_payload is not None
 
-        # Prepare atomic round commit: charges + jobs + optional queued review cycle + review_plan + counts + RNG + manifest!
-        src_counts = dict(store.get_kv("proposal_source_counts", {}) or {})
-        next_src_counts = dict(src_counts)
-        funded_confirm_cursors: list[int] = []
-        for bj in active_jobs:
-            st_k = str(bj["strategy"])
-            next_src_counts[st_k] = int(next_src_counts.get(st_k, 0)) + 1
-            if st_k == "multiseed_confirmation" and "next_confirm_cursor" in bj:
-                funded_confirm_cursors.append(int(bj["next_confirm_cursor"]))
-        next_confirm_cursor = funded_confirm_cursors[-1] if funded_confirm_cursors else None
-        next_rng_blob = {"seed": base_seed, "next_round": rd + 1, "py_state": _serialize_rng_state(rng)}
-        round_manifest = {
-            "round": rd,
-            "protocol_fingerprint": target_pf,
-            "job_ids": [bj["job_id"] for bj in active_jobs],
-            "canonical_hashes": [bj["payload"]["graph"]["canonical_hash"] for bj in active_jobs],
-            "review_plan": round_review_plan,
-            "confirm_niche_cursor_after": next_confirm_cursor if next_confirm_cursor is not None else confirm_cursor,
-        }
-
-        enqueued_ids: list[str] = []
-        try:
-            with store.tx() as conn:
-                store.reserve_budget_batch(active_charges, budget_policy=eff_budget, _conn=conn)
-                for bj in active_jobs:
-                    if store.enqueue_job(
-                        job_id=bj["job_id"], kind="train_eval", bucket=bj["bucket"],
-                        batch_id=f"explore_r{rd:03d}", priority=bj["priority"],
-                        estimated_gpu_s=est_job_s,
-                        eval_contract_sha256=bj["eval_contract_sha256"],
-                        allow_duplicate_eval=bj["allow_duplicate_eval"],
-                        payload=bj["payload"], _conn=conn,
-                    ):
-                        enqueued_ids.append(bj["job_id"])
-                if round_review_plan["triggered"] and round_review_pkt is not None:
-                    model_lbl = getattr(client_rev, "model_id", None) or getattr(eff_cfg.researcher, "model_id", None) or "local_deepseek"
-                    store.create_or_get_cycle(
-                        cycle_id=str(round_review_plan["cycle_id"]),
-                        idempotency_key=f"{eff_cfg.journal_mode}:{round_review_plan['cycle_id']}",
-                        cycle_index=int(round_review_plan["cycle_index"]),
-                        model_id=str(model_lbl),
-                        prompt_version=NEURAL_MECHANIC_PROMPT_VERSION,
-                        evidence_snapshot=round_review_pkt,
-                        _conn=conn,
-                    )
-                if next_confirm_cursor is not None:
-                    store.set_kv("confirm_niche_cursor", int(next_confirm_cursor), _conn=conn)
-                store.set_kv(f"round_review_plan_r{rd:03d}", round_review_plan, _conn=conn)
-                store.set_kv("proposal_source_counts", next_src_counts, _conn=conn)
-                store.set_kv("rng_state", next_rng_blob, _conn=conn)
-                store.save_snapshot(f"round_manifest_r{rd:03d}", "round_manifest", round_manifest, _conn=conn)
-        except RuntimeError:
-            break
-
-        # 4) Execute jobs asynchronously across ALL device workers AND run frozen-snapshot AI Stage 1
-        #    (+ optional non-blocking Alien Mechanism Scout & Post-Mortem on free local GPUs 0-3!) concurrently!
-        want_bg_scout = bool(use_scout and archive.get("n_measured_archs", 0) >= 3)
-        want_bg_pm = bool(use_postmortem)
-        want_bg_rev = bool(round_review_plan["triggered"] and client_rev is not None)
-
-        def _run_local_llm_background_tasks() -> None:
-            bg_cli = client_rev if client_rev is not None else _make_researcher_client()
-            if want_bg_scout:
-                try:
-                    sc_res = run_alien_mechanism_scout(
-                        store,
-                        bg_cli,
-                        round_num=max(1, rd - 1),
-                        max_bookmarks=int(eff_cfg.researcher.scout_max_bookmarks_per_round),
-                        dim=dim,
-                        timeout_seconds=float(eff_cfg.researcher.scout_timeout_seconds),
-                    )
-                    store.set_kv("last_alien_scout_status", {**sc_res, "ran_during_round": rd})
-                except Exception:
-                    pass
-            if want_bg_pm:
-                try:
-                    done_cycs = [c for c in store.list_cycles() if c["status"] == "completed"]
-                    recorded_lids = {ls["lesson_id"] for ls in store.list_research_lessons(limit=200)}
-                    for dc in done_cycs:
-                        if f"lesson_{dc['cycle_id']}" not in recorded_lids:
-                            run_experiment_postmortem(
-                                store, bg_cli, dc["cycle_id"],
+            def _run_local_llm_background_tasks() -> None:
+                bg_cli = client_rev if client_rev is not None else _make_researcher_client()
+                if want_bg_r0_prom and bg_r0_promoter_payload is not None:
+                    try:
+                        pl_r0 = bg_r0_promoter_payload
+                        cands_r0 = pl_r0["r0_cands_for_ai"]
+                        by_cid_r0 = pl_r0["r0_by_cid"]
+                        max_p0 = int(pl_r0["max_prom"])
+                        ai_p_res: dict[str, Any] = {"status": "skipped", "promote_ids": [], "tokens": 0}
+                        p_ids: list[str] = []
+                        try:
+                            ai_p_res = run_r0_scout_promoter(
+                                bg_cli, cands_r0[:12], max_promote=max_p0,
                                 timeout_seconds=float(eff_cfg.researcher.scout_timeout_seconds),
                             )
-                            break  # At most 1 post-mortem per round to stay crisp
-                except Exception:
-                    pass
-            if want_bg_rev:
-                run_research_cycle(
-                    store, eff_cfg, bg_cli,
-                    cycle_index=int(round_review_plan["cycle_index"]), source_version="auto",
-                    steps=eff_steps, batch_size=eff_bs, eval_n=eval_n,
-                    seeds=eff_cfg.default_seeds, target_dim=dim, split=split,
-                    device_str=device_str, include_exposure=False,
-                    stop_after_stage="critiqued",
-                    allow_simulated_devices=allow_simulated_devices,
+                            p_ids = [pid for pid in (ai_p_res.get("promote_ids") or []) if pid in by_cid_r0]
+                        except Exception as exc_pr:
+                            ai_p_res = {"status": "deferred", "promote_ids": [], "error": str(exc_pr)[:160], "tokens": 0}
+                        if not p_ids and cands_r0:
+                            for cc0 in cands_r0:
+                                if cc0["candidate_id"] in by_cid_r0:
+                                    p_ids.append(cc0["candidate_id"])
+                                if len(p_ids) >= min(1, max_p0):
+                                    break
+                        next_prom_list = []
+                        for pid in p_ids[:max_p0]:
+                            bp0 = by_cid_r0[pid][0]
+                            next_prom_list.append({
+                                "graph": bp0["graph"].to_dict(),
+                                "host_id": str(bp0.get("host_id") or "r0_promoted"),
+                                "strategy": "r0_deepseek_promoted" if pid in (ai_p_res.get("promote_ids") or []) else "r0_top_promoted",
+                            })
+                        store.set_kv("pending_r0_promoted_graphs", next_prom_list)
+                        store.set_kv("last_r0_funnel_status", {
+                            "round": int(pl_r0["round"]),
+                            "enqueued": int(pl_r0["enqueued"]),
+                            "stable": len(cands_r0),
+                            "promoted_ids": p_ids[:max_p0],
+                            "n_promoted": len(next_prom_list),
+                            "promoter_status": str(ai_p_res.get("status") or ""),
+                            "promoter_tokens": int(ai_p_res.get("tokens", 0) or 0),
+                            "pipelined": True,
+                            "elapsed_s": round(time.monotonic() - float(pl_r0["t_r0_start"]), 2),
+                        })
+                    except Exception:
+                        pass
+                if want_bg_scout:
+                    try:
+                        sc_res = run_alien_mechanism_scout(
+                            store,
+                            bg_cli,
+                            round_num=max(1, rd - 1),
+                            max_bookmarks=int(eff_cfg.researcher.scout_max_bookmarks_per_round),
+                            dim=dim,
+                            timeout_seconds=float(eff_cfg.researcher.scout_timeout_seconds),
+                        )
+                        store.set_kv("last_alien_scout_status", {**sc_res, "ran_during_round": rd})
+                    except Exception:
+                        pass
+                if want_bg_pm:
+                    try:
+                        done_cycs = [c for c in store.list_cycles() if c["status"] == "completed"]
+                        recorded_lids = {ls["lesson_id"] for ls in store.list_research_lessons(limit=200)}
+                        for dc in done_cycs:
+                            if f"lesson_{dc['cycle_id']}" not in recorded_lids:
+                                run_experiment_postmortem(
+                                    store, bg_cli, dc["cycle_id"],
+                                    timeout_seconds=float(eff_cfg.researcher.scout_timeout_seconds),
+                                )
+                                break  # At most 1 post-mortem per round to stay crisp
+                    except Exception:
+                        pass
+                if want_bg_rev:
+                    run_research_cycle(
+                        store, eff_cfg, bg_cli,
+                        cycle_index=int(round_review_plan["cycle_index"]), source_version="auto",
+                        steps=eff_steps, batch_size=eff_bs, eval_n=eval_n,
+                        seeds=eff_cfg.default_seeds, target_dim=dim, split=split,
+                        device_str=device_str, include_exposure=False,
+                        stop_after_stage="critiqued",
+                        allow_simulated_devices=allow_simulated_devices,
+                    )
+
+            if want_bg_rev or want_bg_scout or want_bg_pm or want_bg_r0_prom:
+                with ThreadPoolExecutor(max_workers=1) as rev_ex:
+                    rev_fut = rev_ex.submit(_run_local_llm_background_tasks)
+                    pool_res = pool.drain_pending(kinds=("train_eval",))
+                    _ = rev_fut.result()
+            else:
+                pool_res = pool.drain_pending(kinds=("train_eval",))
+
+            # 5) Reconcile terminal status of ALL enqueued jobs in this round before completing review or advancing watermark!
+            rd_jobs = store.list_jobs(batch_id=f"explore_r{rd:03d}")
+            rd_by_id = {j["job_id"]: j for j in rd_jobs}
+            nonterminal_ids = [
+                jid for jid in enqueued_ids
+                if jid not in rd_by_id or rd_by_id[jid]["status"] not in ("completed", "failed", "cancelled")
+            ]
+            if nonterminal_ids:
+                if store.is_paused() or store.is_draining():
+                    blocked_round = rd
+                    unreconciled_jobs_info = [
+                        {
+                            "job_id": jid,
+                            "status": rd_by_id[jid]["status"] if jid in rd_by_id else "missing",
+                            "worker_id": rd_by_id[jid]["worker_id"] if jid in rd_by_id else "",
+                            "lease_expires_epoch": rd_by_id[jid]["lease_expires_epoch"] if jid in rd_by_id else 0.0,
+                        }
+                        for jid in nonterminal_ids
+                    ]
+                    break
+                raise RuntimeError(
+                    f"Round {rd} batch reconciliation failed: {len(nonterminal_ids)}/{len(enqueued_ids)} jobs remained nonterminal "
+                    f"({nonterminal_ids[:4]}); worker_failures={pool_res.get('worker_failures', [])}"
                 )
 
-        if want_bg_rev or want_bg_scout or want_bg_pm:
-            with ThreadPoolExecutor(max_workers=1) as rev_ex:
-                rev_fut = rev_ex.submit(_run_local_llm_background_tasks)
-                pool_res = pool.drain_pending(kinds=("train_eval",))
-                _ = rev_fut.result()
-        else:
-            pool_res = pool.drain_pending(kinds=("train_eval",))
+            # 5b) Finalize any packed AI trials whose 4 matched jobs just completed inside this wave!
+            if bool(pack_ai_trials):
+                _finalize_completed_ai_cycles(rd)
 
-        # 5) Reconcile terminal status of ALL enqueued jobs in this round before completing review or advancing watermark!
-        rd_jobs = store.list_jobs(batch_id=f"explore_r{rd:03d}")
-        rd_by_id = {j["job_id"]: j for j in rd_jobs}
-        nonterminal_ids = [
-            jid for jid in enqueued_ids
-            if jid not in rd_by_id or rd_by_id[jid]["status"] not in ("completed", "failed", "cancelled")
-        ]
-        if nonterminal_ids:
-            if store.is_paused() or store.is_draining():
-                blocked_round = rd
-                unreconciled_jobs_info = [
-                    {
-                        "job_id": jid,
-                        "status": rd_by_id[jid]["status"] if jid in rd_by_id else "missing",
-                        "worker_id": rd_by_id[jid]["worker_id"] if jid in rd_by_id else "",
-                        "lease_expires_epoch": rd_by_id[jid]["lease_expires_epoch"] if jid in rd_by_id else 0.0,
-                    }
-                    for jid in nonterminal_ids
-                ]
-                break
-            raise RuntimeError(
-                f"Round {rd} batch reconciliation failed: {len(nonterminal_ids)}/{len(enqueued_ids)} jobs remained nonterminal "
-                f"({nonterminal_ids[:4]}); worker_failures={pool_res.get('worker_failures', [])}"
-            )
+            # 6) Optional checkpoint-based solo finalist re-timing (`c=1`, budgeted & settled in ledger!)
+            solo_retimed_ids = _enqueue_and_run_solo_retime(rd, rd_jobs)
 
-        # 6) Optional checkpoint-based solo finalist re-timing (`c=1`, budgeted & settled in ledger!)
-        solo_retimed_ids = _enqueue_and_run_solo_retime(rd, rd_jobs)
+            # 7) Complete (or consume) this round's exact review plan + atomically commit review_state & watermark!
+            ai_cycle_status = _service_and_commit_round_watermark(rd, round_review_plan, client_override=client_rev)
 
-        # 7) Complete (or consume) this round's exact review plan + atomically commit review_state & watermark!
-        ai_cycle_status = _service_and_commit_round_watermark(rd, round_review_plan, client_override=client_rev)
+            completed_rounds.append({
+                "round": rd,
+                "enqueued": len(enqueued_ids),
+                "completed_jobs": sum(1 for jid in enqueued_ids if jid in rd_by_id and rd_by_id[jid]["status"] == "completed"),
+                "failed_jobs": sum(1 for jid in enqueued_ids if jid in rd_by_id and rd_by_id[jid]["status"] == "failed"),
+                "worker_slots": len(pool.slots),
+                "pool_mode": pool_res.get("mode", "none"),
+                "worker_failures": list(pool_res.get("worker_failures") or []),
+                "ai_cycle_status": ai_cycle_status,
+                "solo_retimed": solo_retimed_ids,
+            })
+            rd += 1
+            rounds_run += 1
 
-        completed_rounds.append({
-            "round": rd,
-            "enqueued": len(enqueued_ids),
-            "completed_jobs": sum(1 for jid in enqueued_ids if jid in rd_by_id and rd_by_id[jid]["status"] == "completed"),
-            "failed_jobs": sum(1 for jid in enqueued_ids if jid in rd_by_id and rd_by_id[jid]["status"] == "failed"),
-            "worker_slots": len(pool.slots),
-            "pool_mode": pool_res.get("mode", "none"),
-            "worker_failures": list(pool_res.get("worker_failures") or []),
-            "ai_cycle_status": ai_cycle_status,
-            "solo_retimed": solo_retimed_ids,
-        })
-        rd += 1
-        rounds_run += 1
+        # On finite bounded runs with `pack_ai_trials=True`, flush any remaining packed AI trial cleanly before exiting!
+        if bool(pack_ai_trials) and (not unbounded) and (not (store.is_paused() or store.is_draining())):
+            rem_ai = [
+                c for c in store.list_nonterminal_cycles()
+                if c["status"] == "running_trial"
+            ]
+            if rem_ai:
+                pool.drain_pending(kinds=("train_eval",))
+                _finalize_completed_ai_cycles(max(1, rd - 1))
+
+    finally:
+        mut_stop_ev.set()
+        if mut_thread is not None:
+            mut_thread.join(timeout=5.0)
+        pool.close()
 
     journal_txt = render_research_journal(store)
     eff_cfg.journal_path().write_text(journal_txt, encoding="utf-8")

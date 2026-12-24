@@ -3881,6 +3881,292 @@ class EverEvoTests(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_25_v97_persistent_pool_masked_mutator_packed_ai_and_workspace_seeding(self) -> None:
+        """v9.7 regressions for Persistent GPU Wave Pool, Masked Oddball DeepSeek Mutator,
+        Parameter Ceiling (`max_nodes=48, max_params=2M`), Packed AI Trials, Pipelined R0 & `seed-from-workspace`:
+
+          1) `_format_genome_equations` renders `[access_disabled]` and `[qiv=...]` tags; `ResearchToolbox`
+             emits `research_cadence_guidance` after 2 consecutive completed `request_ablation` cycles.
+          2) `build_masked_oddball_pantry` strictly anonymizes parent IDs (`Organism_A..`) with zero identity
+             leakage; `run_masked_oddball_mutator` validates `add_node_branch`, `swap_ops_and_rewire`,
+             `insert_validated_blueprint`, and `graft_two_parents` through `verify_graph_v1` + CPU smoke check,
+             while rejecting conventional GRU clones.
+          3) `MultiDeviceWorkerPool(persistent_workers=True)` spawns 4 persistent per-GPU processes across
+             multiple `drain_pending` calls (zero respawn!) and stops cleanly on `pool.close()`.
+          4) `run_continuous_campaign` with `waves_per_round=2, pack_ai_trials=True, pipeline_r0_promoter=True,
+             enable_deepseek_mutator=True` packs AI trials, injects `deepseek_mutator` proposals, and renders
+             `ds_mut` / `DeepSeek Mutator:` on Mission Control.
+          5) `seed_workspace_from_prior` transfers validated blueprints, confirmed Vault entries, and diverse
+             confirmed `Sd>=2` elites to a fresh `max_nodes=48, max_params=2M` workspace cleanly.
+        """
+        from dataclasses import replace as dc_replace
+        import subprocess
+        from unittest.mock import patch
+        from ever_evo import executor as ex
+        from ever_evo.config import CampaignPolicy, EverEvoConfig, HARDWARE_PRESETS
+        from ever_evo.evolution import sample_primitive_scratch_graph
+        from ever_evo.graph_ir import (
+            BlueprintSpec,
+            PortSpec,
+            apply_query_state_ablation,
+            make_internal_register_recurrent_host,
+        )
+        from ever_evo.orchestrator import run_continuous_campaign, seed_initial_library, seed_workspace_from_prior
+        from ever_evo.researcher import (
+            ResearchToolbox,
+            _format_genome_equations,
+            build_masked_oddball_pantry,
+            run_masked_oddball_mutator,
+        )
+        from ever_evo.scheduler import MultiDeviceWorkerPool
+        import dashboard_ever_evo as dash
+
+        td = Path(tempfile.mkdtemp(prefix="ever_evo_v97_"))
+        try:
+            # 1) Equation ablation tags + ablation-alternation guidance
+            g_dis = make_internal_register_recurrent_host("evo8_d17194ce_internal_reg", dim=64, access_disabled=True)
+            g_qiv = apply_query_state_ablation(make_internal_register_recurrent_host("hilbert_internal_reg", dim=64), "zero_query_state")
+            self.assertTrue(any("access_disabled" in ln for ln in _format_genome_equations(g_dis.to_dict())))
+            self.assertTrue(any("qiv=zero_query_state" in ln for ln in _format_genome_equations(g_qiv.to_dict())))
+
+            st_a = EverEvoStore(td / "ws_a" / "ever_evo_offline_demo.sqlite", journal_mode="offline_demo")
+            seed_initial_library(st_a, dim=64)
+            for ci in (1, 2):
+                st_a.create_or_get_cycle(
+                    cycle_id=f"cycle_{ci:03d}", idempotency_key=f"k_{ci}", cycle_index=ci,
+                    model_id="m", prompt_version="v2", evidence_snapshot={},
+                )
+                st_a.update_cycle(f"cycle_{ci:03d}", status="completed", proposal={"action": "request_ablation"})
+            pkt_a = ResearchToolbox(st_a).build_compact_evidence_packet(source_version="auto", include_exposure=False)
+            self.assertIn("research_cadence_guidance", pkt_a)
+            self.assertIn("propose_blueprint", pkt_a["research_cadence_guidance"])
+
+            # 2) Masked Oddball Pantry + ALL 4 surgical edit kinds + CPU smoke check + anti-GRU-clone guard
+            g_gru = make_internal_register_recurrent_host("gru_internal_reg", dim=64)
+            g_hil = make_internal_register_recurrent_host("hilbert_internal_reg", dim=64)
+            g_al = sample_primitive_scratch_graph(random.Random(97), dim=64, arm_label="primitive_scratch")
+            # Register a custom validated blueprint (like bp_einstein_lag2_abs_gated_memory_v1!)
+            bp_val = BlueprintSpec(
+                blueprint_id="bp_test_cos_gate_v1", version=1, name="Cos Gate", kind="subgraph",
+                input_ports=[PortSpec("x", 64, "activation")], output_ports=[PortSpec("y", 64, "activation")],
+                shape_rules={"preserve_dim": True}, delay_semantics={"max_delay": 1},
+                init_policy="zeros", permitted_mutations=["rewire"],
+                constituent_graph={
+                    "entry_nodes": [0], "exit_node": 1,
+                    "nodes": [{"dim": 64, "op": "cos", "bound": "rmsnorm", "init_mode": "zeros"},
+                              {"dim": 64, "op": "tanh", "bound": "none", "init_mode": "zeros"}],
+                    "edges": [{"src": 0, "dst": 1, "delay": 0, "etype": "linear", "port": 0}],
+                },
+                parentage={"source_arch_ids": [], "parent_blueprints": [], "weights_inherited": False},
+                evidence_ids=[], cost={"parameters": 4096}, validation_status="validated",
+            )
+            st_a.register_blueprint(
+                blueprint_id=bp_val.blueprint_id, version=1, canonical_hash=bp_val.canonical_hash,
+                name=bp_val.name, kind="subgraph", status="validated", spec=bp_val.to_dict(),
+                decision_key="reg_bp_test_cos_gate_v1", reason="test validated bp", evidence_ids=[],
+            )
+            for tag, g_obj, q_v, h2_v, st_f in (
+                ("gru_seed", g_gru, 0.42, 0.55, 512),
+                ("hil_odd", g_hil, 0.37, 0.72, 256),
+                ("al_vault", g_al, 0.36, 0.68, 128),
+            ):
+                for sd in (6101, 6102):
+                    st_a.record_experiment({
+                        "row_key": f"ever_evo:ee:{tag}:s{sd}:smoke", "exp_id": f"ee:{tag}_s{sd}",
+                        "source_version": "ever_evo", "arch_id": f"EE_{g_obj.canonical_hash[:12]}",
+                        "canonical_hash": g_obj.canonical_hash, "split": "smoke",
+                        "is_sealed_holdout": False, "is_fixture": False, "rung": 2, "seed": sd,
+                        "stable": True, "quarantined": False, "abort_reason": "",
+                        "origin": f"campaign_r1:{tag}", "stage": "evolution", "gen": 1,
+                        "anatomy_class": tag, "host_id": tag, "mode": tag,
+                        "parent_ids": [], "root_founders": [f"founder_{tag}"],
+                        "genome": g_obj.to_dict(),
+                        "protocol": {"eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION, "split": "smoke", "steps": 60, "batch_size": 32, "eval_n": 8},
+                        "metrics": {
+                            "quality_q": q_v, "evo8_legacy_overall": 0.30, "knowledge_mean": 0.55,
+                            "world_swap_probe": {"both_correct_frac": 0.88},
+                            "hop2_cf_probe": {"hop1_only_cf": {"both_correct_frac": 0.62}, "hop2_only_cf": {"both_correct_frac": h2_v}},
+                            "reg_telemetry": {"bytes_read_per_tok": 8000.0, "pre_answer_bytes_per_pos": 6000.0},
+                        },
+                        "cost": {"parameters": 180_000, "total_state_floats": st_f, "tokens_per_second": 50_000.0},
+                    })
+            st_a.upsert_vault_entry(
+                exp_id="ee:al_vault_s6101",
+                arch_id=f"EE_{g_al.canonical_hash[:12]}",
+                canonical_hash=g_al.canonical_hash,
+                host_id="al_vault",
+                round_num=1,
+                novelty_category="tiny_state",
+                alien_property="compact alien scratch",
+                scout_model_id="test",
+                status="confirmed",
+            )
+
+            pantry = build_masked_oddball_pantry(st_a, random.Random(11), max_organisms=5, dim=64)
+            self.assertEqual(len(pantry["masked_organisms"]), 3)
+            pantry_json = json.dumps(pantry["masked_organisms"])
+            # Strict masking check: ZERO real IDs, hosts, or origins leaked!
+            for forbidden_tok in ("ee:gru_seed", "ee:hil_odd", "ee:al_vault", "founder_", "campaign_r1"):
+                self.assertNotIn(forbidden_tok, pantry_json)
+            lbl_by_hash = {info["canonical_hash"]: lbl for lbl, info in pantry["unmasked_map"].items()}
+            lbl_hil = lbl_by_hash[g_hil.canonical_hash]
+            lbl_al = lbl_by_hash[g_al.canonical_hash]
+            lbl_gru = lbl_by_hash[g_gru.canonical_hash]
+
+            class _FakeMutClient:
+                model_id = "fake_ds_mut"
+                def chat_json(self, sys_p, payload, **kw):
+                    return {
+                        "proposals": [
+                            {
+                                "rationale": "Add cos+min branch onto masked oddball.",
+                                "edit_kind": "add_node_branch",
+                                "parent_label": lbl_hil,
+                                "new_nodes": [{"op": "cos", "bound": "rmsnorm", "init_mode": "zeros"}],
+                                "new_edges": [
+                                    {"src": 1, "dst": "new_0", "delay": 0, "etype": "linear", "port": 0},
+                                    {"src": "new_0", "dst": "exit", "delay": 0, "etype": "scale", "port": 0},
+                                ],
+                            },
+                            {
+                                "rationale": "Insert validated cos_gate blueprint onto masked vault alien.",
+                                "edit_kind": "insert_validated_blueprint",
+                                "parent_label": lbl_al,
+                                "blueprint_id": "bp_test_cos_gate_v1",
+                                "attach_src": 1,
+                                "attach_dst": "exit",
+                            },
+                            {
+                                "rationale": "Graft alien motif onto hilbert oddball.",
+                                "edit_kind": "graft_two_parents",
+                                "parent_label": lbl_hil,
+                                "donor_label": lbl_al,
+                                "donor_nodes": [1],
+                                "attach_src": 1,
+                                "attach_dst": "exit",
+                            },
+                            {
+                                "rationale": "Conventional GRU clone should be rejected!",
+                                "edit_kind": "add_node_branch",
+                                "parent_label": lbl_gru,
+                                "new_nodes": [{"op": "silu", "bound": "none", "init_mode": "zeros"}],
+                                "new_edges": [
+                                    {"src": 1, "dst": "new_0", "delay": 0, "etype": "linear", "port": 0},
+                                    {"src": "new_0", "dst": "exit", "delay": 0, "etype": "scale", "port": 0},
+                                ],
+                            },
+                        ]
+                    }, {"total_tokens": 900, "model_id": self.model_id}
+
+            pol_v2 = CampaignPolicy(max_nodes=48, max_params=2_000_000)
+            m_res = run_masked_oddball_mutator(st_a, _FakeMutClient(), random.Random(11), policy=pol_v2, dim=64, max_proposals=4)
+            self.assertEqual(m_res["status"], "completed")
+            self.assertEqual(m_res["n_valid"], 3)  # All 3 alien edits pass verify + CPU smoke!
+            self.assertIn("conventional_gru_clone_rejected", m_res["rejected"])
+
+            # 3) Persistent Warm GPU Pool spawns 4 processes ONCE across 2 drain_pending calls & cleans up on close()!
+            hw8 = dc_replace(HARDWARE_PRESETS["h200_4gpu_shared"], concurrent_jobs_per_gpu=8)
+            cfg_p = EverEvoConfig(workspace_dir=str(td / "persist_pool"), journal_mode="offline_demo", hardware=hw8)
+            st_p = EverEvoStore(cfg_p.db_path(), journal_mode="offline_demo")
+            pool_p = MultiDeviceWorkerPool(
+                st_p, cfg_p, device_str="cuda", allow_simulated_devices=True, use_subprocesses=True, persistent_workers=True,
+            )
+            spawn_count = {"n": 0}
+            class _AliveFakeProc:
+                def __init__(self):
+                    self._rc = None
+                def poll(self):
+                    return self._rc
+                def wait(self, timeout=None):
+                    self._rc = 0
+                    return 0
+                def terminate(self):
+                    self._rc = 0
+            def _fake_persist_popen(cmd, env=None, stdout=None, stderr=None, text=True):
+                spawn_count["n"] += 1
+                self.assertIn("run_persistent_gpu_wave_daemon", cmd[2])
+                return _AliveFakeProc()
+
+            with patch.object(subprocess, "Popen", side_effect=_fake_persist_popen), \
+                 patch.object(st_p, "count_runnable_jobs", side_effect=[2, 0, 0, 2, 0, 0]):
+                r1 = pool_p.drain_pending(kinds=("train_eval",))
+                r2 = pool_p.drain_pending(kinds=("train_eval",))
+                self.assertEqual(r1["mode"], "persistent_gpu_wave_pool")
+                self.assertEqual(r2["mode"], "persistent_gpu_wave_pool")
+                self.assertEqual(spawn_count["n"], 4)  # 4 GPU daemons spawned ONCE, reused across both drains!
+                pool_p.close()
+                self.assertEqual(pool_p._persist_procs, [])
+
+            # 4) Seed new `prod_v2` workspace (`max_nodes=48, max_params=2M`) from `st_a`!
+            st_v2 = EverEvoStore(td / "ws_v2" / "ever_evo_offline_demo.sqlite", journal_mode="offline_demo")
+            s_rep = seed_workspace_from_prior(st_a, st_v2, dim=64, top_k_per_family=4, policy=pol_v2)
+            self.assertGreaterEqual(s_rep["blueprints_imported"], 1)
+            self.assertIsNotNone(st_v2.get_blueprint("bp_test_cos_gate_v1", 1))
+            self.assertEqual(s_rep["vault_entries_seeded"], 1)
+            self.assertEqual(s_rep["confirmed_archs_seeded"], 3)
+
+            # 5) Run 2-round campaign with waves_per_round=2, pack_ai_trials=True, pipeline_r0_promoter=True,
+            #    and pre-queued deepseek_mutator proposals -> verify packed AI + ds_mut + dashboard!
+            cfg_c = EverEvoConfig(
+                workspace_dir=str(td / "ws_v2"),
+                journal_mode="offline_demo",
+                campaign=pol_v2,
+                hardware=HARDWARE_PRESETS["cpu_dev"],
+            )
+            st_v2.set_kv("deepseek_mutator_queue", [{
+                "graph": m_res["proposals"][0]["graph"].to_dict(),
+                "host_id": m_res["proposals"][0]["host_id"],
+                "strategy": "deepseek_mutator",
+                "bucket": "exploration",
+            }])
+            st_v2.set_kv("last_deepseek_mutator_status", {"status": "completed", "calls": 1, "total_accepted": 1, "last_n_valid": 1, "queue_depth": 1})
+
+            def _mock_trial_v97(g, **kw):
+                is_r0 = str(kw.get("role", "")).startswith("r0_") or int(kw["steps"]) <= 12
+                return {
+                    "exp_id": kw["exp_id"], "arch_id": f"EE_{g.canonical_hash[:12]}",
+                    "canonical_hash": g.canonical_hash, "role": kw["role"],
+                    "seed": int(kw["seed"]), "stable": True, "abort_reason": "", "seconds": 0.5,
+                    "protocol": {
+                        "eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION,
+                        "split": kw["split"], "arena_mix": kw["arena_mix"],
+                        "steps": int(kw["steps"]), "batch_size": int(kw["batch_size"]),
+                        "eval_n": int(kw["eval_n"]), "seed_offset": int(kw["seed_offset"]),
+                        "stream_hash": f"sh_{kw['seed']}_{kw['steps']}",
+                    },
+                    "metrics": {
+                        "quality_q": 0.40 if not is_r0 else 0.25, "evo8_legacy_overall": 0.35, "knowledge_mean": 0.50,
+                        "init_loss": 3.4, "final_loss": 1.8, "loss_slope": 1.6,
+                        "world_swap_probe": {"both_correct_frac": 0.82, "unchanged_incorrect_flip_rate": 0.05},
+                        "hop2_cf_probe": {"hop1_only_cf": {"both_correct_frac": 0.55}, "hop2_only_cf": {"both_correct_frac": 0.60}},
+                        "reg_telemetry": {"bytes_read_per_tok": 8000.0, "pre_answer_bytes_per_pos": 7500.0},
+                    },
+                    "cost": {"parameters": 200_000, "total_state_floats": 256, "tokens_per_second": 80_000.0, "wave_streams": 8},
+                }
+
+            with patch.object(ex, "run_ever_evo_trial", _mock_trial_v97):
+                c_out = run_continuous_campaign(
+                    st_v2, cfg_c, max_rounds=2, device_str="cpu",
+                    steps=60, batch_size=32, eval_n=8, dim=64, split="smoke",
+                    enable_ai_review=True, force_review_every_round=True,
+                    proposals_per_round=4, confirmations_per_round=0,
+                    r0_screen_per_round=4, r0_screen_steps=10, r0_max_promote_per_round=1,
+                    waves_per_round=2, pack_ai_trials=True, pipeline_r0_promoter=True,
+                    solo_retime_every_rounds=5, enable_deepseek_mutator=True,
+                    deepseek_mutator_interval_s=3600.0, deepseek_mutator_slots_per_wave=1,
+                )
+            self.assertEqual(len(c_out["rounds_completed"]), 2)
+            # Queued deepseek_mutator proposal was consumed and executed!
+            r1_jobs = st_v2.list_jobs(batch_id="explore_r001")
+            self.assertTrue(any(j["payload"]["role"] == "deepseek_mutator" for j in r1_jobs))
+            # Packed AI cycle completed cleanly!
+            self.assertTrue(any(c["status"] in ("completed", "rejected") for c in st_v2.list_cycles()))
+            dash_txt = dash.render_dashboard(Path(cfg_c.workspace_dir), journal_mode="offline_demo", use_color=False)
+            self.assertIn("ds_mut(", dash_txt)
+            self.assertIn("DeepSeek Mutator:", dash_txt)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

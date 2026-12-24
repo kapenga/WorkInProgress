@@ -866,12 +866,14 @@ def render_dashboard(workspace: Path, *, journal_mode: str = "live", use_color: 
                 "unrelated_crossover": "crossover",
                 "component_composition": "comp_comp",
                 "scout_stepping_stone": "scout_ss",
+                "deepseek_mutator": "ds_mut",
+                "r0_deepseek_promoted": "r0_ds",
             }.get(orig_tok, "scout_cfm" if r["origin"].startswith("scout_confirm") else "")
             if s_lbl:
                 by_strat[s_lbl].append(r)
         if by_strat:
             ab_parts = []
-            for sk in ("scratch", "shuf_ctrl", "markov", "struct_mut", "crossover", "scout_ss", "scout_cfm"):
+            for sk in ("scratch", "shuf_ctrl", "markov", "struct_mut", "crossover", "scout_ss", "scout_cfm", "ds_mut", "r0_ds"):
                 grp = by_strat.get(sk)
                 if not grp:
                     continue
@@ -881,6 +883,13 @@ def render_dashboard(workspace: Path, *, journal_mode: str = "live", use_color: 
             lines.append("  Strategy A/B: " + " | ".join(ab_parts[:4]))
             if len(ab_parts) > 4:
                 lines.append("                " + " | ".join(ab_parts[4:]))
+        ds_mut_st = kv.get("last_deepseek_mutator_status") if isinstance(kv.get("last_deepseek_mutator_status"), dict) else None
+        if ds_mut_st:
+            lines.append(
+                f"  DeepSeek Mutator: calls={ds_mut_st.get('calls', 0)} | accepted={ds_mut_st.get('total_accepted', 0)} "
+                f"| queued={ds_mut_st.get('queue_depth', 0)} | last_valid={ds_mut_st.get('last_n_valid', 0)} "
+                f"| status={ds_mut_st.get('status', '-')}"
+            )
 
     # Active in-flight lanes
     leased_jobs = [j for j in jobs if j["status"] == "leased"]

@@ -2260,6 +2260,73 @@ def run_gpu_wave_worker_loop(
     return done_all
 
 
+def run_persistent_gpu_wave_daemon(
+    store: EverEvoStore,
+    cfg: EverEvoConfig,
+    worker_ids: list[str],
+    ctrl_path: Path,
+    *,
+    device_str: str = "cuda:0",
+    physical_gpu_slot: int = 0,
+    poll_interval_s: float = 0.2,
+) -> dict[str, Any]:
+    """Long-lived per-GPU daemon keeping CUDA context + eval caches permanently warm across waves/rounds!
+
+    Reads atomic JSON directives from `ctrl_path`:
+      - `{"cmd": "run", "kinds": [...], "max_jobs_per_lane": N}` -> drains available waves immediately
+      - `{"cmd": "idle"}` -> pauses leasing (e.g. during exclusive `c=1` `retime_solo`)
+      - `{"cmd": "stop"}` -> exits cleanly with zero orphan processes
+    """
+    ctrl_p = Path(ctrl_path)
+    total_done = 0
+    waves_serviced = 0
+    sleep_s = max(0.05, float(poll_interval_s))
+    while True:
+        try:
+            if not ctrl_p.exists():
+                break
+            raw = ctrl_p.read_text(encoding="utf-8").strip()
+            directive = json.loads(raw) if raw else {"cmd": "idle"}
+        except Exception:
+            time.sleep(sleep_s)
+            continue
+
+        cmd = str(directive.get("cmd", "idle"))
+        if cmd == "stop":
+            break
+        if cmd != "run":
+            time.sleep(sleep_s)
+            continue
+
+        kinds_raw = directive.get("kinds") or ["train_eval"]
+        kinds = tuple(str(k) for k in kinds_raw if str(k) != "retime_solo")
+        max_j = max(1, int(directive.get("max_jobs_per_lane", 200)))
+        if (not kinds) or store.is_paused() or store.is_draining():
+            time.sleep(sleep_s)
+            continue
+
+        if store.count_runnable_jobs(kinds=kinds) == 0:
+            time.sleep(sleep_s)
+            continue
+
+        out = run_gpu_wave_worker_loop(
+            store,
+            cfg,
+            worker_ids,
+            device_str=device_str,
+            physical_gpu_slot=physical_gpu_slot,
+            max_jobs_per_lane=max_j,
+            kinds=kinds,
+        )
+        if out:
+            total_done += len(out)
+            waves_serviced += 1
+        else:
+            time.sleep(sleep_s)
+
+    return {"worker_ids": list(worker_ids), "total_done": total_done, "waves_serviced": waves_serviced}
+
+
 _REAL_TRIAL_FN_EXEC = run_ever_evo_trial
 
 

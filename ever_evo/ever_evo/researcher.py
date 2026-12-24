@@ -19,10 +19,14 @@ Key safety & epistemic guarantees (v2):
 from __future__ import annotations
 
 import json
+import random
 import time
 from typing import Any
 import urllib.error
 import urllib.request
+
+import torch
+import torch.nn.functional as F
 
 from ever_evo.config import (
     BudgetPolicy,
@@ -41,6 +45,8 @@ from ever_evo.graph_ir import (
     BlueprintSpec,
     CompiledEverEvoModel,
     EverEvoGraph,
+    GraphEdgeV1,
+    GraphNodeV1,
     PortSpec,
     apply_query_state_ablation,
     blueprint_contains_reg_read,
@@ -756,6 +762,20 @@ class ResearchToolbox:
                 }
                 for ls in lesson_rows
             ]
+        # Soft ablation-alternation guidance: encourage constructive blueprint/transplant proposals
+        # after 2 consecutive ablations (preserves full freedom to ablate if genuinely needed).
+        recent_done_cycs = [c for c in self.store.list_cycles() if c["status"] == "completed"][-2:]
+        if len(recent_done_cycs) >= 2 and all(
+            str((c.get("proposal") or {}).get("action", "")) == "request_ablation"
+            for c in recent_done_cycs
+        ):
+            pkt_out["research_cadence_guidance"] = (
+                "The last 2 completed research cycles were both request_ablation probes. "
+                "Unless an urgent unprobed causal ambiguity blocks progress, prioritize a constructive "
+                "propose_blueprint or cross-host request_experiment (e.g. transplanting a Vaulted alien "
+                "mechanism such as cos/min/einstein/hilbert_delta or reusing a validated blueprint on an "
+                "unrelated host family)!"
+            )
         return pkt_out
 
 
@@ -1617,9 +1637,10 @@ def is_conventional_gru_organism(
     return True
 
 
-def _format_genome_equations(genome: dict[str, Any], *, max_nodes: int = 16) -> list[str]:
+def _format_genome_equations(genome: dict[str, Any], *, max_nodes: int = 24) -> list[str]:
     nodes = genome.get("nodes") or []
     edges = genome.get("edges") or []
+    acc_dis = bool(genome.get("is_access_disabled_control", False) or genome.get("access_disabled_default", False))
     by_dst: dict[int, list[dict[str, Any]]] = {}
     for e in edges:
         by_dst.setdefault(int(e["dst"]), []).append(e)
@@ -1632,8 +1653,18 @@ def _format_genome_equations(genome: dict[str, Any], *, max_nodes: int = 16) -> 
         ]
         op_lbl = str(nd.get("component_id") or "comp") if nd.get("op") == "component" else str(nd.get("op", "?"))
         op_lbl = op_lbl.replace("bp_cell_", "").replace("bp_subgraph_", "").replace("bp_adapter_", "").replace("_v1", "")
-        bnd = f"[{nd.get('bound')}]" if nd.get("bound", "none") != "none" else ""
-        eqs.append(f"h{idx}={op_lbl}({','.join(args)}){bnd}")
+        tags: list[str] = []
+        if nd.get("bound", "none") != "none":
+            tags.append(str(nd.get("bound")))
+        is_reg = (str(nd.get("op", "")) == "reg_read") or ("register_reader" in str(nd.get("component_id") or ""))
+        if is_reg:
+            if acc_dis:
+                tags.append("access_disabled")
+            qiv = str(nd.get("query_state_intervention", "none") or "none")
+            if qiv != "none":
+                tags.append(f"qiv={qiv}")
+        tag_s = f"[{','.join(tags)}]" if tags else ""
+        eqs.append(f"h{idx}={op_lbl}({','.join(args)}){tag_s}")
     return eqs
 
 
@@ -2120,6 +2151,720 @@ def run_r0_scout_promoter(
         "status": "completed",
         "promote_ids": valid_ids,
         "rationale_by_id": {k: str(rationale.get(k, ""))[:240] for k in valid_ids},
+        "tokens": int((usage or {}).get("total_tokens", 0) or 0),
+        "model_id": str((usage or {}).get("model_id") or getattr(client, "model_id", "") or "local_deepseek"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Masked Oddball DeepSeek Mutator / Graph Architect (v9.7 -- Free Local GPUs 0-3!)
+# ---------------------------------------------------------------------------
+MASKED_MUTATOR_OPS_V1: tuple[str, ...] = tuple(
+    op for op in EXECUTABLE_PRIMITIVE_OPS_V1 if op not in ("vreg_read", "reg_read")
+)
+
+MASKED_MUTATOR_SCHEMA_V1: dict[str, Any] = {
+    "required_keys": ["proposals"],
+    "max_proposals": 2,
+    "proposal_item_format": {
+        "rationale": "1 concise mechanistic sentence explaining the hypothesis behind this alien mutation/graft",
+        "edit_kind": "add_node_branch | swap_ops_and_rewire | insert_validated_blueprint | graft_two_parents | full_graph",
+        "parent_label": "Exact masked label from masked_organisms (e.g. 'Organism_A')",
+        "donor_label": "(only for graft_two_parents) second masked label (e.g. 'Organism_B')",
+        "blueprint_id": "(only for insert_validated_blueprint) exact blueprint_id from validated_blueprints",
+        "attach_src": "(for insert_validated_blueprint / graft_two_parents) integer node index in parent (0..N-2)",
+        "attach_dst": "(for insert_validated_blueprint / graft_two_parents) integer node index in parent (1..N-1) or 'exit'",
+        "new_nodes": "(for add_node_branch) list of 1..3 dicts: {'op': allowed_op, 'bound': allowed_bound, 'init_mode': allowed_init}",
+        "new_edges": "(for add_node_branch / swap_ops_and_rewire) list of {'src': int|'new_0', 'dst': int|'new_0'|'exit', 'delay': 0..4, 'etype': allowed_etype, 'port': 0..2}",
+        "op_swaps": "(for swap_ops_and_rewire) list of 1..2 dicts: {'node_idx': int(1..N-2, NOT reg_read), 'op': allowed_op, 'bound': allowed_bound}",
+        "donor_nodes": "(for graft_two_parents) list of 1..3 hidden node indices in donor (excluding 0, exit, reg_read)",
+        "nodes": "(only for full_graph) list of 5..12 dicts including node 0 (linear/input), 1 reg_read node, and final exit node",
+        "edges": "(only for full_graph) list of {'src': int, 'dst': int, 'delay': 0..4, 'etype': allowed_etype, 'port': 0..2} with >=1 recurrent cycle (delay>=1) and live path to reg_read & exit",
+    },
+    "allowed_ops": list(MASKED_MUTATOR_OPS_V1),
+    "allowed_bounds": list(NODE_BOUNDS_V8),
+    "allowed_etypes": list(EDGE_TYPES_V8),
+    "allowed_init_modes": list(INIT_MODES_V8),
+}
+
+MASKED_MUTATOR_SYSTEM_PROMPT = (
+    "You are an exploratory Alien Neural Architect for NM Labs Ever_Evo.\n"
+    "You are shown a FRESH, ANONYMIZED pantry of 3-5 diverse organisms (Organism_A..E) drawn from the "
+    "Alien Mechanism Vault and under-explored non-conventional specialists, PLUS validated library blueprints.\n"
+    "Parent names, origins, and leaderboard ranks are intentionally MASKED so you reason purely from equations and metrics.\n"
+    "Propose 1-2 targeted, unconventional mutations or cross-organism grafts that combine complementary strengths "
+    "(e.g., high 2-hop CF + high Q, tiny state + cos/min/einstein/complex_mul/hilbert_delta, or low PreB selective skipping).\n"
+    "STRICT STRUCTURAL RULES:\n"
+    "  1. Keep zero-delay (delay=0) edges strictly acyclic (if src >= dst on existing nodes, use delay>=1!).\n"
+    "  2. NEVER replace or delete the reg_read node, node 0, or the final exit node.\n"
+    "  3. Respect op arity: unary/symmetric ops use port=0; binary ops (sub, mul, div_safe, bilinear) accept ports 0..1; "
+    "3-port ops (gated_add, convex_lerp, state_query_gate) accept ports 0..2.\n"
+    "  4. Prefer 'add_node_branch', 'swap_ops_and_rewire', 'insert_validated_blueprint', or 'graft_two_parents' for clean "
+    "high-validity surgical edits; use 'full_graph' only for compact 5-10 node fresh circuits.\n"
+    "  5. Do NOT simply recreate a vanilla GRU clone; explore unusual math ops, phase/cos/min/complex_mul/einstein gates, "
+    "selective skip routing, or validated blueprint transplants.\n"
+    "Return ONLY valid JSON matching masked_mutator_schema."
+)
+
+_CPU_SMOKE_WS_CACHE: Any = None
+
+
+def _cpu_smoke_check_graph(graph: EverEvoGraph) -> tuple[bool, str]:
+    """Ultra-fast (<0.05s) CPU 1-step forward + backward finiteness gate before spending ANY GPU time!"""
+    global _CPU_SMOKE_WS_CACHE
+    try:
+        if _CPU_SMOKE_WS_CACHE is None:
+            from evo_v9_worlds import generate_synthetic_world
+            from evo_v10_worlds import _pack_single_world_compact
+            _CPU_SMOKE_WS_CACHE = _pack_single_world_compact(generate_synthetic_world(97), 97).to_device(torch.device("cpu"))
+        net = CompiledEverEvoModel(graph, seed=101).train()
+        toks = torch.randint(0, 64, (2, 4), dtype=torch.long)
+        wids = torch.tensor([0, -1], dtype=torch.long)
+        logits = net.forward_logits(toks, world_store=_CPU_SMOKE_WS_CACHE, world_ids=wids, force_fp32=True)
+        if not bool(torch.isfinite(logits).all().item()):
+            return False, "cpu_smoke_nonfinite_logits"
+        loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), toks.reshape(-1))
+        if not bool(torch.isfinite(loss).item()):
+            return False, "cpu_smoke_nonfinite_loss"
+        loss.backward()
+        has_fin_grad = False
+        for p in net.parameters():
+            if p.grad is not None:
+                if not bool(torch.isfinite(p.grad).all().item()):
+                    return False, "cpu_smoke_nonfinite_grad"
+                if float(p.grad.abs().max().item()) > 0.0:
+                    has_fin_grad = True
+        if not has_fin_grad:
+            return False, "cpu_smoke_zero_grad"
+        return True, "ok"
+    except Exception as exc:
+        return False, f"cpu_smoke_error:{type(exc).__name__}:{str(exc)[:120]}"
+
+
+def build_masked_oddball_pantry(
+    store: EverEvoStore,
+    rng: random.Random,
+    *,
+    max_organisms: int = 5,
+    dim: int | None = None,
+) -> dict[str, Any]:
+    """Assemble a fresh, ANONYMIZED pantry of Vault aliens + non-GRU oddballs + validated blueprints.
+
+    Strictly hides `exp_id`, `arch_id`, `origin`, `host_id`, `strategy`, and `root_founders` from the LLM
+    so DeepSeek reasons purely from mathematical equations and score vectors without leaderboard/GRU bias!
+    """
+    from ever_evo.config import extract_hop2_cf_scores
+
+    rows = store.query_experiments(
+        source_version="ever_evo",
+        rung=2,
+        stable_only=True,
+        include_fixtures=False,
+        include_sealed_holdouts=False,
+        include_quarantined=False,
+    )
+    by_h: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        g = r.get("genome") or {}
+        if not g.get("nodes"):
+            continue
+        if dim is not None and int(g["nodes"][0].get("dim", 0) or 0) != int(dim):
+            continue
+        by_h.setdefault(str(r["canonical_hash"]), []).append(r)
+
+    agg_by_h: dict[str, dict[str, Any]] = {}
+    for ch, grp in by_h.items():
+        by_sd = {int(x["seed"]): x for x in grp}
+        vals = list(by_sd.values())
+        rep = vals[-1]
+        g = rep["genome"]
+        qs = [float((x.get("metrics") or {}).get("quality_q", 0.0) or 0.0) for x in vals]
+        legs = [float((x.get("metrics") or {}).get("evo8_legacy_overall", 0.0) or 0.0) for x in vals]
+        knows = [float((x.get("metrics") or {}).get("knowledge_mean", 0.0) or 0.0) for x in vals]
+        sws = [float(((x.get("metrics") or {}).get("world_swap_probe") or {}).get("both_correct_frac", 0.0) or 0.0) for x in vals]
+        pre_bs = [
+            float(((x.get("metrics") or {}).get("reg_telemetry") or {})["pre_answer_bytes_per_pos"])
+            for x in vals
+            if ((x.get("metrics") or {}).get("reg_telemetry") or {}).get("pre_answer_bytes_per_pos") is not None
+        ]
+        btoks = [float(((x.get("metrics") or {}).get("reg_telemetry") or {}).get("bytes_read_per_tok", 8832.0) or 8832.0) for x in vals]
+        h1s, h2s = [], []
+        for x in vals:
+            ex_h = extract_hop2_cf_scores((x.get("metrics") or {}).get("hop2_cf_probe"))
+            if ex_h["valid"] and ex_h["hop1_cf_both"] is not None:
+                h1s.append(float(ex_h["hop1_cf_both"]))
+            if ex_h["valid"] and ex_h["hop2_cf_both"] is not None:
+                h2s.append(float(ex_h["hop2_cf_both"]))
+        c0 = rep.get("cost") or {}
+        st_f = int(c0.get("total_state_floats", 0) or 0)
+        bt_m = sum(btoks) / len(btoks)
+        agg_by_h[ch] = {
+            "canonical_hash": ch,
+            "arch_id": str(rep.get("arch_id") or f"EE_{ch[:12]}"),
+            "host_id": str(rep.get("host_id") or "deepseek_mutator"),
+            "root_founders": list(rep.get("root_founders") or []),
+            "genome": g,
+            "n_seeds": len(vals),
+            "q": round(sum(qs) / len(qs), 4),
+            "leg": round(sum(legs) / len(legs), 4),
+            "know": round(sum(knows) / len(knows), 4),
+            "swap": round(sum(sws) / len(sws), 4),
+            "h1cf": round(sum(h1s) / len(h1s), 4) if h1s else 0.0,
+            "h2cf": round(sum(h2s) / len(h2s), 4) if h2s else 0.0,
+            "pre_b": round(sum(pre_bs) / len(pre_bs), 1) if pre_bs else round(bt_m, 1),
+            "bytes_per_tok": round(bt_m, 1),
+            "parameters": int(c0.get("parameters", 0) or 0),
+            "state_floats": st_f,
+            "is_conv_gru": is_conventional_gru_organism(g, state_floats=st_f, bytes_per_tok=bt_m),
+        }
+
+    if not agg_by_h:
+        return {"masked_organisms": [], "unmasked_map": {}, "validated_blueprints": []}
+
+    chosen_hashes: list[str] = []
+    seen: set[str] = set()
+
+    def _pick_from(pool_list: list[dict[str, Any]], k: int) -> None:
+        uniq: dict[str, dict[str, Any]] = {}
+        for x in pool_list:
+            ch_x = str(x["canonical_hash"])
+            if ch_x not in seen and ch_x not in uniq:
+                uniq[ch_x] = x
+        cands = list(uniq.values())
+        if not cands:
+            return
+        rng.shuffle(cands)
+        for item in cands[:k]:
+            chosen_hashes.append(item["canonical_hash"])
+            seen.add(item["canonical_hash"])
+
+    # 1) Up to 2 random organisms from the Alien Mechanism Vault!
+    vault_rows = store.list_vault_entries(limit=60)
+    vault_pool = [agg_by_h[v["canonical_hash"]] for v in vault_rows if v["canonical_hash"] in agg_by_h]
+    _pick_from(vault_pool, 2)
+
+    # 2) Up to 2 random non-GRU oddball specialists (high 2-hop, tiny state, selective skip, or top non-GRU Q)!
+    non_gru_all = [x for x in agg_by_h.values() if not x["is_conv_gru"]]
+    oddball_pool: list[dict[str, Any]] = []
+    oddball_pool.extend(sorted(non_gru_all, key=lambda x: x["h2cf"], reverse=True)[:12])
+    oddball_pool.extend(sorted([x for x in non_gru_all if 0 < x["state_floats"] <= 256], key=lambda x: x["q"], reverse=True)[:10])
+    oddball_pool.extend(sorted([x for x in non_gru_all if 0 < x["pre_b"] < 6500.0 and x["swap"] >= 0.4], key=lambda x: x["q"], reverse=True)[:10])
+    oddball_pool.extend(sorted(non_gru_all, key=lambda x: x["q"], reverse=True)[:10])
+    _pick_from(oddball_pool, 2)
+
+    # 3) Fill remaining slots up to max_organisms with diverse random picks from all measured organisms!
+    if len(chosen_hashes) < max_organisms:
+        _pick_from(list(agg_by_h.values()), max_organisms - len(chosen_hashes))
+
+    rng.shuffle(chosen_hashes)
+    labels = [f"Organism_{chr(ord('A') + i)}" for i in range(len(chosen_hashes))]
+    masked_organisms: list[dict[str, Any]] = []
+    unmasked_map: dict[str, dict[str, Any]] = {}
+    for lbl, ch in zip(labels, chosen_hashes):
+        it = agg_by_h[ch]
+        g = it["genome"]
+        masked_organisms.append({
+            "label": lbl,
+            "n_nodes": len(g.get("nodes") or []),
+            "n_edges": len(g.get("edges") or []),
+            "parameters": it["parameters"],
+            "state_floats": it["state_floats"],
+            "n_seeds": it["n_seeds"],
+            "metrics": {
+                "Q": it["q"],
+                "Leg": it["leg"],
+                "Know": it["know"],
+                "Swap": it["swap"],
+                "H1CF": it["h1cf"],
+                "H2CF": it["h2cf"],
+                "PreB": it["pre_b"],
+            },
+            "equations": _format_genome_equations(g, max_nodes=24),
+        })
+        unmasked_map[lbl] = it
+
+    val_bps: list[dict[str, Any]] = []
+    for bp in store.list_blueprints(include_fixtures=False):
+        if bp["status"] in ("validated", "established"):
+            sp = bp["spec"] or {}
+            if bp["kind"] in ("subgraph", "cell"):
+                val_bps.append({
+                    "blueprint_id": bp["blueprint_id"],
+                    "version": int(bp["version"]),
+                    "kind": bp["kind"],
+                    "status": bp["status"],
+                    "name": bp["name"],
+                })
+
+    return {
+        "masked_organisms": masked_organisms,
+        "unmasked_map": unmasked_map,
+        "validated_blueprints": val_bps[:16],
+    }
+
+
+def _resolve_node_ref(ref: Any, new_offset: int, n_new: int, exit_idx: int) -> int | None:
+    if isinstance(ref, str):
+        s = ref.strip().lower()
+        if s == "exit":
+            return int(exit_idx)
+        if s.startswith("new_"):
+            try:
+                k = int(s.split("_", 1)[1])
+                if 0 <= k < n_new:
+                    return int(new_offset + k)
+            except (ValueError, IndexError):
+                return None
+        try:
+            ref = int(s)
+        except ValueError:
+            return None
+    if isinstance(ref, int) and not isinstance(ref, bool):
+        return int(ref)
+    return None
+
+
+def _sanitize_edge_port(op: str, port: int) -> int:
+    p = max(0, int(port))
+    if op in ("gated_add", "convex_lerp", "state_query_gate"):
+        return min(2, p)
+    if op in ("sub", "mul", "div_safe", "bilinear"):
+        return min(1, p)
+    return 0
+
+
+def apply_masked_mutator_spec(
+    spec: dict[str, Any],
+    unmasked_map: dict[str, dict[str, Any]],
+    store: EverEvoStore,
+    *,
+    dim: int,
+    policy: CampaignPolicy,
+) -> tuple[EverEvoGraph | None, str, list[str], str]:
+    """Deterministically execute a masked LLM edit/graft/synthesis spec into a validated `EverEvoGraph`.
+
+    Returns `(graph_or_none, host_id, masked_parent_labels, error_or_ok)`.
+    """
+    if not isinstance(spec, dict):
+        return None, "", [], "spec_not_dict"
+    ek = str(spec.get("edit_kind") or "").strip()
+    p_lbl = str(spec.get("parent_label") or "").strip()
+
+    if ek == "full_graph":
+        raw_nodes = spec.get("nodes")
+        raw_edges = spec.get("edges")
+        if not isinstance(raw_nodes, list) or not isinstance(raw_edges, list) or len(raw_nodes) < 4:
+            return None, "", [], "full_graph_invalid_nodes_edges"
+        nodes: list[GraphNodeV1] = []
+        raw_slice = raw_nodes[: int(policy.max_nodes)]
+        for idx, rn in enumerate(raw_slice):
+            if not isinstance(rn, dict):
+                return None, "", [], "full_graph_bad_node"
+            op = str(rn.get("op", "tanh"))
+            if idx == 0:
+                op = "input"
+            elif idx == len(raw_slice) - 1:
+                op = "output"
+            elif op not in EXECUTABLE_PRIMITIVE_OPS_V1 or op == "vreg_read":
+                return None, "", [], f"full_graph_bad_op:{op}"
+            bnd = str(rn.get("bound", "none"))
+            if bnd not in NODE_BOUNDS_V8:
+                bnd = "none"
+            im = str(rn.get("init_mode", "zeros"))
+            if im not in INIT_MODES_V8:
+                im = "zeros"
+            nodes.append(GraphNodeV1(dim=int(dim), op=op, bound=bnd, init_mode=im))
+        edges: list[GraphEdgeV1] = []
+        N_fg = len(nodes)
+        for re_d in raw_edges:
+            if not isinstance(re_d, dict):
+                continue
+            src = _resolve_node_ref(re_d.get("src"), 0, 0, N_fg - 1)
+            dst = _resolve_node_ref(re_d.get("dst"), 0, 0, N_fg - 1)
+            if src is None or dst is None or not (0 <= src < N_fg and 1 <= dst < N_fg):
+                continue
+            dly = max(0, min(4, int(re_d.get("delay", 0) or 0)))
+            if dly == 0 and src >= dst:
+                dly = 1
+            et = str(re_d.get("etype", "linear"))
+            if et not in EDGE_TYPES_V8:
+                et = "linear"
+            port = _sanitize_edge_port(nodes[dst].op, int(re_d.get("port", 0) or 0))
+            edges.append(GraphEdgeV1(src=src, dst=dst, delay=dly, etype=et, port=port))
+        cand_g = EverEvoGraph(
+            name="ds_mut_full_graph",
+            nodes=tuple(nodes),
+            edges=tuple(edges),
+            parent_ids=(),
+            root_founders=("deepseek_mutator",),
+            metadata={"origin": "deepseek_mutator", "edit_kind": ek},
+        )
+        vr = verify_graph_v1(cand_g, policy)
+        if not vr["valid"]:
+            return None, "", [], f"verify_failed:{vr['errors'][:2]}"
+        return cand_g, "deepseek_mutator", [], "ok"
+
+    if p_lbl not in unmasked_map:
+        return None, "", [], f"unknown_parent_label:{p_lbl}"
+    p_info = unmasked_map[p_lbl]
+    parent_g = EverEvoGraph.from_dict(p_info["genome"])
+    p_nodes = list(parent_g.nodes)
+    p_edges = list(parent_g.edges)
+    old_N = len(p_nodes)
+    old_exit = old_N - 1
+    p_founders = tuple(p_info.get("root_founders") or (p_info["arch_id"],))
+    p_host = str(p_info.get("host_id") or "deepseek_mutator")
+
+    if ek == "insert_validated_blueprint":
+        bp_id = str(spec.get("blueprint_id") or "").strip()
+        bp_row = store.get_blueprint(bp_id, int(spec.get("blueprint_version", 1) or 1))
+        if bp_row is None or bp_row["status"] not in ("validated", "established"):
+            return None, "", [p_lbl], f"invalid_or_unvalidated_bp:{bp_id}"
+        bp_spec = BlueprintSpec.from_dict(bp_row["spec"])
+        a_src = _resolve_node_ref(spec.get("attach_src", 1), 0, 0, old_exit)
+        a_dst = _resolve_node_ref(spec.get("attach_dst", old_exit), 0, 0, old_exit)
+        if a_src is None or a_dst is None or not (0 <= a_src < old_exit and 1 <= a_dst <= old_exit):
+            a_src, a_dst = min(1, old_exit - 1), old_exit
+        try:
+            cand_g = insert_component(parent_g, bp_spec, attach_src=a_src, attach_dst=a_dst)
+            cand_g = EverEvoGraph(
+                name=f"ds_mut_bp_{bp_id[:18]}",
+                nodes=cand_g.nodes,
+                edges=cand_g.edges,
+                is_access_disabled_control=cand_g.is_access_disabled_control,
+                parent_ids=(p_info["arch_id"],),
+                root_founders=p_founders,
+                metadata={"origin": "deepseek_mutator", "edit_kind": ek, "blueprint_id": bp_id},
+            )
+        except Exception as exc:
+            return None, "", [p_lbl], f"insert_bp_err:{exc}"
+        vr = verify_graph_v1(cand_g, policy)
+        if not vr["valid"]:
+            return None, "", [p_lbl], f"verify_failed:{vr['errors'][:2]}"
+        return cand_g, p_host, [p_lbl], "ok"
+
+    if ek == "swap_ops_and_rewire":
+        swaps = spec.get("op_swaps") or []
+        if not isinstance(swaps, list):
+            swaps = []
+        changed = False
+        for sw in swaps[:3]:
+            if not isinstance(sw, dict):
+                continue
+            ni = sw.get("node_idx")
+            if not isinstance(ni, int) or isinstance(ni, bool) or not (1 <= ni < old_exit):
+                continue
+            if p_nodes[ni].op in ("reg_read", "vreg_read", "component"):
+                continue
+            new_op = str(sw.get("op", p_nodes[ni].op))
+            if new_op not in MASKED_MUTATOR_OPS_V1:
+                continue
+            new_bnd = str(sw.get("bound", p_nodes[ni].bound))
+            if new_bnd not in NODE_BOUNDS_V8:
+                new_bnd = p_nodes[ni].bound
+            p_nodes[ni] = GraphNodeV1(
+                dim=p_nodes[ni].dim, op=new_op, bound=new_bnd, init_mode=p_nodes[ni].init_mode,
+            )
+            # Sanitize existing incoming edge ports for the swapped node
+            p_edges = [
+                GraphEdgeV1(e.src, e.dst, e.delay, e.etype, _sanitize_edge_port(new_op, e.port)) if e.dst == ni else e
+                for e in p_edges
+            ]
+            changed = True
+        for ne in (spec.get("new_edges") or [])[:4]:
+            if not isinstance(ne, dict):
+                continue
+            src = _resolve_node_ref(ne.get("src"), 0, 0, old_exit)
+            dst = _resolve_node_ref(ne.get("dst"), 0, 0, old_exit)
+            if src is None or dst is None or not (0 <= src < old_N and 1 <= dst < old_N):
+                continue
+            dly = max(0, min(4, int(ne.get("delay", 0) or 0)))
+            if dly == 0 and src >= dst:
+                dly = 1
+            et = str(ne.get("etype", "linear"))
+            if et not in EDGE_TYPES_V8:
+                et = "linear"
+            port = _sanitize_edge_port(p_nodes[dst].op, int(ne.get("port", 0) or 0))
+            p_edges.append(GraphEdgeV1(src=src, dst=dst, delay=dly, etype=et, port=port))
+            changed = True
+        if not changed:
+            return None, "", [p_lbl], "swap_no_valid_change"
+        cand_g = EverEvoGraph(
+            name="ds_mut_swap_rewire",
+            nodes=tuple(p_nodes),
+            edges=tuple(p_edges),
+            is_access_disabled_control=parent_g.is_access_disabled_control,
+            parent_ids=(p_info["arch_id"],),
+            root_founders=p_founders,
+            metadata={"origin": "deepseek_mutator", "edit_kind": ek},
+        )
+        vr = verify_graph_v1(cand_g, policy)
+        if not vr["valid"]:
+            return None, "", [p_lbl], f"verify_failed:{vr['errors'][:2]}"
+        return cand_g, p_host, [p_lbl], "ok"
+
+    if ek == "add_node_branch":
+        raw_new = spec.get("new_nodes") or []
+        if not isinstance(raw_new, list) or not raw_new:
+            return None, "", [p_lbl], "add_node_branch_missing_new_nodes"
+        added: list[GraphNodeV1] = []
+        for rn in raw_new[:3]:
+            if not isinstance(rn, dict):
+                continue
+            op = str(rn.get("op", "tanh"))
+            if op not in MASKED_MUTATOR_OPS_V1:
+                return None, "", [p_lbl], f"add_node_bad_op:{op}"
+            bnd = str(rn.get("bound", "none"))
+            if bnd not in NODE_BOUNDS_V8:
+                bnd = "none"
+            im = str(rn.get("init_mode", "zeros"))
+            if im not in INIT_MODES_V8:
+                im = "zeros"
+            added.append(GraphNodeV1(dim=int(dim), op=op, bound=bnd, init_mode=im))
+        if not added:
+            return None, "", [p_lbl], "add_node_empty"
+        # Insert new nodes immediately BEFORE the exit node so existing indices `0..old_exit-1` are unchanged,
+        # and remap `old_exit` -> `new_exit` automatically!
+        new_offset = old_exit
+        n_add = len(added)
+        new_exit = old_exit + n_add
+        out_nodes = p_nodes[:old_exit] + added + [p_nodes[old_exit]]
+        def _remap_old(idx_v: int) -> int:
+            return new_exit if idx_v == old_exit else idx_v
+        out_edges = [
+            GraphEdgeV1(_remap_old(e.src), _remap_old(e.dst), e.delay, e.etype, e.port)
+            for e in p_edges
+        ]
+        for ne in (spec.get("new_edges") or [])[:8]:
+            if not isinstance(ne, dict):
+                continue
+            src = _resolve_node_ref(ne.get("src"), new_offset, n_add, new_exit)
+            dst = _resolve_node_ref(ne.get("dst"), new_offset, n_add, new_exit)
+            if src is None or dst is None:
+                continue
+            if isinstance(ne.get("src"), int) and src == old_exit:
+                src = new_exit
+            if isinstance(ne.get("dst"), int) and dst == old_exit:
+                dst = new_exit
+            if not (0 <= src < len(out_nodes) and 1 <= dst < len(out_nodes)):
+                continue
+            dly = max(0, min(4, int(ne.get("delay", 0) or 0)))
+            if dly == 0 and src >= dst:
+                dly = 1
+            et = str(ne.get("etype", "linear"))
+            if et not in EDGE_TYPES_V8:
+                et = "linear"
+            port = _sanitize_edge_port(out_nodes[dst].op, int(ne.get("port", 0) or 0))
+            out_edges.append(GraphEdgeV1(src=src, dst=dst, delay=dly, etype=et, port=port))
+        # Ensure every added node has at least 1 incoming edge and the last added node reaches exit/target!
+        for k in range(n_add):
+            nid = new_offset + k
+            if not any(e.dst == nid for e in out_edges):
+                in_src = (nid - 1) if k > 0 else min(1, old_exit - 1)
+                out_edges.append(GraphEdgeV1(src=in_src, dst=nid, delay=0, etype="linear", port=0))
+            if not any(e.src == nid for e in out_edges):
+                out_dst = (nid + 1) if (k + 1 < n_add) else new_exit
+                out_edges.append(GraphEdgeV1(src=nid, dst=out_dst, delay=0, etype="scale", port=0))
+        cand_g = EverEvoGraph(
+            name="ds_mut_add_branch",
+            nodes=tuple(out_nodes),
+            edges=tuple(out_edges),
+            is_access_disabled_control=parent_g.is_access_disabled_control,
+            parent_ids=(p_info["arch_id"],),
+            root_founders=p_founders,
+            metadata={"origin": "deepseek_mutator", "edit_kind": ek},
+        )
+        vr = verify_graph_v1(cand_g, policy)
+        if not vr["valid"]:
+            return None, "", [p_lbl], f"verify_failed:{vr['errors'][:2]}"
+        return cand_g, p_host, [p_lbl], "ok"
+
+    if ek == "graft_two_parents":
+        d_lbl = str(spec.get("donor_label") or "").strip()
+        if d_lbl not in unmasked_map or d_lbl == p_lbl:
+            return None, "", [p_lbl], f"invalid_donor_label:{d_lbl}"
+        d_info = unmasked_map[d_lbl]
+        donor_g = EverEvoGraph.from_dict(d_info["genome"])
+        d_nodes_req = spec.get("donor_nodes") or []
+        if not isinstance(d_nodes_req, list):
+            d_nodes_req = []
+        valid_d_idxs = [
+            int(i) for i in d_nodes_req
+            if isinstance(i, int) and not isinstance(i, bool)
+            and 1 <= i < len(donor_g.nodes) - 1
+            and donor_g.nodes[i].op not in ("reg_read", "vreg_read")
+        ]
+        # Auto-pick 1-2 interesting non-reg_read donor hidden nodes if LLM omitted valid indices
+        if not valid_d_idxs:
+            valid_d_idxs = [
+                i for i in range(1, len(donor_g.nodes) - 1)
+                if donor_g.nodes[i].op not in ("reg_read", "vreg_read")
+            ][:2]
+        valid_d_idxs = sorted(set(valid_d_idxs))[:3]
+        if not valid_d_idxs:
+            return None, "", [p_lbl, d_lbl], "graft_no_donor_nodes"
+        added_d = [
+            GraphNodeV1(
+                dim=int(dim),
+                op=donor_g.nodes[i].op,
+                bound=donor_g.nodes[i].bound,
+                init_mode=donor_g.nodes[i].init_mode,
+                component_id=donor_g.nodes[i].component_id,
+                component_version=donor_g.nodes[i].component_version,
+                component_spec=donor_g.nodes[i].component_spec,
+            )
+            for i in valid_d_idxs
+        ]
+        new_offset = old_exit
+        n_add = len(added_d)
+        new_exit = old_exit + n_add
+        out_nodes = p_nodes[:old_exit] + added_d + [p_nodes[old_exit]]
+        def _rm(iv: int) -> int:
+            return new_exit if iv == old_exit else iv
+        out_edges = [GraphEdgeV1(_rm(e.src), _rm(e.dst), e.delay, e.etype, e.port) for e in p_edges]
+        d_map = {orig_i: new_offset + k for k, orig_i in enumerate(valid_d_idxs)}
+        # Preserve internal edges between grafted donor nodes
+        for de in donor_g.edges:
+            if de.src in d_map and de.dst in d_map:
+                s_m, t_m = d_map[de.src], d_map[de.dst]
+                dly = de.delay if (de.delay > 0 or s_m < t_m) else 1
+                out_edges.append(GraphEdgeV1(s_m, t_m, dly, de.etype, _sanitize_edge_port(out_nodes[t_m].op, de.port)))
+        a_src = _resolve_node_ref(spec.get("attach_src", 1), 0, 0, new_exit)
+        a_dst = _resolve_node_ref(spec.get("attach_dst", "exit"), 0, 0, new_exit)
+        if a_src is None or not (0 <= a_src < old_exit):
+            a_src = min(1, old_exit - 1)
+        if a_dst is None or not (1 <= a_dst <= new_exit):
+            a_dst = new_exit
+        if a_dst == old_exit:
+            a_dst = new_exit
+        # Wire graft entry from attach_src and graft exit to attach_dst
+        entry_g = new_offset
+        exit_g = new_offset + n_add - 1
+        out_edges.append(GraphEdgeV1(a_src, entry_g, 0, "linear", 0))
+        if n_add >= 2:
+            for k in range(n_add):
+                nid = new_offset + k
+                if not any(e.dst == nid for e in out_edges):
+                    out_edges.append(GraphEdgeV1(nid - 1, nid, 0, "linear", 0))
+        out_dly = 0 if exit_g < a_dst else 1
+        out_edges.append(GraphEdgeV1(exit_g, a_dst, out_dly, "scale", _sanitize_edge_port(out_nodes[a_dst].op, 0)))
+        comb_founders = tuple(sorted(set(p_founders) | set(d_info.get("root_founders") or (d_info["arch_id"],))))
+        cand_g = EverEvoGraph(
+            name="ds_mut_graft",
+            nodes=tuple(out_nodes),
+            edges=tuple(out_edges),
+            is_access_disabled_control=parent_g.is_access_disabled_control,
+            parent_ids=(p_info["arch_id"], d_info["arch_id"]),
+            root_founders=comb_founders,
+            metadata={"origin": "deepseek_mutator", "edit_kind": ek},
+        )
+        vr = verify_graph_v1(cand_g, policy)
+        if not vr["valid"]:
+            return None, "", [p_lbl, d_lbl], f"verify_failed:{vr['errors'][:2]}"
+        return cand_g, p_host, [p_lbl, d_lbl], "ok"
+
+    return None, "", [p_lbl], f"unsupported_edit_kind:{ek}"
+
+
+def run_masked_oddball_mutator(
+    store: EverEvoStore,
+    client: Any,
+    rng: random.Random,
+    *,
+    policy: CampaignPolicy,
+    dim: int = 128,
+    max_proposals: int = 2,
+    avoid_hashes: set[str] | None = None,
+    timeout_seconds: float | None = 60.0,
+) -> dict[str, Any]:
+    """Run one fresh-context Masked Oddball DeepSeek Mutator pass on local GPUs 0-3!
+
+    Guarantees:
+      - Anonymizes all parents (`Organism_A..E`) drawn from Alien Vault + non-GRU oddballs.
+      - Runs 4-stage deterministic gate BEFORE returning any proposal:
+        (1) edit reconstruction -> (2) `verify_graph_v1` (incl. `max_params`, `max_nodes`, `max_state_floats`) ->
+        (3) dedup + anti-conventional-GRU clone guard -> (4) <0.05s CPU forward/backward finite smoke check!
+      - 100% non-blocking on endpoint outage (returns `proposals=[]` cleanly).
+    """
+    pantry = build_masked_oddball_pantry(store, rng, max_organisms=5, dim=dim)
+    if not pantry["masked_organisms"]:
+        return {"status": "skipped_empty_pantry", "proposals": [], "tokens": 0, "rejected": []}
+
+    payload = {
+        "masked_mutator_schema": {**MASKED_MUTATOR_SCHEMA_V1, "max_proposals": int(max_proposals)},
+        "target_dim": int(dim),
+        "limits": {
+            "max_nodes": int(policy.max_nodes),
+            "max_params": int(policy.max_params),
+            "max_state_floats": int(policy.max_state_floats),
+        },
+        "masked_organisms": pantry["masked_organisms"],
+        "validated_blueprints": pantry["validated_blueprints"],
+    }
+    try:
+        if isinstance(client, LiveDeepSeekClient):
+            resp, usage = client.chat_json(MASKED_MUTATOR_SYSTEM_PROMPT, payload, max_tokens=3072, timeout=timeout_seconds)
+        else:
+            resp, usage = client.chat_json(MASKED_MUTATOR_SYSTEM_PROMPT, payload, max_tokens=3072)
+    except (EndpointUnavailableError, MalformedResearcherResponseError, Exception) as exc:
+        return {
+            "status": "deferred",
+            "proposals": [],
+            "tokens": 0,
+            "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+            "rejected": [],
+        }
+
+    raw_props = resp.get("proposals") if isinstance(resp, dict) else []
+    if not isinstance(raw_props, list):
+        raw_props = []
+
+    seen_hashes = set(avoid_hashes or set()) | {
+        str(r["canonical_hash"])
+        for r in store.query_experiments(source_version="ever_evo", stable_only=False, include_fixtures=False, include_sealed_holdouts=False)
+    }
+    accepted: list[dict[str, Any]] = []
+    rejected: list[str] = []
+    for sp in raw_props[: max(4, int(max_proposals) * 2)]:
+        if len(accepted) >= int(max_proposals):
+            break
+        cand_g, host_id, p_lbls, err = apply_masked_mutator_spec(
+            sp, pantry["unmasked_map"], store, dim=dim, policy=policy,
+        )
+        if cand_g is None:
+            rejected.append(err)
+            continue
+        ch = cand_g.canonical_hash
+        if ch in seen_hashes:
+            rejected.append(f"duplicate_hash:{ch[:10]}")
+            continue
+        g_dict = cand_g.to_dict()
+        # Reject trivial conventional GRU-only clones unless introducing an unconventional op or validated blueprint!
+        if is_conventional_gru_organism(g_dict, state_floats=0, bytes_per_tok=None) and str(sp.get("edit_kind")) != "insert_validated_blueprint":
+            rejected.append("conventional_gru_clone_rejected")
+            continue
+        ok_cpu, cpu_msg = _cpu_smoke_check_graph(cand_g)
+        if not ok_cpu:
+            rejected.append(cpu_msg)
+            continue
+        seen_hashes.add(ch)
+        accepted.append({
+            "graph": cand_g,
+            "host_id": host_id or "deepseek_mutator",
+            "strategy": "deepseek_mutator",
+            "bucket": "exploration",
+            "edit_kind": str(sp.get("edit_kind") or ""),
+            "rationale": str(sp.get("rationale") or "")[:240],
+            "masked_parents": p_lbls,
+        })
+
+    return {
+        "status": "completed",
+        "proposals": accepted,
+        "n_raw": len(raw_props),
+        "n_valid": len(accepted),
+        "rejected": rejected,
+        "pantry_size": len(pantry["masked_organisms"]),
         "tokens": int((usage or {}).get("total_tokens", 0) or 0),
         "model_id": str((usage or {}).get("model_id") or getattr(client, "model_id", "") or "local_deepseek"),
     }

@@ -153,6 +153,7 @@ class MultiDeviceWorkerPool:
         device_str: str = "cpu",
         allow_simulated_devices: bool = False,
         use_subprocesses: bool | None = None,
+        persistent_workers: bool = False,
     ):
         self.store = store
         self.cfg = cfg
@@ -170,6 +171,243 @@ class MultiDeviceWorkerPool:
             )
         else:
             self.use_subprocesses = bool(use_subprocesses) and (not trial_is_mocked)
+        self.persistent_workers = (
+            bool(persistent_workers)
+            and self.use_subprocesses
+            and str(device_str).startswith("cuda")
+            and any(sl.physical_gpu_slot >= 0 for sl in self.slots)
+            and os.environ.get("EVER_EVO_DISABLE_PERSISTENT_GPU_POOL", "0") != "1"
+            and os.environ.get("EVER_EVO_DISABLE_INPROCESS_WAVE", "0") != "1"
+        )
+        self._persist_dir: Path | None = None
+        self._persist_ctrl: Path | None = None
+        self._persist_procs: list[dict[str, Any]] = []
+
+    def _write_persist_ctrl(self, directive: dict[str, Any]) -> None:
+        if self._persist_ctrl is None:
+            return
+        tmp = self._persist_ctrl.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(directive), encoding="utf-8")
+        tmp.replace(self._persist_ctrl)
+
+    def _group_slots_by_gpu(self, slots: list[WorkerSlotSpec]) -> list[list[WorkerSlotSpec]]:
+        gpu_groups: dict[int, list[WorkerSlotSpec]] = {}
+        gpu_order: list[int] = []
+        ungrouped: list[list[WorkerSlotSpec]] = []
+        for sl in slots:
+            if sl.physical_gpu_slot >= 0 and sl.device_str.startswith("cuda"):
+                if sl.physical_gpu_slot not in gpu_groups:
+                    gpu_groups[sl.physical_gpu_slot] = []
+                    gpu_order.append(sl.physical_gpu_slot)
+                gpu_groups[sl.physical_gpu_slot].append(sl)
+            else:
+                ungrouped.append([sl])
+        return ungrouped + [gpu_groups[g_id] for g_id in gpu_order]
+
+    def _ensure_persistent_workers_started(self) -> None:
+        if not self.persistent_workers:
+            return
+        if self._persist_dir is None:
+            self._persist_dir = Path(tempfile.mkdtemp(prefix="ever_evo_pwave_"))
+            self._persist_ctrl = self._persist_dir / "ctrl.json"
+            self._write_persist_ctrl({"cmd": "idle"})
+        pkg_root = str(Path(__file__).resolve().parent.parent)
+        cfg_json = json.dumps(self.cfg.to_dict())
+        daemon_script = "\n".join([
+            "import json, sys",
+            "from pathlib import Path",
+            f"sys.path.insert(0, {pkg_root!r})",
+            "from ever_evo.config import EverEvoConfig",
+            "from ever_evo.db import EverEvoStore",
+            "from ever_evo.executor import run_persistent_gpu_wave_daemon",
+            "args = json.loads(sys.argv[1])",
+            "cfg = EverEvoConfig.from_dict(args['cfg'])",
+            "st = EverEvoStore(Path(args['db_path']), journal_mode=args['journal_mode'])",
+            "out = run_persistent_gpu_wave_daemon(st, cfg, args['worker_ids'], Path(args['ctrl_path']), device_str=args['local_device'], physical_gpu_slot=args['phys_slot'])",
+            "print(json.dumps(out))",
+        ])
+
+        groups = self._group_slots_by_gpu(self.slots)
+        existing_by_key = {tuple(sl.worker_id for sl in e["slots"]): e for e in self._persist_procs}
+        next_entries: list[dict[str, Any]] = []
+        for idx, grp in enumerate(groups):
+            key = tuple(sl.worker_id for sl in grp)
+            old = existing_by_key.get(key)
+            if old is not None and old["proc"].poll() is None:
+                next_entries.append(old)
+                continue
+            if old is not None:
+                for sl in grp:
+                    self.store.reclaim_worker_leases(sl.worker_id, f"persistent_worker_exit_rc_{old['proc'].poll()}")
+                for fk in ("out_f", "err_f"):
+                    try:
+                        old[fk].close()
+                    except Exception:
+                        pass
+            rep = grp[0]
+            env = dict(os.environ)
+            if rep.physical_gpu_slot >= 0:
+                env["CUDA_VISIBLE_DEVICES"] = str(rep.physical_gpu_slot)
+                local_dev = "cuda:0"
+            else:
+                local_dev = rep.device_str
+            payload = json.dumps({
+                "cfg": json.loads(cfg_json),
+                "db_path": str(self.store.db_path),
+                "journal_mode": self.store.journal_mode,
+                "worker_ids": [sl.worker_id for sl in grp],
+                "ctrl_path": str(self._persist_ctrl),
+                "local_device": local_dev,
+                "phys_slot": rep.physical_gpu_slot,
+            })
+            out_p = self._persist_dir / f"p{idx}_{int(time.time()*1000)}.out.log"
+            err_p = self._persist_dir / f"p{idx}_{int(time.time()*1000)}.err.log"
+            out_f = open(out_p, "w", encoding="utf-8")
+            err_f = open(err_p, "w", encoding="utf-8")
+            p = subprocess.Popen(
+                [sys.executable, "-c", daemon_script, payload],
+                env=env,
+                stdout=out_f,
+                stderr=err_f,
+                text=True,
+            )
+            next_entries.append({
+                "slots": grp,
+                "proc": p,
+                "out_p": out_p,
+                "err_p": err_p,
+                "out_f": out_f,
+                "err_f": err_f,
+                "is_wave_group": len(grp) > 1,
+            })
+        self._persist_procs = next_entries
+
+    def _drain_persistent_pool(
+        self,
+        *,
+        max_jobs_per_worker: int,
+        kinds: tuple[str, ...],
+        worker_timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        self._ensure_persistent_workers_started()
+        eff_timeout = float(worker_timeout_seconds) if worker_timeout_seconds is not None else max(180.0, float(self.cfg.lease_ttl_seconds) * 2.0)
+        self._write_persist_ctrl({
+            "cmd": "run",
+            "kinds": list(kinds),
+            "max_jobs_per_lane": int(max_jobs_per_worker),
+            "epoch": time.time(),
+        })
+        failures: list[dict[str, Any]] = []
+        respawns = 0
+        try:
+            while True:
+                # Reclaim dead persistent GPU workers immediately and respawn once if jobs remain!
+                for entry in self._persist_procs:
+                    if entry.get("dead_handled"):
+                        continue
+                    rc = entry["proc"].poll()
+                    if rc is not None:
+                        entry["dead_handled"] = True
+                        recl: list[str] = []
+                        for sl in entry["slots"]:
+                            recl.extend(self.store.reclaim_worker_leases(sl.worker_id, f"persistent_gpu_exit_rc_{rc}"))
+                        err_s = ""
+                        try:
+                            entry["err_f"].flush()
+                            err_s = entry["err_p"].read_text(encoding="utf-8", errors="replace").strip()[-300:]
+                        except Exception:
+                            pass
+                        for sl in entry["slots"]:
+                            failures.append({
+                                "worker_id": sl.worker_id,
+                                "physical_gpu_slot": sl.physical_gpu_slot,
+                                "returncode": int(rc),
+                                "reclaimed_jobs": list(recl),
+                                "stderr": err_s,
+                            })
+                if any(e["proc"].poll() is not None for e in self._persist_procs):
+                    if respawns < 2 and self.store.count_runnable_jobs(kinds=kinds) > 0:
+                        respawns += 1
+                        self._ensure_persistent_workers_started()
+                    elif all(e["proc"].poll() is not None for e in self._persist_procs):
+                        break
+
+                if self.store.is_paused() or self.store.is_draining():
+                    break
+                n_run = self.store.count_runnable_jobs(kinds=kinds)
+                # Also check active leased jobs of `kinds` so we don't return while a wave is mid-flight!
+                active_leased = [
+                    j for j in self.store.list_jobs()
+                    if j["status"] == "leased" and j["kind"] in kinds
+                ]
+                if n_run == 0 and not active_leased:
+                    break
+                if (time.monotonic() - t0) > eff_timeout:
+                    for entry in self._persist_procs:
+                        try:
+                            entry["proc"].terminate()
+                            entry["proc"].wait(timeout=2.0)
+                        except Exception:
+                            try:
+                                entry["proc"].kill()
+                            except Exception:
+                                pass
+                        for sl in entry["slots"]:
+                            self.store.reclaim_worker_leases(sl.worker_id, f"persistent_pool_timeout_{eff_timeout:.1f}s")
+                            failures.append({"worker_id": sl.worker_id, "returncode": -9, "stderr": "persistent_pool_timeout"})
+                    break
+                time.sleep(0.15)
+        finally:
+            self._write_persist_ctrl({"cmd": "idle"})
+
+        rem = self.store.count_runnable_jobs(kinds=kinds)
+        if failures and rem > 0 and not (self.store.is_paused() or self.store.is_draining()):
+            err_msgs = "; ".join(f"{f['worker_id']}(rc={f['returncode']}): {f.get('stderr', '')[:120]}" for f in failures[:4])
+            raise RuntimeError(f"Persistent GPU wave pool failed ({len(failures)} lane failure(s), {rem} runnable remaining): {err_msgs}")
+
+        return {
+            "mode": "persistent_gpu_wave_pool",
+            "worker_slots": len(self.slots),
+            "persistent_gpu_processes": len(self._persist_procs),
+            "worker_failures": failures,
+            "elapsed_s": round(time.monotonic() - t0, 4),
+            "paused_or_draining": bool(self.store.is_paused() or self.store.is_draining()),
+        }
+
+    def close(self) -> None:
+        """Gracefully stop and reap all persistent GPU wave worker processes (zero orphans!)."""
+        if not self._persist_procs and self._persist_dir is None:
+            return
+        try:
+            self._write_persist_ctrl({"cmd": "stop"})
+        except Exception:
+            pass
+        for entry in self._persist_procs:
+            p: subprocess.Popen = entry["proc"]
+            try:
+                if p.poll() is None:
+                    p.wait(timeout=5.0)
+            except Exception:
+                try:
+                    p.terminate()
+                    p.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        p.kill()
+                        p.wait(timeout=1.0)
+                    except Exception:
+                        pass
+            for fk in ("out_f", "err_f"):
+                try:
+                    entry[fk].close()
+                except Exception:
+                    pass
+        self._persist_procs = []
+        if self._persist_dir is not None:
+            shutil.rmtree(self._persist_dir, ignore_errors=True)
+            self._persist_dir = None
+            self._persist_ctrl = None
 
     def _run_thread_worker(
         self,
@@ -402,6 +640,13 @@ class MultiDeviceWorkerPool:
         if self.store.count_runnable_jobs(kinds=kinds) == 0:
             return {"mode": "skipped_empty", "n_processed": 0, "results": [], "worker_slots": len(self.slots), "worker_failures": [], "elapsed_s": 0.0, "paused_or_draining": False}
 
+        if self.persistent_workers and ("retime_solo" not in kinds):
+            return self._drain_persistent_pool(
+                max_jobs_per_worker=max_jobs_per_worker,
+                kinds=kinds,
+                worker_timeout_seconds=worker_timeout_seconds,
+            )
+
         if self.use_subprocesses:
             kw_sub: dict[str, Any] = {"max_jobs_per_worker": max_jobs_per_worker, "kinds": kinds}
             if worker_timeout_seconds is not None:
@@ -466,6 +711,8 @@ class MultiDeviceWorkerPool:
             return {"mode": "skipped_empty", "n_processed": 0, "results": [], "worker_failures": []}
         if self.store.count_runnable_jobs(kinds=("retime_solo",)) == 0:
             return {"mode": "skipped_empty", "n_processed": 0, "results": [], "worker_failures": []}
+        if self.persistent_workers:
+            self._write_persist_ctrl({"cmd": "idle"})
         solo_slot = self.slots[0]
         if self.use_subprocesses:
             kw_sub: dict[str, Any] = {"max_jobs_per_worker": max_jobs, "kinds": ("retime_solo",)}

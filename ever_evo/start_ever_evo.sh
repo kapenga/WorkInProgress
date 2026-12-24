@@ -56,6 +56,15 @@ ENABLE_POSTMORTEM="${ENABLE_POSTMORTEM:-1}"
 R0_SCREEN_PER_ROUND="${R0_SCREEN_PER_ROUND:-0}"
 R0_SCREEN_STEPS="${R0_SCREEN_STEPS:-250}"
 R0_MAX_PROMOTE="${R0_MAX_PROMOTE:-2}"
+MAX_NODES="${MAX_NODES:-24}"
+MAX_PARAMS="${MAX_PARAMS:-25000000}"
+WAVES_PER_ROUND="${WAVES_PER_ROUND:-1}"
+PACK_AI_TRIALS="${PACK_AI_TRIALS:-1}"
+PIPELINE_R0="${PIPELINE_R0:-1}"
+SOLO_RETIME_EVERY="${SOLO_RETIME_EVERY:-5}"
+ENABLE_DEEPSEEK_MUTATOR="${ENABLE_DEEPSEEK_MUTATOR:-1}"
+DEEPSEEK_MUTATOR_INTERVAL_S="${DEEPSEEK_MUTATOR_INTERVAL_S:-120}"
+DEEPSEEK_MUTATOR_SLOTS_PER_WAVE="${DEEPSEEK_MUTATOR_SLOTS_PER_WAVE:-2}"
 
 if [ "$R_MODE" = "scripted" ]; then
   echo "[ERROR] Refusing scripted researcher mode on live journal workspace!" >&2
@@ -77,6 +86,16 @@ if [ "$ENABLE_POSTMORTEM" = "1" ]; then
 fi
 if [ "${R0_SCREEN_PER_ROUND:-0}" -gt 0 ]; then
   EXTRA_ARGS+=(--r0-screen-per-round "$R0_SCREEN_PER_ROUND" --r0-screen-steps "$R0_SCREEN_STEPS" --r0-max-promote "$R0_MAX_PROMOTE")
+fi
+EXTRA_ARGS+=(--max-nodes "$MAX_NODES" --max-params "$MAX_PARAMS" --waves-per-round "$WAVES_PER_ROUND" --solo-retime-every-rounds "$SOLO_RETIME_EVERY")
+if [ "$PACK_AI_TRIALS" = "1" ]; then
+  EXTRA_ARGS+=(--pack-ai-trials)
+fi
+if [ "$PIPELINE_R0" = "1" ]; then
+  EXTRA_ARGS+=(--pipeline-r0)
+fi
+if [ "$ENABLE_DEEPSEEK_MUTATOR" = "1" ]; then
+  EXTRA_ARGS+=(--enable-deepseek-mutator --deepseek-mutator-interval-s "$DEEPSEEK_MUTATOR_INTERVAL_S" --deepseek-mutator-slots-per-wave "$DEEPSEEK_MUTATOR_SLOTS_PER_WAVE")
 fi
 
 nohup "$PY_BIN" -u scripts/run_ever_evo.py run \

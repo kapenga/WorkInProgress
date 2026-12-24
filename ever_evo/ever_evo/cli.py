@@ -21,7 +21,7 @@ import json
 from pathlib import Path
 import tempfile
 
-from ever_evo.config import BudgetPolicy, EverEvoConfig, HARDWARE_PRESETS, ResearcherConfig, build_eval_protocol_contract
+from ever_evo.config import BudgetPolicy, CampaignPolicy, EverEvoConfig, HARDWARE_PRESETS, ResearcherConfig, build_eval_protocol_contract
 from ever_evo.db import EverEvoStore
 from ever_evo.executor import benchmark_gpu_concurrency
 from ever_evo.feedback_probe import run_d17194ce_feedback_probe
@@ -32,6 +32,7 @@ from ever_evo.orchestrator import (
     run_continuous_campaign,
     run_offline_plumbing_demo,
     seed_initial_library,
+    seed_workspace_from_prior,
     verify_seed_library_dim_compatible,
 )
 from ever_evo.researcher import LiveDeepSeekClient
@@ -53,6 +54,16 @@ def main(argv: list[str] | None = None) -> int:
     p_imp.add_argument("--evo10-dir", type=Path, default=None)
     p_imp.add_argument("--dim", type=int, default=None, help="Optional explicit seed library width (deferred to `run` if omitted)")
     p_imp.add_argument("--journal-mode", choices=("offline_demo", "live"), default="live")
+
+    # 1b. seed-from-workspace
+    p_seed = sub.add_parser("seed-from-workspace", help="Seed a new workspace with validated blueprints, Vault aliens & top diverse elites from a prior workspace")
+    p_seed.add_argument("--src-workspace", type=Path, required=True)
+    p_seed.add_argument("--dst-workspace", type=Path, required=True)
+    p_seed.add_argument("--dim", type=int, default=128)
+    p_seed.add_argument("--top-k-per-family", type=int, default=6)
+    p_seed.add_argument("--max-nodes", type=int, default=48)
+    p_seed.add_argument("--max-params", type=int, default=2_000_000)
+    p_seed.add_argument("--journal-mode", choices=("offline_demo", "live"), default="live")
 
     # 2. mine
     p_mine = sub.add_parser("mine", help="Mine recurring connected subgraphs, ancestry, and confounders")
@@ -115,6 +126,16 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--r0-screen-per-round", type=int, default=0, help="Optional fast Rung-0 multi-stream screening batch per round (0=disabled; e.g. 32 or 64 for high-speed alien screening)")
     p_run.add_argument("--r0-screen-steps", type=int, default=250, help="Training steps for R0 fast screening (default 250)")
     p_run.add_argument("--r0-max-promote", type=int, default=2, help="Max R0 candidates DeepSeek may promote to Full R2 per round")
+    p_run.add_argument("--max-nodes", type=int, default=24, help="CampaignPolicy max_nodes ceiling (default 24; use 48 on new parameter-budgeted workspaces)")
+    p_run.add_argument("--max-params", type=int, default=25_000_000, help="CampaignPolicy max_params ceiling (default 25M; e.g. 2000000 for 2M param cap)")
+    p_run.add_argument("--waves-per-round", type=int, default=1, help="Number of back-to-back GPU waves queued per round (e.g. 2 = 64 R2 jobs/round on 32 lanes)")
+    p_run.add_argument("--pack-ai-trials", action="store_true", help="Pack DeepSeek 4-job AI trials into the next full GPU wave instead of running alone")
+    p_run.add_argument("--pipeline-r0", action="store_true", help="Pipeline DeepSeek R0 promotion asynchronously during R2 GPU waves (zero GPU wait)")
+    p_run.add_argument("--solo-retime-every-rounds", type=int, default=1, help="Run exclusive c=1 solo re-timing every N rounds (default 1; use 5 to reduce GPU idle)")
+    p_run.add_argument("--enable-deepseek-mutator", action="store_true", help="Enable background Masked Oddball DeepSeek Mutator on free GPUs 0-3")
+    p_run.add_argument("--deepseek-mutator-interval-s", type=float, default=120.0, help="Interval in seconds between background DeepSeek oddball mutator calls (default 120s)")
+    p_run.add_argument("--deepseek-mutator-slots-per-wave", type=int, default=2, help="Max DeepSeek mutator proposals injected per 32-lane wave (default 2)")
+    p_run.add_argument("--no-persistent-gpu-workers", action="store_true", help="Disable persistent warm per-GPU wave processes")
     p_run.add_argument("--steps", type=int, default=1800)
     p_run.add_argument("--batch-size", type=int, default=128)
     p_run.add_argument("--eval-n", type=int, default=32)
@@ -150,6 +171,16 @@ def main(argv: list[str] | None = None) -> int:
         r8 = import_evo8_archive(st, args.evo8_dir)
         r10 = import_evo10_dev_archive(st, args.evo10_dir)
         print(json.dumps({"evo8": r8, "evo10": r10}, indent=2))
+        return 0
+
+    if args.cmd == "seed-from-workspace":
+        src_st = _open_store(args.src_workspace, args.journal_mode)
+        dst_st = _open_store(args.dst_workspace, args.journal_mode)
+        pol = CampaignPolicy(max_nodes=int(args.max_nodes), max_params=int(args.max_params))
+        res_s = seed_workspace_from_prior(
+            src_st, dst_st, dim=int(args.dim), top_k_per_family=int(args.top_k_per_family), policy=pol,
+        )
+        print(json.dumps(res_s, indent=2))
         return 0
 
     if args.cmd == "mine":
@@ -228,6 +259,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg = EverEvoConfig(
             workspace_dir=str(args.workspace),
             journal_mode=args.journal_mode,
+            campaign=CampaignPolicy(max_nodes=max(6, int(args.max_nodes)), max_params=max(50_000, int(args.max_params))),
             budget=bpol,
             researcher=ResearcherConfig(
                 mode=args.researcher_mode,
@@ -266,6 +298,14 @@ def main(argv: list[str] | None = None) -> int:
             r0_screen_per_round=max(0, int(args.r0_screen_per_round)),
             r0_screen_steps=max(8, int(args.r0_screen_steps)),
             r0_max_promote_per_round=max(0, int(args.r0_max_promote)),
+            waves_per_round=max(1, int(args.waves_per_round)),
+            pack_ai_trials=bool(args.pack_ai_trials),
+            pipeline_r0_promoter=bool(args.pipeline_r0),
+            solo_retime_every_rounds=max(1, int(args.solo_retime_every_rounds)),
+            enable_deepseek_mutator=bool(args.enable_deepseek_mutator),
+            deepseek_mutator_interval_s=max(10.0, float(args.deepseek_mutator_interval_s)),
+            deepseek_mutator_slots_per_wave=max(1, int(args.deepseek_mutator_slots_per_wave)),
+            persistent_gpu_workers=(not bool(args.no_persistent_gpu_workers)),
         )
         print(json.dumps(res, indent=2))
         return 0
