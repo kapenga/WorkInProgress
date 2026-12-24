@@ -1460,15 +1460,21 @@ class CompiledEverEvoModel(nn.Module):
     state to floating-point precision (`< 1e-5`) before any mutation!
     """
 
-    def __init__(self, graph: EverEvoGraph, *, vocab_size: int = VOCAB_SIZE, seed: int = 42):
+    def __init__(self, graph: EverEvoGraph, *, vocab_size: int = VOCAB_SIZE, seed: int = 42, policy: CampaignPolicy | None = None):
         super().__init__()
         torch.manual_seed(int(seed))
         self.original_graph = graph
         self.expanded_graph = expand_all_components(graph)
-        v_rep = verify_graph_v1(
-            self.expanded_graph,
-            CampaignPolicy(require_feedback_cycle=False, require_reachable_external_read=False),
+        # Compiler checks structural validity (ops, arity, DAG, vreg guard); campaign size budgets (`max_nodes`,
+        # `max_params`, `max_state_floats`) are enforced by `verify_graph_v1(g, cfg.campaign)` unless passed explicitly!
+        compile_pol = policy or CampaignPolicy(
+            require_feedback_cycle=False,
+            require_reachable_external_read=False,
+            max_nodes=256,
+            max_params=1_000_000_000,
+            max_state_floats=65_536,
         )
+        v_rep = verify_graph_v1(self.expanded_graph, compile_pol)
         if not v_rep["valid"]:
             raise ValueError(f"Cannot compile invalid EverEvoGraph: {v_rep['errors']}")
 

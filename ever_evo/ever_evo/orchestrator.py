@@ -1575,7 +1575,7 @@ def run_continuous_campaign(
     eff_max_conf = (
         max(0, int(confirmations_per_round))
         if confirmations_per_round is not None
-        else max(1, min(10, round_target_jobs // 5))
+        else max(1, min(14, round_target_jobs // 5))
     )
     eff_solo_every = max(1, int(solo_retime_every_rounds))
     eff_pipeline_r0 = bool(pipeline_r0_promoter or (eff_waves_per_round >= 2 and int(r0_screen_per_round) > 0))
@@ -1596,7 +1596,7 @@ def run_continuous_campaign(
                     try:
                         with mut_lock:
                             q_now = list(store.get_kv("deepseek_mutator_queue", []) or [])
-                        if len(q_now) < 12:
+                        if len(q_now) < 20:
                             q_hashes = {str((item.get("graph") or {}).get("canonical_hash") or "") for item in q_now}
                             m_res = run_masked_oddball_mutator(
                                 store,
@@ -1629,7 +1629,7 @@ def run_continuous_campaign(
                                     seen_q = {str((it.get("graph") or {}).get("canonical_hash") or "") for it in q_cur}
                                     for ni in new_items:
                                         h_ni = str((ni.get("graph") or {}).get("canonical_hash") or "")
-                                        if h_ni and h_ni not in seen_q and len(q_cur) < 12:
+                                        if h_ni and h_ni not in seen_q and len(q_cur) < 20:
                                             q_cur.append(ni)
                                             seen_q.add(h_ni)
                                     store.set_kv("deepseek_mutator_queue", q_cur)
@@ -2531,6 +2531,7 @@ def run_continuous_campaign(
                             round_num=max(1, rd - 1),
                             max_bookmarks=int(eff_cfg.researcher.scout_max_bookmarks_per_round),
                             dim=dim,
+                            policy=eff_cfg.campaign,
                             timeout_seconds=float(eff_cfg.researcher.scout_timeout_seconds),
                         )
                         store.set_kv("last_alien_scout_status", {**sc_res, "ran_during_round": rd})

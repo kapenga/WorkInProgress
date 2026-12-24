@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import contextmanager
+from dataclasses import replace as dc_replace
 import json
 import math
 import os
@@ -751,6 +752,7 @@ def run_ever_evo_trial(
     save_checkpoint_path: Path | None = None,
     eval_mode: str = "full",
     disable_cuda_graph: bool = False,
+    campaign_policy: CampaignPolicy | None = None,
 ) -> dict[str, Any]:
     """Train and evaluate an `EverEvoGraph` from fresh weights using the exact reference scorer."""
     t0 = time.monotonic()
@@ -764,15 +766,32 @@ def run_ever_evo_trial(
     )
     seed_check = validate_derived_seeds_disjoint(split, eff_seed_offset)
 
-    # Verify graph statically before compiling
-    v_rep = verify_graph_v1(
-        graph,
-        CampaignPolicy(
+    # Verify graph statically using the campaign's ACTUAL `max_nodes`/`max_params`/`max_state_floats` policy
+    # (never hardcoded 24-node defaults!)
+    eff_vpol = (
+        dc_replace(campaign_policy, require_feedback_cycle=False, require_reachable_external_read=False)
+        if campaign_policy is not None
+        else CampaignPolicy(
             require_feedback_cycle=False,
             require_reachable_external_read=False,
-        ),
+            max_nodes=256,
+            max_params=1_000_000_000,
+            max_state_floats=65_536,
+        )
     )
+    v_rep = verify_graph_v1(graph, eff_vpol)
     if not v_rep["valid"]:
+        use_amp_err = device.type == "cuda"
+        proto_err = {
+            **build_eval_protocol_contract(
+                split=split, steps=int(steps), batch_size=max(1, int(batch_size)),
+                eval_n=int(eval_n), arena_mix=arena_mix,
+                precision="bf16_amp" if use_amp_err else "fp32",
+            ),
+            "seed_offset": eff_seed_offset,
+            "stream_hash": "invalid_graph_precheck",
+            "eval_mode": str(eval_mode),
+        }
         return {
             "exp_id": exp_id or f"ee_{graph.canonical_hash[:10]}_s{seed}",
             "arch_id": f"EE_{graph.canonical_hash[:12]}",
@@ -782,6 +801,7 @@ def run_ever_evo_trial(
             "stable": False,
             "abort_reason": f"invalid_graph:{v_rep['errors']}",
             "seconds": round(time.monotonic() - t0, 4),
+            "protocol": proto_err,
             "metrics": {},
             "cost": {},
         }
@@ -1065,6 +1085,7 @@ def run_ever_evo_trial_wave_cuda(
                 heartbeat_every=heartbeat_every,
                 save_checkpoint_path=sp.get("save_checkpoint_path"),
                 eval_mode=str(sp.get("eval_mode", "full")),
+                campaign_policy=sp.get("campaign_policy"),
             )
             for sp in specs
         ]
@@ -1103,11 +1124,29 @@ def run_ever_evo_trial_wave_cuda(
         )
         seed_check = validate_derived_seeds_disjoint(split, eff_seed_offset)
 
-        v_rep = verify_graph_v1(
-            graph,
-            CampaignPolicy(require_feedback_cycle=False, require_reachable_external_read=False),
+        sp_pol = sp.get("campaign_policy")
+        eff_vpol_w = (
+            dc_replace(sp_pol, require_feedback_cycle=False, require_reachable_external_read=False)
+            if isinstance(sp_pol, CampaignPolicy)
+            else CampaignPolicy(
+                require_feedback_cycle=False,
+                require_reachable_external_read=False,
+                max_nodes=256,
+                max_params=1_000_000_000,
+                max_state_floats=65_536,
+            )
         )
+        v_rep = verify_graph_v1(graph, eff_vpol_w)
         if not v_rep["valid"]:
+            proto_err_w = {
+                **build_eval_protocol_contract(
+                    split=split, steps=steps, batch_size=req_bs, eval_n=eval_n,
+                    arena_mix=arena_mix, precision="bf16_amp",
+                ),
+                "seed_offset": eff_seed_offset,
+                "stream_hash": "invalid_graph_precheck",
+                "eval_mode": eval_mode,
+            }
             results[idx] = {
                 "exp_id": exp_id or f"ee_{graph.canonical_hash[:10]}_s{seed}",
                 "arch_id": f"EE_{graph.canonical_hash[:12]}",
@@ -1117,6 +1156,7 @@ def run_ever_evo_trial_wave_cuda(
                 "stable": False,
                 "abort_reason": f"invalid_graph:{v_rep['errors']}",
                 "seconds": round(time.monotonic() - t_slot0, 4),
+                "protocol": proto_err_w,
                 "metrics": {},
                 "cost": {},
             }
@@ -1389,6 +1429,7 @@ def run_ever_evo_trial_wave_cuda(
             save_checkpoint_path=sp.get("save_checkpoint_path"),
             eval_mode=str(sp.get("eval_mode", "full")),
             disable_cuda_graph=True,
+            campaign_policy=sp.get("campaign_policy"),
         )
         if isinstance(fb_res.get("cost"), dict) and not fb_res["cost"].get("cuda_graph_error"):
             fb_res["cost"]["cuda_graph_error"] = str(f_err)
@@ -2071,6 +2112,8 @@ class EverEvoQueueRunner:
                 )
                 if is_r0 and run_ever_evo_trial is _REAL_TRIAL_FN_EXEC:
                     trial_kw["eval_mode"] = "r0_screen"
+                if run_ever_evo_trial is _REAL_TRIAL_FN_EXEC:
+                    trial_kw["campaign_policy"] = self.cfg.campaign
                 if (not is_r0) and bool(pl.get("save_checkpoint", False)) and run_ever_evo_trial is _REAL_TRIAL_FN_EXEC:
                     trial_kw["save_checkpoint_path"] = Path(self.cfg.workspace_dir) / "checkpoints" / f"{jid}.pt"
                 res = run_ever_evo_trial(g, **trial_kw)
@@ -2198,6 +2241,7 @@ def run_gpu_wave_worker_loop(
                     "exp_id": str(pl.get("exp_id", f"ee:{jid}")),
                     "role": str(pl.get("role", "r0_screen" if is_r0 else "candidate")),
                     "eval_mode": "r0_screen" if is_r0 else "full",
+                    "campaign_policy": cfg.campaign,
                     "save_checkpoint_path": (
                         Path(cfg.workspace_dir) / "checkpoints" / f"{jid}.pt"
                         if ((not is_r0) and bool(pl.get("save_checkpoint", False)))

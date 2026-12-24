@@ -1637,7 +1637,7 @@ def is_conventional_gru_organism(
     return True
 
 
-def _format_genome_equations(genome: dict[str, Any], *, max_nodes: int = 24) -> list[str]:
+def _format_genome_equations(genome: dict[str, Any], *, max_nodes: int = 48) -> list[str]:
     nodes = genome.get("nodes") or []
     edges = genome.get("edges") or []
     acc_dis = bool(genome.get("is_access_disabled_control", False) or genome.get("access_disabled_default", False))
@@ -1834,6 +1834,7 @@ def run_alien_mechanism_scout(
     round_num: int,
     max_bookmarks: int = 2,
     dim: int = 128,
+    policy: CampaignPolicy | None = None,
     timeout_seconds: float | None = 90.0,
 ) -> dict[str, Any]:
     """Run one lightweight, non-blocking Alien Mechanism Scout pass and persist deterministically verified bookmarks."""
@@ -1951,7 +1952,7 @@ def run_alien_mechanism_scout(
                     attach_dst=4,
                     as_composite=True,
                 )
-                if verify_graph_v1(chk_g, policy=CampaignPolicy())["valid"]:
+                if verify_graph_v1(chk_g, policy=(policy or CampaignPolicy()))["valid"]:
                     valid_sub = raw_sub
             except Exception:
                 valid_sub = {}
@@ -2379,7 +2380,7 @@ def build_masked_oddball_pantry(
                 "H2CF": it["h2cf"],
                 "PreB": it["pre_b"],
             },
-            "equations": _format_genome_equations(g, max_nodes=24),
+            "equations": _format_genome_equations(g, max_nodes=48),
         })
         unmasked_map[lbl] = it
 

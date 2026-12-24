@@ -3697,6 +3697,7 @@ class EverEvoTests(unittest.TestCase):
         import os
         import subprocess
         from unittest.mock import patch
+        import numpy as np
         from ever_evo import executor as ex
         from ever_evo.config import EverEvoConfig, HARDWARE_PRESETS
         from ever_evo.evolution import build_measured_population_archive, sample_primitive_scratch_graph
@@ -3902,6 +3903,7 @@ class EverEvoTests(unittest.TestCase):
         from dataclasses import replace as dc_replace
         import subprocess
         from unittest.mock import patch
+        import numpy as np
         from ever_evo import executor as ex
         from ever_evo.config import CampaignPolicy, EverEvoConfig, HARDWARE_PRESETS
         from ever_evo.evolution import sample_primitive_scratch_graph
@@ -4164,6 +4166,177 @@ class EverEvoTests(unittest.TestCase):
             dash_txt = dash.render_dashboard(Path(cfg_c.workspace_dir), journal_mode="offline_demo", use_color=False)
             self.assertIn("ds_mut(", dash_txt)
             self.assertIn("DeepSeek Mutator:", dash_txt)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_26_v98_max_nodes_48_propagation_and_gnn_surrogate_ensemble(self) -> None:
+        """v9.8 regressions for (A) eliminating every hardcoded max_nodes=24 magic constant across
+        compiler/executor/wave/queue/mutator/equations AND (B) Uncertainty-Aware GNN Surrogate Ensemble:
+
+          1) A real 28-node (>24!) recurrent + external-register graph under 1M params compiles cleanly via
+             `CompiledEverEvoModel`, passes `_cpu_smoke_check_graph`, renders all 28 equations in
+             `_format_genome_equations`, passes real CPU `run_ever_evo_trial(..., campaign_policy=pol_48)`
+             AND `EverEvoQueueRunner.process_one_job` with `cfg.campaign=pol_48`, while still being cleanly
+             rejected (WITHOUT bogus `protocol_drift`) under `pol_24` (`max_nodes=24`)!
+          2) `ever_evo.surrogate`: representation-invariant featurization (packed == expanded), inverse-sqrt
+             family reweighting, 3-member GNN ensemble fit + predict, 20% high-certainty balance/audit floor
+             in `select_surrogate_batch`, and end-to-end `evaluate_walkforward` on SQLite!
+        """
+        import numpy as np
+        from ever_evo import executor as ex
+        from ever_evo.config import CampaignPolicy, EverEvoConfig, HARDWARE_PRESETS
+        from ever_evo.evolution import sample_primitive_scratch_graph
+        from ever_evo.graph_ir import (
+            CompiledEverEvoModel,
+            EverEvoGraph,
+            GraphEdgeV1,
+            GraphNodeV1,
+            expand_all_components,
+            make_internal_register_recurrent_host,
+            verify_graph_v1,
+        )
+        from ever_evo.researcher import _cpu_smoke_check_graph, _format_genome_equations
+        from ever_evo.surrogate import (
+            SurrogateEnsembleV1,
+            featurize_graph_for_surrogate,
+            select_surrogate_batch,
+        )
+        import eval_gnn_surrogate_v1 as ev_surr
+
+        td = Path(tempfile.mkdtemp(prefix="ever_evo_v98_"))
+        try:
+            # 1) Build a valid 28-node (>24!) recurrent + reg_read graph at dim=64 (well under 1M params!)
+            base_g = expand_all_components(make_internal_register_recurrent_host("hilbert_internal_reg", dim=64))
+            old_exit = len(base_g.nodes) - 1
+            extra_n = max(1, 28 - len(base_g.nodes))
+            new_exit = old_exit + extra_n
+            extra_nodes = [GraphNodeV1(dim=64, op=("cos" if i % 2 == 0 else "tanh"), bound="rmsnorm") for i in range(extra_n)]
+            nodes_28 = list(base_g.nodes[:old_exit]) + extra_nodes + [base_g.nodes[old_exit]]
+            def _rm(iv: int) -> int:
+                return new_exit if iv == old_exit else iv
+            edges_28 = [GraphEdgeV1(_rm(e.src), _rm(e.dst), e.delay, e.etype, e.port) for e in base_g.edges]
+            # Chain the added nodes from node 1 -> ... -> new_exit
+            prev_u = 1
+            for k in range(extra_n):
+                u = old_exit + k
+                edges_28.append(GraphEdgeV1(prev_u, u, 0, "direct", 0))
+                prev_u = u
+            edges_28.append(GraphEdgeV1(prev_u, new_exit, 0, "scale", 0))
+            g_28 = EverEvoGraph(name="test_28node_graph", nodes=tuple(nodes_28), edges=tuple(edges_28), root_founders=("test_28",))
+            self.assertEqual(len(g_28.nodes), 28)
+
+            pol_48 = CampaignPolicy(max_nodes=48, max_params=1_000_000)
+            pol_24 = CampaignPolicy(max_nodes=24, max_params=1_000_000)
+            self.assertTrue(verify_graph_v1(g_28, pol_48)["valid"])
+            self.assertFalse(verify_graph_v1(g_28, pol_24)["valid"])
+            self.assertEqual(len(_format_genome_equations(g_28.to_dict())), 28)
+
+            # Compiler + CPU smoke check MUST succeed on >24-node graph!
+            m_28 = CompiledEverEvoModel(g_28, seed=7)
+            self.assertEqual(m_28.N, 28)
+            ok_sm, msg_sm = _cpu_smoke_check_graph(g_28)
+            self.assertTrue(ok_sm, msg=msg_sm)
+
+            # Real CPU trial under pol_48 succeeds; under pol_24 fails cleanly WITHOUT protocol_drift!
+            r_ok = ex.run_ever_evo_trial(
+                g_28, seed=6101, steps=4, batch_size=32, eval_n=8,
+                stream_cache_dir=td / "sc_28", split="smoke", device_str="cpu",
+                exp_id="ee:g28_ok", role="candidate", eval_mode="r0_screen", campaign_policy=pol_48,
+            )
+            self.assertTrue(r_ok["stable"], msg=r_ok.get("abort_reason"))
+            r_rej = ex.run_ever_evo_trial(
+                g_28, seed=6101, steps=4, batch_size=32, eval_n=8,
+                stream_cache_dir=td / "sc_28", split="smoke", device_str="cpu",
+                exp_id="ee:g28_rej", role="candidate", eval_mode="r0_screen", campaign_policy=pol_24,
+            )
+            self.assertFalse(r_rej["stable"])
+            self.assertIn("exceeds max_nodes=24", r_rej["abort_reason"])
+            self.assertIn("eval_protocol_version", r_rej["protocol"])
+
+            # EverEvoQueueRunner MUST propagate cfg.campaign (`max_nodes=48`) cleanly through job execution!
+            cfg_48 = EverEvoConfig(
+                workspace_dir=str(td / "ws_48"), journal_mode="offline_demo",
+                campaign=pol_48, hardware=HARDWARE_PRESETS["cpu_dev"],
+            )
+            st_48 = EverEvoStore(cfg_48.db_path(), journal_mode="offline_demo")
+            st_48.enqueue_job(
+                job_id="j_g28_r0", kind="r0_screen", bucket="exploration", batch_id="b28",
+                estimated_gpu_s=1.0,
+                payload={
+                    "exp_id": "ee:j_g28_r0", "host_id": "hilbert_internal_reg", "role": "r0_test",
+                    "seed": 6101, "steps": 4, "batch_size": 32, "eval_n": 8, "split": "smoke",
+                    "arena_mix": "v5_reasoning", "graph": g_28.to_dict(),
+                },
+            )
+            qr = ex.EverEvoQueueRunner(st_48, cfg_48, worker_id="w_test", device_str="cpu")
+            out_q = qr.process_one_job(kinds=("r0_screen",))
+            self.assertIsNotNone(out_q)
+            self.assertTrue(out_q["result"]["stable"], msg=out_q["result"].get("abort_reason"))
+            self.assertNotIn("protocol_drift", out_q["result"].get("abort_reason", ""))
+
+            # 2) GNN Surrogate Ensemble: representation invariance + anti-overfit family balance + 20% audit + walk-forward!
+            g_gru_packed = make_internal_register_recurrent_host("gru_internal_reg", dim=64)
+            f_pack = featurize_graph_for_surrogate(g_gru_packed)
+            f_exp = featurize_graph_for_surrogate(expand_all_components(g_gru_packed))
+            self.assertTrue(np.allclose(f_pack["x_nodes"], f_exp["x_nodes"]))
+            self.assertTrue(np.allclose(f_pack["g_feat"], f_exp["g_feat"]))
+
+            # Build synthetic SQLite DB with 28 distinct chronological graphs (20 GRU, 8 aliens/hilbert, 4 unstable)
+            st_s = EverEvoStore(td / "ws_surr" / "ever_evo_offline_demo.sqlite", journal_mode="offline_demo")
+            rng_s = random.Random(98)
+            for idx_g in range(28):
+                if idx_g < 18:
+                    base_k = make_internal_register_recurrent_host("gru_internal_reg", dim=64)
+                    # Vary graph lightly so every hash is distinct
+                    nd_e = list(base_k.nodes[:-1]) + [GraphNodeV1(dim=64, op=("silu" if idx_g % 2 == 0 else "tanh"), bound="rmsnorm" if idx_g % 3 == 0 else "none")] + [base_k.nodes[-1]]
+                    ex_i = len(nd_e) - 1
+                    ed_e = [GraphEdgeV1(ex_i if e.src == len(base_k.nodes) - 1 else e.src, ex_i if e.dst == len(base_k.nodes) - 1 else e.dst, e.delay, e.etype, e.port) for e in base_k.edges]
+                    ed_e.append(GraphEdgeV1(idx_g % (ex_i - 1), ex_i - 1, idx_g % 2, "linear", 0))
+                    ed_e.append(GraphEdgeV1(ex_i - 1, ex_i, 0, "scale", 0))
+                    g_i = EverEvoGraph(name=f"gru_v{idx_g}", nodes=tuple(nd_e), edges=tuple(ed_e))
+                    q_i, h2_i, st_ok = 0.36 + 0.004 * idx_g, 0.45 + 0.01 * (idx_g % 5), (idx_g % 7 != 0)
+                else:
+                    g_i = sample_primitive_scratch_graph(rng_s, dim=64, arm_label="primitive_scratch")
+                    q_i, h2_i, st_ok = 0.34 + 0.005 * (idx_g - 18), 0.62 + 0.015 * (idx_g - 18), (idx_g != 25)
+                st_s.record_experiment({
+                    "row_key": f"ever_evo:ee:s_{idx_g}:s6101:dev", "exp_id": f"ee:s_{idx_g}",
+                    "source_version": "ever_evo", "arch_id": f"EE_{g_i.canonical_hash[:12]}",
+                    "canonical_hash": g_i.canonical_hash, "split": "dev",
+                    "is_sealed_holdout": False, "is_fixture": False, "rung": 2, "seed": 6101,
+                    "stable": st_ok, "quarantined": False, "abort_reason": "" if st_ok else "eval_state_blowup",
+                    "origin": "struct_mut", "stage": "evolution", "gen": idx_g + 1,
+                    "anatomy_class": "surr", "host_id": "surr", "mode": "surr",
+                    "parent_ids": [], "root_founders": ["f0"], "genome": g_i.to_dict(),
+                    "protocol": {"eval_protocol_version": EVER_EVO_EVAL_PROTOCOL_VERSION, "split": "dev", "steps": 1800, "batch_size": 128, "eval_n": 64},
+                    "metrics": {
+                        "quality_q": q_i, "evo8_legacy_overall": q_i - 0.02, "knowledge_mean": 0.55,
+                        "world_swap_probe": {"both_correct_frac": 0.85},
+                        "hop2_cf_probe": {"hop1_only_cf": {"both_correct_frac": h2_i - 0.05}, "hop2_only_cf": {"both_correct_frac": h2_i}},
+                        "reg_telemetry": {"bytes_read_per_tok": 8000.0, "pre_answer_bytes_per_pos": 7500.0},
+                    } if st_ok else {},
+                    "cost": {"parameters": 220_000, "total_state_floats": 256, "tokens_per_second": 50_000.0},
+                })
+                if idx_g == 26:
+                    st_s.upsert_vault_entry(
+                        exp_id=f"ee:s_{idx_g}", arch_id=f"EE_{g_i.canonical_hash[:12]}",
+                        canonical_hash=g_i.canonical_hash, host_id="surr", round_num=idx_g,
+                        novelty_category="unusual_op_circuit", alien_property="test alien", status="confirmed",
+                    )
+
+            rep_wf = ev_surr.evaluate_walkforward(st_s.db_path, train_frac=0.70, n_members=3, epochs=8, device_str="cpu")
+            self.assertGreaterEqual(rep_wf["total_unique_r2_archs"], 24)
+            # Inverse-sqrt reweighting gives underrepresented alien family higher weight than dominant GRU!
+            fw = rep_wf["fit_summary"]["family_weights"]
+            self.assertGreater(fw.get("alien_scratch", 1.0), fw.get("gru", 1.0))
+            self.assertEqual(len(rep_wf["skip_policy_audits"]), 3)
+            # Verify 20% high-certainty balance + audit floor allocates slots cleanly!
+            sel_chk = select_surrogate_batch(
+                [{"uncertainty_score": 0.01 * i, "multi_axis_ucb": 0.5 + 0.01 * (20 - i), "family": ("gru" if i < 15 else "alien_scratch")} for i in range(20)],
+                k_select=10, high_certainty_balance_frac=0.20,
+            )
+            self.assertEqual(len(sel_chk["selected_indices"]), 10)
+            n_hi_cert = len(sel_chk["buckets"]["high_certainty_balance"]) + len(sel_chk["buckets"]["high_certainty_skip_audit"])
+            self.assertEqual(n_hi_cert, 2)  # Exact 20% of 10!
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
